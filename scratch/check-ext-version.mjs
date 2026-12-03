@@ -37,6 +37,19 @@ function tryGit(args) {
 function lines(out) {
   return (out || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean)
 }
+const VERSION_RE = /^\d+(?:\.\d+){1,3}$/
+function compareVersions(a, b) {
+  if (!VERSION_RE.test(String(a)) || !VERSION_RE.test(String(b))) return Number.NaN
+  const pa = String(a).split('.').map(Number)
+  const pb = String(b).split('.').map(Number)
+  const n = Math.max(pa.length, pb.length)
+  for (let i = 0; i < n; i++) {
+    const da = pa[i] || 0
+    const db = pb[i] || 0
+    if (da !== db) return da - db
+  }
+  return 0
+}
 function readVersion(file) {
   return JSON.parse(readFileSync(file, 'utf8')).version
 }
@@ -73,10 +86,11 @@ if (!tag) {
     ok('扩展源码自基线标签以来没有改动')
   } else {
     const taggedVersion = JSON.parse(taggedRaw).version
-    if (currentVersion === taggedVersion) {
+    const cmp = compareVersions(currentVersion, taggedVersion)
+    if (!Number.isFinite(cmp) || cmp <= 0) {
       bad(
-        `扩展源码已改，请升级 \`${MANIFEST_REL}\` 版本号，否则已安装用户的扩展不会自动重载\n` +
-        `   基线 ${tag} 与当前源码都是 v${currentVersion}，但改动了 ${changed.length} 个文件：\n` +
+        `扩展源码已改，请升级 \`${MANIFEST_REL}\` 版本号（必须严格高于基线），否则已安装用户的扩展不会自动重载\n` +
+        `   基线 ${tag} 为 v${taggedVersion}，当前源码为 v${currentVersion}，改动了 ${changed.length} 个文件：\n` +
         changed.map(f => `     · ${f}`).join('\n'),
       )
     } else {

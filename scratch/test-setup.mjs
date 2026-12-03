@@ -20,7 +20,7 @@ import os from 'node:os'
 import net from 'node:net'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
-import { ensureInstalled, extensionId, installHint, installState, paths, STORE_EXT_IDS, STORE_URL, unixLauncher, uninstall, vendorDir, assistInstall, REG_KEYS } from '../plugin/setup.js'
+import { ensureInstalled, extensionId, installHint, installState, listHostEntries, paths, STORE_EXT_IDS, STORE_URL, unixLauncher, uninstall, vendorDir, assistInstall, REG_KEYS } from '../plugin/setup.js'
 
 const FIXED_EXT_ID = 'mhlkjkblmdleplggfengldbdmkabloce'
 let failures = 0
@@ -292,6 +292,42 @@ if (process.platform !== 'win32') {
   } finally {
     server.close()
     fs.rmSync(fakeHome, { recursive: true, force: true })
+  }
+}
+
+// ⑧ listHostEntries：校验目录权限、过滤死 PID 和过期条目、按 focusedAt 排序
+{
+  const net = await import('node:net')
+  const regRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bridge-hosts-'))
+  let sockServer = null
+  try {
+    if (process.platform !== 'win32') fs.chmodSync(regRoot, 0o700)
+    const hostsDir = path.join(regRoot, 'hosts')
+    fs.mkdirSync(hostsDir, { mode: 0o700 })
+    const sockPath = process.platform === 'win32' ? `\\\\.\\pipe\\dsh-setup-test-${process.pid}` : path.join(regRoot, `h-${process.pid}.sock`)
+    if (process.platform !== 'win32') {
+      sockServer = net.createServer()
+      await new Promise((r) => sockServer.listen(sockPath, r))
+    }
+    const now = Date.now()
+    fs.writeFileSync(path.join(hostsDir, `${process.pid}.json`), JSON.stringify({
+      id: 'alive-1', pid: process.pid, socket: sockPath, token: 'tok1', focusedAt: now, lastSeenAt: now,
+    }), { mode: 0o600 })
+    fs.writeFileSync(path.join(hostsDir, 'stale.json'), JSON.stringify({
+      id: 'stale-1', pid: process.pid, socket: sockPath, token: 'tok-stale', focusedAt: now + 1000, lastSeenAt: now - 300_000,
+    }), { mode: 0o600 })
+    fs.writeFileSync(path.join(hostsDir, '99999999.json'), JSON.stringify({
+      id: 'dead-1', pid: 99999999, socket: path.join(regRoot, 'h-99999999.sock'), token: 'tok2', focusedAt: now + 999, lastSeenAt: now,
+    }), { mode: 0o600 })
+    const list = listHostEntries(regRoot)
+    check('listHostEntries 只返回存活且未过期宿主', list.length === 1 && list[0].id === 'alive-1' && list[0].pid === process.pid, JSON.stringify(list))
+    if (process.platform !== 'win32') {
+      fs.chmodSync(hostsDir, 0o755)
+      check('listHostEntries 拒绝权限过宽的 hosts 目录', listHostEntries(regRoot).length === 0)
+    }
+  } finally {
+    if (sockServer) await new Promise((r) => sockServer.close(r))
+    fs.rmSync(regRoot, { recursive: true, force: true })
   }
 }
 

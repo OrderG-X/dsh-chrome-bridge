@@ -108,25 +108,92 @@ try {
   const st = client({ id: 's1', op: 'status' })
   check('写回后客户端连得上', await until(() => st.lines.length) && st.lines[0].ok, JSON.stringify(st.lines))
 
-  // ── 两个宿主：后起的接管；token 被删时只有它补写 ──
-  const b = startHost()
-  check('第二个宿主起来、写了自己的 token', await until(() => fs.existsSync(token) && readToken() !== before))
-  const bToken = readToken()
-  fs.unlinkSync(token)   // 马上删：旧宿主还没来得及看到新 token，单靠「上次见到的是不是自己的」会补错
+  // ── 两个宿主并存：不互相抢占主入口，各自独立通道 + DIR/hosts/<pid>.json ──
+  const hostsDir = path.join(run, 'hosts')
+  const aRegFile = path.join(hostsDir, `${a.p.pid}.json`)
+  check('第一个宿主写了独立注册文件', await until(() => fs.existsSync(aRegFile)))
+
+  const b = startHost({ DSH_BRIDGE_HEARTBEAT_MS: '200' })
+  const bRegFile = path.join(hostsDir, `${b.p.pid}.json`)
+  check('第二个宿主起来、写了独立注册文件', await until(() => fs.existsSync(bRegFile)))
+  await sleep(300)
+  check('第二个宿主绝不抢占存活主宿主的 token', readToken() === before, readToken())
+
+  const aReg = JSON.parse(fs.readFileSync(aRegFile, 'utf8'))
+  const bReg = JSON.parse(fs.readFileSync(bRegFile, 'utf8'))
+  check('DIR/hosts/ 同时有 2 份有效注册文件且 token 各自独立',
+    aReg.pid === a.p.pid && bReg.pid === b.p.pid && aReg.token !== bReg.token && aReg.socket !== bReg.socket)
+
+  const clientTo = (addr, tok, req) => {
+    const s = net.connect(addr)
+    const got = { lines: [], closed: false }
+    let acc = ''
+    s.setEncoding('utf8')
+    s.on('data', (d) => {
+      acc += d
+      let i
+      while ((i = acc.indexOf('\n')) >= 0) { got.lines.push(JSON.parse(acc.slice(0, i))); acc = acc.slice(i + 1) }
+    })
+    s.on('error', () => {})
+    s.on('close', () => { got.closed = true })
+    s.write(JSON.stringify({ token: tok, ...req }) + '\n')
+    return got
+  }
+
+  // 各自独立 socket + token 均可通信，且 hostMeta 实时更新
+  a.fromExt({ hostMeta: true, instanceId: 'chrome-work', label: 'Work', browser: 'Chrome', extId: 'ext-a', extVersion: '2.0.0', focusedAt: 1000 })
+  b.fromExt({ hostMeta: true, instanceId: 'edge-personal', label: 'Personal', browser: 'Edge', extId: 'ext-b', extVersion: '2.0.0', focusedAt: 2000 })
+  check('hostMeta 实时刷新各自注册文件', await until(() => {
+    try {
+      const ra = JSON.parse(fs.readFileSync(aRegFile, 'utf8'))
+      const rb = JSON.parse(fs.readFileSync(bRegFile, 'utf8'))
+      return ra.id === 'chrome-work' && ra.label === 'Work' && ra.browser === 'Chrome' && ra.extConnected === true
+        && rb.id === 'edge-personal' && rb.label === 'Personal' && rb.browser === 'Edge' && rb.focusedAt === 2000
+    } catch { return false }
+  }))
+
+  const sa = clientTo(aReg.socket, aReg.token, { id: 'ha', op: 'status' })
+  const sb = clientTo(bReg.socket, bReg.token, { id: 'hb', op: 'status' })
+  check('双宿主各自独立通道均可通信且 status 带新字段',
+    await until(() => sa.lines.length && sb.lines.length)
+    && sa.lines[0].result?.pid === a.p.pid && sa.lines[0].result?.instanceId === 'chrome-work' && sa.lines[0].result?.label === 'Work'
+    && sb.lines[0].result?.pid === b.p.pid && sb.lines[0].result?.instanceId === 'edge-personal' && sb.lines[0].result?.browser === 'Edge',
+    JSON.stringify([sa.lines, sb.lines]))
+
+  // token 被删时只有主宿主 a 补写，b 不抢
+  fs.unlinkSync(token)
   await until(() => fs.existsSync(token), 3000)
-  await sleep(600)   // 多给几轮：旧宿主也有机会动手
-  check('两个宿主都在时：补回的是客户端正连着的那个的 token', fs.existsSync(token) && readToken() === bToken,
+  await sleep(600)
+  check('两个宿主都在时：补回的是主宿主的 token', fs.existsSync(token) && readToken() === before,
     fs.existsSync(token) ? readToken() : '(没有)')
   const st2 = client({ id: 's2', op: 'status' })
-  check('补回后客户端照样连得上', await until(() => st2.lines.length) && st2.lines[0].ok && st2.lines[0].result.pid === b.p.pid, JSON.stringify(st2.lines))
-  check('旧宿主没被误杀', !a.exited)
+  check('补回后客户端照样连得上主宿主', await until(() => st2.lines.length) && st2.lines[0].ok && st2.lines[0].result.pid === a.p.pid, JSON.stringify(st2.lines))
+  check('两个宿主都没被误杀', !a.exited && !b.exited)
 
-  // 两个宿主几乎同时起来，旧宿主的 token 晚一步写进去（socket 却是新宿主的）：新宿主改回自己的，旧宿主不跟它抢
-  fs.writeFileSync(token, before)
+  // token 被篡改：主宿主一轮内改回自己的，从宿主不跟它抢
+  fs.writeFileSync(token, bReg.token + '\n')
   await sleep(800)
-  check('token 被换成旧宿主的：客户端连着的宿主一轮内改回自己的', readToken() === bToken, readToken())
+  check('token 被改写：主宿主一轮内改回自己的', readToken() === before, readToken())
   await sleep(600)
-  check('之后就稳住了，不来回抢', readToken() === bToken && !a.exited && !b.exited)
+  check('之后就稳住了，不来回抢', readToken() === before && !a.exited && !b.exited)
+
+  // 强杀 b（SIGKILL，跳过优雅退出），验证存活宿主 a 心跳自动清理 b 的死注册文件和死 socket（先起一个短心跳宿主或等 b 死后清理）
+  // 这里用 SIGKILL 杀 a，让短心跳的 b 自动清理 a 的死文件；再让后续测试在干净环境继续
+  const bSock = bReg.socket
+  a.p.kill('SIGKILL')
+  await until(() => a.exited)
+  check('强杀主宿主后，存活宿主心跳自动清理死注册文件与死 socket',
+    await until(() => !fs.existsSync(aRegFile) && (WIN || !fs.existsSync(aReg.socket)), 3000))
+  const sb2 = clientTo(bSock, bReg.token, { id: 'hb2', op: 'status' })
+  check('清理后存活宿主保持连通', await until(() => sb2.lines.length) && sb2.lines[0].ok && sb2.lines[0].result.pid === b.p.pid)
+  b.p.kill('SIGTERM')
+  await until(() => b.exited)
+  check('优雅退出后删掉自己的注册文件与独立 socket', !fs.existsSync(bRegFile) && (WIN || !fs.existsSync(bSock)))
+
+  // 起一个新的主宿主承接后续协议与排空测试（旧主入口 sock 残留已被自动承接）
+  const b2 = startHost()
+  await until(() => fs.existsSync(token) && fs.existsSync(path.join(hostsDir, `${b2.p.pid}.json`)))
+  await sleep(200)
 
   // 坏请求不能把宿主弄崩
   const raw = net.connect(sockPath())
@@ -137,20 +204,20 @@ try {
   raw.write('null\n')
   await until(() => rawOut.includes('\n'))
   await sleep(200)
-  check('收到 null 这种请求：回错、宿主不崩', /JSON 对象/.test(rawOut) && !b.exited, rawOut)
+  check('收到 null 这种请求：回错、宿主不崩', /JSON 对象/.test(rawOut) && !b2.exited, rawOut)
 
   if (!WIN) {
     // ── socket 文件没了：手上有没回话的调用就等它回完再退 ──
-    b.fromExt({ hello: true })   // 「扩展」连上了
+    b2.fromExt({ hello: true })   // 「扩展」连上了
     await sleep(100)
 
     // 两个客户端碰巧用同一个 id：各拿各的结果
     const x1 = client({ id: 'same', op: 'eval', args: { tabId: 1, expression: '"一"' } })
     const x2 = client({ id: 'same', op: 'eval', args: { tabId: 2, expression: '"二"' } })
-    await until(() => b.toHost.filter((m) => m.op === 'eval' && m.args && (m.args.tabId === 1 || m.args.tabId === 2)).length === 2)
-    const fwd = b.toHost.filter((m) => m.op === 'eval' && m.args && (m.args.tabId === 1 || m.args.tabId === 2))
+    await until(() => b2.toHost.filter((m) => m.op === 'eval' && m.args && (m.args.tabId === 1 || m.args.tabId === 2)).length === 2)
+    const fwd = b2.toHost.filter((m) => m.op === 'eval' && m.args && (m.args.tabId === 1 || m.args.tabId === 2))
     check('转给扩展时用宿主自己的 id（不撞）', fwd.length === 2 && fwd[0].id !== fwd[1].id && fwd.every((m) => m.id !== 'same'), JSON.stringify(fwd))
-    for (const m of fwd.reverse()) b.fromExt({ id: m.id, ok: true, result: { value: m.args.tabId === 1 ? '一' : '二' } })
+    for (const m of fwd.reverse()) b2.fromExt({ id: m.id, ok: true, result: { value: m.args.tabId === 1 ? '一' : '二' } })
     await until(() => x1.lines.length && x2.lines.length)
     check('同一个 id 的两个客户端各拿各的结果、id 还是它自己的', x1.lines[0]?.result?.value === '一' && x2.lines[0]?.result?.value === '二' && x1.lines[0].id === 'same' && x2.lines[0].id === 'same',
       JSON.stringify([x1.lines, x2.lines]))
@@ -158,26 +225,23 @@ try {
     const late = client(null)   // 早就连上、晚点才发请求的客户端
     const gone = client({ id: 'p4', op: 'eval', args: { tabId: 1, expression: '1' }, timeoutMs: 20000 })   // 发完就走的客户端
     // 宿主转给扩展时换成了自己的 id：按内容认
-    const p1 = () => b.toHost.find((m) => m.op === 'shot')
-    const p4 = () => b.toHost.find((m) => m.op === 'eval' && m.args.expression === '1')
-    check('请求转给了扩展', await until(() => p1() && p4()), JSON.stringify(b.toHost))
+    const p1 = () => b2.toHost.find((m) => m.op === 'shot')
+    const p4 = () => b2.toHost.find((m) => m.op === 'eval' && m.args.expression === '1')
+    check('请求转给了扩展', await until(() => p1() && p4()), JSON.stringify(b2.toHost))
     gone.destroy()
     await until(() => gone.closed)
     fs.unlinkSync(sock)
     await sleep(1800)   // 发现没了以后隔一秒再确认一次，才开始收尾
-    check('socket 被删、但还有调用没回：先不退', !b.exited)
+    check('socket 被删、但还有调用没回：先不退', !b2.exited)
     late.send({ id: 'p3', op: 'click', args: { tabId: 1, x: 1, y: 1 } })
-    check('退出前新来的操作：不转给扩展，明说没执行', await until(() => late.lines.length) && /没执行/.test(late.lines[0].error) && !b.toHost.some((m) => m.op === 'click'),
+    check('退出前新来的操作：不转给扩展，明说没执行', await until(() => late.lines.length) && /没执行/.test(late.lines[0].error) && !b2.toHost.some((m) => m.op === 'click'),
       JSON.stringify(late.lines))
-    b.fromExt({ id: p4().id, ok: true, result: { value: 1 } })   // 回给已经走了的客户端：不该让宿主一直等它
+    b2.fromExt({ id: p4().id, ok: true, result: { value: 1 } })   // 回给已经走了的客户端：不该让宿主一直等它
     const big = 'x'.repeat(4 * 1024 * 1024)   // 一张大截图那么大
-    b.fromExt({ id: p1().id, ok: true, result: { data: big } })
+    b2.fromExt({ id: p1().id, ok: true, result: { data: big } })
     check('扩展回的大回话完整送到（客户端读得慢也不截断）、id 换回客户端自己的', await until(() => pend.lines.length, 8000) && pend.lines[0].ok && pend.lines[0].result.data.length === big.length && pend.lines[0].id === 'p1',
       `${pend.lines.length} 行，${pend.closed ? '连接已断' : '连接还在'}`)
-    check('回完就退出，让扩展重新拉起', await until(() => b.exited, 3000))
-
-    // 旧宿主 a：socket 路径一直是 b 的，b 删了自己的那个 → a 也看到没了，退出（它那边的扩展会拉起新宿主接管）
-    check('被接管的旧宿主在 socket 没了以后也退出', await until(() => a.exited, 3000))
+    check('回完就退出，让扩展重新拉起', await until(() => b2.exited, 3000))
 
     // ── 一直不回：等到上限就告诉客户端「结果未知」再退 ──
     const c = startHost({ DSH_BRIDGE_DRAIN_MS: '600' })
@@ -210,20 +274,19 @@ try {
     check('占位的目录原样留着，没被挪走', fs.statSync(sock).isDirectory() && !fs.readdirSync(run).some((x) => x.startsWith('.s')), fs.readdirSync(run).join(','))
     fs.rmdirSync(sock)
 
-    // ── 正常退出只删自己的 socket：被接管的旧宿主退出不能删掉新宿主的 ──
+    // ── 正常退出只删自己的 socket：从宿主退出不能删掉主宿主的，主宿主退出删掉主入口 ──
     const d = startHost()
     await until(() => fs.existsSync(sock) && fs.existsSync(token))
     const e = startHost()
-    const dTok = readToken()
-    await until(() => readToken() !== dTok)
+    await until(() => fs.existsSync(path.join(hostsDir, `${e.p.pid}.json`)))
     await sleep(200)
-    d.p.kill('SIGTERM')
-    await until(() => d.exited)
-    const st3 = client({ id: 's3', op: 'status' })
-    check('被接管的旧宿主退出后，新宿主的 socket 还在、连得上', fs.existsSync(sock) && await until(() => st3.lines.length) && st3.lines[0].result?.pid === e.p.pid, JSON.stringify(st3.lines))
     e.p.kill('SIGTERM')
     await until(() => e.exited)
-    check('正在用的宿主退出时删掉自己的 socket，不留临时文件', !fs.existsSync(sock) && !fs.readdirSync(run).some((f) => f.startsWith('.s')), fs.readdirSync(run).join(','))
+    const st3 = client({ id: 's3', op: 'status' })
+    check('从宿主退出后，主宿主的 socket 还在、连得上', fs.existsSync(sock) && await until(() => st3.lines.length) && st3.lines[0].result?.pid === d.p.pid, JSON.stringify(st3.lines))
+    d.p.kill('SIGTERM')
+    await until(() => d.exited)
+    check('主宿主退出时删掉自己的 socket，不留临时文件', !fs.existsSync(sock) && !fs.readdirSync(run).some((f) => f.startsWith('.s') || f.startsWith('.h')), fs.readdirSync(run).join(','))
   }
 } finally {
   for (const h of hosts) if (!h.exited) h.p.kill()

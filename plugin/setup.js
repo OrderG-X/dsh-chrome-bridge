@@ -504,6 +504,57 @@ export function unixLauncher(execPath = process.execPath, electron = Boolean(pro
   ].join('\n')
 }
 
+export const STALE_MS = 120_000
+
+/**
+ * 列出 DIR/hosts/ 下所有存活的宿主注册项（只读，供插件多宿主路由和 cb CLI 复用）。
+ * 校验 DIR 和 DIR/hosts/ 为当前用户自有真目录（防软链接/宽松权限），过滤死 PID、过期心跳和缺 socket 的残留。
+ */
+export function listHostEntries(dir = process.env.DSH_BRIDGE_DIR || (process.platform === 'win32' ? path.join(os.tmpdir(), 'dsh-bridge') : `/tmp/dsh-bridge-${process.getuid()}`)) {
+  const win = process.platform === 'win32'
+  const safeDir = (d) => {
+    try {
+      const st = fs.lstatSync(d)
+      if (!st.isDirectory()) return false
+      if (!win && (st.uid !== process.getuid() || (st.mode & 0o077) !== 0)) return false
+      return true
+    } catch { return false }
+  }
+  const hostsDir = path.join(dir, 'hosts')
+  if (!safeDir(dir) || !safeDir(hostsDir)) return []
+  const alive = (pid) => {
+    if (!Number.isInteger(pid) || pid <= 0) return false
+    try { process.kill(pid, 0); return true } catch (e) { return e.code === 'EPERM' }
+  }
+  const hasUnixSocket = (sockPath) => {
+    if (win) return true
+    try { return fs.lstatSync(sockPath).isSocket() } catch { return false }
+  }
+  const now = Date.now()
+  const entries = []
+  let files = []
+  try { files = fs.readdirSync(hostsDir) } catch { return [] }
+  for (const name of files) {
+    if (!name.endsWith('.json')) continue
+    const full = path.join(hostsDir, name)
+    try {
+      const st = fs.lstatSync(full)
+      if (!st.isFile() || (!win && st.uid !== process.getuid())) continue
+      const data = JSON.parse(fs.readFileSync(full, 'utf8'))
+      if (!data || typeof data !== 'object') continue
+      if (!alive(data.pid)) continue
+      const ts = Number(data.lastSeenAt || data.startedAt || 0)
+      if (!Number.isFinite(ts) || ts <= 0 || now - ts > STALE_MS || ts - now > STALE_MS) continue
+      if (typeof data.socket !== 'string' || !data.socket || typeof data.token !== 'string' || !data.token) continue
+      if (!hasUnixSocket(data.socket)) continue
+      entries.push({ ...data, registryFile: full })
+    } catch {}
+  }
+  return entries.sort((a, b) => (Number(b.focusedAt) || 0) - (Number(a.focusedAt) || 0)
+    || (Number(b.lastSeenAt) || 0) - (Number(a.lastSeenAt) || 0)
+    || (Number(a.startedAt) || 0) - (Number(b.startedAt) || 0))
+}
+
 /** 装好了没有（只看落盘结果，不管 Chrome 有没有加载扩展）。 */
 const stateCache = new Map()
 

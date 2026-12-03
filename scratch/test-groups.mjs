@@ -1,5 +1,5 @@
 /**
- * 扩展里「受控标签页进蓝色组」的离线测试：从 background.js 里取出 ensureGroup，
+ * 扩展里「受控标签页进蓝色组」的离线测试：导入扩展的 ensureGroup，
  * 配一个假的 chrome.tabs / chrome.tabGroups 跑，确认用户固定的、在用户自己组里的标签页不挪，
  * 别的窗口里的同名组不复用。不碰真 Chrome。
  *
@@ -7,18 +7,11 @@
  */
 
 import assert from 'node:assert'
-import fs from 'node:fs'
-import vm from 'node:vm'
+import { S, resetState } from '../plugin/vendor/extension/sw/state.js'
+import { ensureGroup, reconcileGroups, restoreGroups, unmarkTab, OUR_GROUP_TITLES, GROUP_TITLES } from '../plugin/vendor/extension/sw/tabui.js'
 
-const src = fs.readFileSync(new URL('../plugin/vendor/extension/background.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n')   // Windows 检出是 CRLF
-const start = src.indexOf('const groupColors = ')
-const end = src.indexOf('\nasync function unmarkTab(')
-assert(start > 0 && end > start, 'background.js 里找不到 ensureGroup')
-// 组名那几行（跟 Chrome 界面语言走、几种语言和老版本组名都认）原样取出来，配假的 chrome.i18n 跑
-const tStart = src.indexOf('const UI_LANG = ')
-const tEnd = src.indexOf('\n', src.indexOf('const OUR_GROUP_TITLES = '))
-assert(tStart > 0 && tEnd > tStart, 'background.js 里找不到组名定义')
-const TITLES = src.slice(tStart, tEnd)
+assert.equal(typeof ensureGroup, 'function')
+assert.deepEqual([...OUR_GROUP_TITLES], [...Object.values(GROUP_TITLES), 'DSH agent 正在操作'])
 
 function world({ tabs, groups, lang = 'zh-CN', session }) {
   let nextGroup = 900
@@ -45,9 +38,10 @@ function world({ tabs, groups, lang = 'zh-CN', session }) {
       update: async (gid, props) => { Object.assign(groups[gid], props); return groups[gid] },
     },
   }
-  const ctx = vm.createContext({ chrome, console, groupedTabs: new Map(), ourGroup: new Map() })
-  vm.runInContext(`${TITLES}\n${src.slice(start, end)}`, ctx)
-  return { ensureGroup: (id, key) => vm.runInContext('ensureGroup', ctx)(id, key), calls, ctx, tabs, groups }
+  globalThis.chrome = chrome
+  resetState()
+  restoreGroups()
+  return { ensureGroup, calls, ctx: S, tabs, groups }
 }
 
 const results = []
@@ -152,13 +146,12 @@ await check('并发同会话共用组，不同会话轮换配色，组 id 写入
 })
 
 // 启动对账（reconcileGroups → unmarkTab）：升级 / 换语言后，留在我们组里、已经没在控制的标签页要拆出来
-const rStart = src.indexOf('async function unmarkTab(')
-const rEnd = src.indexOf('\n}\n', src.indexOf('async function reconcileGroups(')) + 2
-assert(rStart > 0 && rEnd > rStart, 'background.js 里找不到 unmarkTab / reconcileGroups')
+assert([unmarkTab, reconcileGroups].every(fn => typeof fn === 'function'))
 function reconcileWorld({ tabs, groups, debugged = [], sendCommand, lang = 'zh-CN' }) {
   const ungrouped = []
   const chrome = {
     i18n: { getUILanguage: () => lang },
+    scripting: { executeScript: async () => {} },
     debugger: { sendCommand, getTargets: async () => debugged.map((tabId) => ({ tabId, attached: true })) },
     tabs: {
       get: async (id) => ({ id, ...tabs[id] }),
@@ -167,12 +160,10 @@ function reconcileWorld({ tabs, groups, debugged = [], sendCommand, lang = 'zh-C
     },
     tabGroups: { query: async () => Object.values(groups) },
   }
-  const ctx = vm.createContext({
-    chrome, console, groupedTabs: new Map(), ourGroup: new Map(), attached: new Set(), lastUsed: new Map(), ownedGroupIds: new Set(), groupsReady: Promise.resolve(), isExtUrl: () => false, tabEpoch: new Map(),
-    installInputListener: async () => {}, cursorReady: new Set(), cursorPos: new Map(), updateBadge() {}, hidePageCursor: async () => {}, markCursor: async () => {},
-  })
-  vm.runInContext(`${TITLES}\n${src.slice(rStart, rEnd)}`, ctx)
-  return { run: () => vm.runInContext('reconcileGroups()', ctx), ctx, tabs, ungrouped }
+  globalThis.chrome = chrome
+  resetState()
+  restoreGroups()
+  return { run: reconcileGroups, ctx: S, tabs, ungrouped }
 }
 
 await check('启动对账：老版本「DSH agent 正在操作」组里没在控制的标签页被拆出来', async () => {

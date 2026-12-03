@@ -27,6 +27,7 @@ const ICON = {
   cursor: svg('<path fill="currentColor" d="M5 3.4v15.4c0 .75.9 1.12 1.42.58l3.6-3.76 2.9 5.94c.24.48.82.68 1.3.45l1.9-.92c.48-.23.68-.8.45-1.28l-2.88-5.9 5.2-.18c.77-.03 1.13-.97.56-1.5L6.64 2.7C6.08 2.18 5 2.6 5 3.4z"/>', '0 0 24 24', ''),
   stop: svg('<rect x="4" y="4" width="8" height="8" rx="1.8"/>', '0 0 16 16', 'fill="currentColor"'),
   copy: svg('<rect x="5.5" y="5.5" width="8" height="8.5" rx="2"/><path d="M10.5 5.5V4a2 2 0 0 0-2-2H4.5a2 2 0 0 0-2 2v5a2 2 0 0 0 2 2h1"/>', '0 0 16 16', 'fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"'),
+  shield: svg('<path d="M8 1.8 2.9 3.7v3.9c0 3.1 2.1 5.6 5.1 6.6 3-1 5.1-3.5 5.1-6.6V3.7z"/><path d="M8 5.6v4.2M5.9 7.7h4.2"/>'),
 }
 
 // ── 文字：按 Chrome 的界面语言选 中 / 英 / 俄（zh* → 中文，ru* → 俄文，其它 → 英文）──────────
@@ -145,11 +146,26 @@ const I18N = {
     agoNow: '刚刚',
     agoS: '%n 秒前', agoM: '%n 分钟前', agoH: '%n 小时前', agoD: '%n 天前',
     spanS: '%n 秒', spanM: '%n 分钟', spanH: '%n 小时',
+    profileName: '这个 Chrome 的名字',
+    profilePlaceholder: '比如：工作',
+    profileSaved: '这个 Chrome 现在叫「%l」',
+    profileCleared: '名字已清空',
+    protectTitle: '受保护网站',
+    protectEmpty: '加进来的网站，DSH 动手前都会先问你',
+    protectCurrent: '保护当前网站（%h）',
+    protectPlaceholder: '输入网址，回车添加',
+    protectAdd: '添加',
+    protectRemove: '不再保护 %h',
+    protectAdded: '已保护 %h：DSH 动它前会先问你',
+    protectExists: '%h 已经在清单里了',
+    protectRemoved: '已不再保护 %h',
+    protectInvalid: '看不懂这个网址，试试 bank.example.com 这样写',
+    protectTooMany: '清单满了，先删掉几个',
     tool: {
       browser_tabs: '标签页', browser_read: '读页面', browser_click: '点击', browser_input: '输入',
       browser_nav: '跳转', browser_screenshot: '截图', browser_eval: '运行脚本', browser_wait: '等待',
       browser_dialog: '弹窗', browser_drag: '拖拽', browser_devtools: '开发者工具', browser_download: '下载',
-      browser_fill: '填表', browser_handoff: '请你接手',
+      browser_fill: '填表', browser_handoff: '请你接手', browser_record: '录屏',
     },
     op: {
       tabs: '列标签页', open: '开标签页', close: '关标签页', activate: '切标签页', text: '读文字', html: '读网页源码',
@@ -160,6 +176,9 @@ const I18N = {
       'cdp:Input.dispatchMouseEvent': '鼠标', 'cdp:Page.captureScreenshot': '截图', 'cdp:Page.reload': '刷新',
       'cdp:Page.navigateToHistoryEntry': '后退/前进', 'cdp:Network.getResponseBody': '看返回内容',
       clickAndDownload: '点击下载', handoff: '请你接手', networkIdle: '等网络空闲', waitNewTab: '等新标签页', diagnostics: '问题报告',
+      recordStart: '开始录屏', recordStop: '停止录屏', recordClip: '录一段', shotMarked: '标注截图',
+      mockSet: '改接口返回', mockClear: '清除接口改写', harStart: '开始记录网络', harExport: '导出网络记录',
+      frameSnapshot: '读内嵌页面', frameSetField: '在内嵌页面里填写', frameSelect: '在内嵌页面里选择',
     },
   },
   en: {
@@ -265,11 +284,26 @@ const I18N = {
     agoNow: 'just now',
     agoS: '%ns ago', agoM: '%n min ago', agoH: '%n h ago', agoD: '%n d ago',
     spanS: '%ns', spanM: '%n min', spanH: '%n h',
+    profileName: 'Name for this Chrome',
+    profilePlaceholder: 'e.g. Work',
+    profileSaved: 'This Chrome is now called "%l"',
+    profileCleared: 'Name cleared',
+    protectTitle: 'Protected sites',
+    protectEmpty: 'DSH asks you before acting on sites you add here',
+    protectCurrent: 'Protect this site (%h)',
+    protectPlaceholder: 'Type a site, press Enter',
+    protectAdd: 'Add',
+    protectRemove: 'Stop protecting %h',
+    protectAdded: 'Protected %h: DSH will ask you first',
+    protectExists: '%h is already on the list',
+    protectRemoved: 'No longer protecting %h',
+    protectInvalid: 'Couldn\'t read that; try something like bank.example.com',
+    protectTooMany: 'The list is full; remove a few first',
     tool: {
       browser_tabs: 'Tabs', browser_read: 'Read page', browser_click: 'Click', browser_input: 'Type',
       browser_nav: 'Navigate', browser_screenshot: 'Screenshot', browser_eval: 'Run script', browser_wait: 'Wait',
       browser_dialog: 'Dialog', browser_drag: 'Drag', browser_devtools: 'DevTools', browser_download: 'Download',
-      browser_fill: 'Fill form', browser_handoff: 'Hand over to you',
+      browser_fill: 'Fill form', browser_handoff: 'Hand over to you', browser_record: 'Record',
     },
     op: {
       tabs: 'List tabs', open: 'Open tab', close: 'Close tab', activate: 'Switch tab', text: 'Read text', html: 'Read HTML',
@@ -280,6 +314,9 @@ const I18N = {
       'cdp:Input.dispatchMouseEvent': 'Mouse', 'cdp:Page.captureScreenshot': 'Screenshot', 'cdp:Page.reload': 'Reload',
       'cdp:Page.navigateToHistoryEntry': 'Back/forward', 'cdp:Network.getResponseBody': 'Response body',
       clickAndDownload: 'Click & download', handoff: 'Hand over to you', networkIdle: 'Wait for network idle', waitNewTab: 'Wait for new tab', diagnostics: 'Diagnostics',
+      recordStart: 'Start recording', recordStop: 'Stop recording', recordClip: 'Record a clip', shotMarked: 'Annotated screenshot',
+      mockSet: 'Mock a response', mockClear: 'Clear mocks', harStart: 'Start network log', harExport: 'Export network log',
+      frameSnapshot: 'Read embedded page', frameSetField: 'Fill in embedded page', frameSelect: 'Select in embedded page',
     },
   },
   ru: {
@@ -385,11 +422,26 @@ const I18N = {
     agoNow: 'только что',
     agoS: '%n сек. назад', agoM: '%n мин. назад', agoH: '%n ч. назад', agoD: '%n дн. назад',
     spanS: '%n сек.', spanM: '%n мин.', spanH: '%n ч.',
+    profileName: 'Имя этого Chrome',
+    profilePlaceholder: 'напр. Работа',
+    profileSaved: 'Теперь этот Chrome называется «%l»',
+    profileCleared: 'Имя очищено',
+    protectTitle: 'Защищённые сайты',
+    protectEmpty: 'Прежде чем действовать на этих сайтах, DSH спросит вас',
+    protectCurrent: 'Защитить этот сайт (%h)',
+    protectPlaceholder: 'Введите сайт и нажмите Enter',
+    protectAdd: 'Добавить',
+    protectRemove: 'Больше не защищать %h',
+    protectAdded: '%h защищён: DSH сначала спросит вас',
+    protectExists: '%h уже в списке',
+    protectRemoved: '%h больше не защищён',
+    protectInvalid: 'Не удалось разобрать адрес — попробуйте вида bank.example.com',
+    protectTooMany: 'Список заполнен — сначала удалите несколько',
     tool: {
       browser_tabs: 'Вкладки', browser_read: 'Чтение', browser_click: 'Клик', browser_input: 'Ввод',
       browser_nav: 'Переход', browser_screenshot: 'Скриншот', browser_eval: 'Скрипт', browser_wait: 'Ожидание',
       browser_dialog: 'Диалог', browser_drag: 'Перетаскивание', browser_devtools: 'DevTools', browser_download: 'Загрузка',
-      browser_fill: 'Заполнение формы', browser_handoff: 'Передача вам',
+      browser_fill: 'Заполнение формы', browser_handoff: 'Передача вам', browser_record: 'Запись экрана',
     },
     op: {
       tabs: 'Список вкладок', open: 'Открыть вкладку', close: 'Закрыть вкладку', activate: 'Переключить вкладку', text: 'Текст', html: 'HTML',
@@ -400,6 +452,9 @@ const I18N = {
       'cdp:Input.dispatchMouseEvent': 'Мышь', 'cdp:Page.captureScreenshot': 'Скриншот', 'cdp:Page.reload': 'Обновить',
       'cdp:Page.navigateToHistoryEntry': 'Назад/вперёд', 'cdp:Network.getResponseBody': 'Ответ сервера',
       clickAndDownload: 'Клик и загрузка', handoff: 'Передача вам', networkIdle: 'Ожидание сети', waitNewTab: 'Ожидание вкладки', diagnostics: 'Диагностика',
+      recordStart: 'Начать запись', recordStop: 'Остановить запись', recordClip: 'Записать фрагмент', shotMarked: 'Скриншот с пометками',
+      mockSet: 'Подмена ответа', mockClear: 'Снять подмены', harStart: 'Начать журнал сети', harExport: 'Экспорт журнала сети',
+      frameSnapshot: 'Чтение встроенной страницы', frameSetField: 'Ввод во встроенной странице', frameSelect: 'Выбор во встроенной странице',
     },
   },
 }
@@ -428,6 +483,7 @@ function applyStatic() {
     el.title = T(el.dataset.i18nTitle)
     el.setAttribute('aria-label', el.title)
   }
+  for (const el of document.querySelectorAll('[data-i18n-placeholder]')) el.placeholder = T(el.dataset.i18nPlaceholder)
 }
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
@@ -620,6 +676,46 @@ function renderSettings(st) {
   const win = document.querySelector('input[data-act="window"]')
   const ownWindow = st.ownWindow !== false
   if (win.checked !== ownWindow) win.checked = ownWindow
+  // 名字框：正在打字（有焦点）或正在存时不跟着刷新改，不然字打到一半被盖掉
+  const name = $('profileName')
+  const label = (st.profile && st.profile.label) || ''
+  if (document.activeElement !== name && !name.__saving && name.value !== label) name.value = label
+}
+
+// ── 受保护网站 ──────────────────────────────────────────────────────────────
+
+/**
+ * 清单和「保护当前网站」按钮拼成一段 html，内容真变了才重画（setHTML）：移除按钮在按下和松开之间不会被换掉。
+ * 空着时只给一行温和的说明；当前标签页还没受保护，就给一个一键保护它的按钮。
+ */
+function renderProtect(st) {
+  const sites = Array.isArray(st.protectedSites) ? st.protectedSites : []
+  setText($('protectCount'), String(sites.length))
+  const cur = st.activeTabHost && !st.activeTabProtected ? st.activeTabHost : ''
+  const quick = cur
+    ? `<button class="chip" type="button" data-act="protectCurrent" data-site="${esc(cur)}">${ICON.shield}<span>${esc(T('protectCurrent', { h: cur }))}</span></button>`
+    : ''
+  const list = sites.length
+    ? `<div class="sites">${sites.map((p) => `<span class="site"><span class="site-name" title="${esc(p)}">${esc(p)}</span><button class="site-x" type="button" data-act="unprotect" data-site="${esc(p)}" title="${esc(T('protectRemove', { h: p }))}" aria-label="${esc(T('protectRemove', { h: p }))}">${ICON.x}</button></span>`).join('')}</div>`
+    : `<p class="protect-hint">${esc(T('protectEmpty'))}</p>`
+  setHTML($('protectList'), `<div class="protect-body">${list}${quick}</div>`)
+}
+
+/** 后台回的错：网址看不懂、清单满了说人话，别的原样给 */
+function siteError(r) {
+  const e = String((r && r.error) || '?')
+  if (/^INVALID_SITE\b/.test(e)) return T('protectInvalid')
+  if (/^TOO_MANY_SITES\b/.test(e)) return T('protectTooMany')
+  return T('failedToast', { e })
+}
+
+async function protect(site) {
+  const r = await ask('addProtectedSite', { site })
+  if (!r || r.error) { toast(siteError(r)); return false }
+  render(r)
+  const p = (r.siteResult && r.siteResult.pattern) || site
+  toast(r.siteResult && r.siteResult.added === false ? T('protectExists', { h: p }) : T('protectAdded', { h: p }))
+  return true
 }
 
 // ── 会话 ────────────────────────────────────────────────────────────────────
@@ -775,6 +871,7 @@ function render(st) {
   setText($('ver'), `v${st.version}`)
   renderStatus(st)
   renderSettings(st)
+  renderProtect(st)
   renderSessions(st)
   renderActivity(st)
   $('releaseAll').disabled = !st.attachedCount
@@ -865,6 +962,24 @@ document.addEventListener('click', async (ev) => {
     case 'copyPkg':
       copy(PKG, T('pkgCopied'))
       break
+    case 'protectCurrent':
+      btn.disabled = true
+      await protect(btn.dataset.site)
+      btn.disabled = false
+      break
+    case 'unprotect': {
+      const site = btn.dataset.site
+      btn.disabled = true
+      const r = await ask('removeProtectedSite', { site })
+      if (!r || r.error) {
+        btn.disabled = false
+        toast(siteError(r))
+        break
+      }
+      render(r)
+      toast(T('protectRemoved', { h: site }))
+      break
+    }
     case 'fileAccess':
       // 扩展详情页：「允许访问文件网址」就在里面。切换后 Chrome 会重载扩展，这个弹窗也会跟着关掉
       chrome.tabs.create({ url: `chrome://extensions/?id=${chrome.runtime.id}` })
@@ -912,6 +1027,36 @@ document.addEventListener('error', (ev) => {
   s.innerHTML = ICON.globe
   img.replaceWith(s.firstChild)
 }, true)
+
+// 受保护网站：输入框回车添加（成功才清空，看不懂的网址留着让人改）
+$('protectForm').addEventListener('submit', async (ev) => {
+  ev.preventDefault()
+  const input = $('protectInput')
+  const site = input.value.trim()
+  if (!site) return
+  if (await protect(site)) input.value = ''
+})
+
+// 这个 Chrome 的名字：回车或点别处存；没存成就退回后台确认过的名字
+const profileInput = $('profileName')
+profileInput.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter') { ev.preventDefault(); profileInput.blur() }
+})
+profileInput.addEventListener('change', async () => {
+  const label = profileInput.value.trim()
+  profileInput.__saving = true
+  const r = await ask('setProfileLabel', { label })
+  profileInput.__saving = false
+  if (!r || r.error) {
+    profileInput.value = (last && last.profile && last.profile.label) || ''
+    toast(T('settingFailed', { e: (r && r.error) || '?' }))
+    return
+  }
+  render(r)
+  const saved = (r.profile && r.profile.label) || ''
+  profileInput.value = saved
+  toast(saved ? T('profileSaved', { l: saved }) : T('profileCleared'))
+})
 
 $('moreAct').addEventListener('click', () => {
   showAllActivity = !showAllActivity

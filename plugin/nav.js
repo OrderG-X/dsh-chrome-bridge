@@ -10,6 +10,13 @@ import { tt } from './i18n/index.js'
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
+/** 轮询里遇到这些错要立刻往上抛：用户在操作 / 拒绝了 / 确认来晚了 / 扩展没回，接着重试只会反复弹窗、白等 */
+const FATAL_CODES = new Set(['USER_ACTIVE', 'USER_DENIED_SENSITIVE', 'CONFIRM_LATE', 'EXTENSION_TIMEOUT'])
+const isFatal = (e) => FATAL_CODES.has(e && e.code) ||
+  /^(USER_ACTIVE|USER_DENIED_SENSITIVE|CONFIRM_LATE)\b/.test(String((e && e.message) || ''))
+/** 等扩展那边的操作：外层超时 = 确认上限 60 秒 + 执行时限 + 传输余量，别在用户看确认窗或执行中被提前掐断 */
+const extensionWaitMs = (ms) => ms + 65_000
+
 export async function historyNav(call, tabId, action, timeoutMs = 20000) {
   // 只读的探测不带 userGesture（不白送页面一次「用户激活」）
   const ev = async (expression) => (await call('eval', { tabId, expression, userGesture: false })).value
@@ -32,7 +39,8 @@ export async function historyNav(call, tabId, action, timeoutMs = 20000) {
     await sleep(250)
     try {
       last = await ev('({ mark: !!window.__dshNavMark, ready: document.readyState, url: location.href, title: document.title })')
-    } catch {
+    } catch (e) {
+      if (isFatal(e)) throw e
       continue // 跳转途中执行上下文没了，下一轮再看
     }
     if (last && last.ready === 'complete' && (!last.mark || last.url !== before)) return { ...last, done: true }
@@ -62,17 +70,21 @@ export async function waitUntil(call, tabId, { selector, text, url, gone = false
     what = selector
   }
   const expression = gone ? `!(${cond})` : `!!(${cond})`
-  const start = Date.now()
-  while (Date.now() - start < timeoutMs) {
+  let start = null
+  while (start === null || Date.now() - start < timeoutMs) {
     try {
-      if ((await call('eval', { tabId, expression, userGesture: false })).value) {
+      const matched = (await call('eval', { tabId, expression, userGesture: false })).value
+      if (start === null) start = Date.now()
+      if (matched) {
         return tt('res.wait.ok', {
           state: gone ? tt('res.wait.goneState') : tt('res.wait.found'),
           what,
           ms: `${Date.now() - start}ms`,
         })
       }
-    } catch {
+    } catch (e) {
+      if (isFatal(e)) throw e
+      if (start === null) start = Date.now()
       // 页面正在跳转，执行上下文没了 —— 下一轮再看
     }
     await sleep(300)
@@ -98,11 +110,11 @@ export async function waitForExtension(call, tabId, { responseUrl, newTab, url, 
   if (newTab) {
     const r = await requireExtensionOp(call, 'waitNewTab', {
       openerTabId: tabId, urlFilter: url || undefined, timeoutMs, since,
-    }, timeoutMs + 15_000)
+    }, extensionWaitMs(timeoutMs))
     return tt('res.wait.newTab', { tab: r.tabId, url: r.url })
   }
   const match = responseUrl ? { urlFilter: responseUrl, since } : { idleMs: 500 }
-  const r = await requireExtensionOp(call, 'networkIdle', { tabId, ...match, timeoutMs }, timeoutMs + 15_000)
+  const r = await requireExtensionOp(call, 'networkIdle', { tabId, ...match, timeoutMs }, extensionWaitMs(timeoutMs))
   return r.matched
     ? tt('res.wait.response', { method: r.method, status: r.status, url: r.url })
     : tt('res.wait.networkIdle', { ms: r.waitedMs })

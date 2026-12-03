@@ -459,7 +459,7 @@ try {
     applyFixture('en')
     try {
       const run = (name, params) => tools.get(name).execute({ tab: '8', ...params }, { sessionId: 'fixture' })
-      assert.equal(tools.size, 14)
+      assert.equal(tools.size, 15)
       const partial = await run('browser_fill', {
         fields: [{ ref: ref(field), value: 'changed' }, { ref: 999999, value: 'gone' }, { ref: ref(checkbox), action: 'check', checked: true }],
         submitRef: ref(button),

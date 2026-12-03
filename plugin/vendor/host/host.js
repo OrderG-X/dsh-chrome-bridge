@@ -23,11 +23,14 @@ import crypto from 'node:crypto'
 // Windows 上 %TEMP% 本来就是每个用户自己的目录
 const WIN = process.platform === 'win32'
 const DIR = process.env.DSH_BRIDGE_DIR || (WIN ? path.join(os.tmpdir(), 'dsh-bridge') : `/tmp/dsh-bridge-${process.getuid()}`)
+const HOSTS_DIR = path.join(DIR, 'hosts')
 const TOKEN_FILE = process.env.DSH_BRIDGE_TOKEN || path.join(DIR, 'dsh-bridge.token')
 const UNIX_SOCK = process.env.DSH_BRIDGE_SOCK || path.join(DIR, 'dsh-bridge.sock')
 const LOG_FILE = process.env.DSH_BRIDGE_LOG || path.join(DIR, 'dsh-bridge.log')
 const TIMEOUT_MS = Number(process.env.DSH_BRIDGE_TIMEOUT_MS || 45000)
 const MAX_TIMEOUT_MS = 10 * 60_000
+const HEARTBEAT_MS = Number(process.env.DSH_BRIDGE_HEARTBEAT_MS || 30_000)
+const STALE_MS = 120_000
 const STANDALONE = process.argv.includes('--standalone') || process.stdin.isTTY
 const { O_WRONLY, O_CREAT, O_EXCL, O_TRUNC, O_NOFOLLOW } = fs.constants
 
@@ -36,6 +39,33 @@ const hostHash = () => crypto.createHash('sha256').update(fs.readFileSync(hostFi
 const HOST_HASH = hostHash()
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 const TOKEN = crypto.randomBytes(24).toString('hex')
+const REGISTRY_FILE = path.join(HOSTS_DIR, `${process.pid}.json`)
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (e) {
+    return e.code === 'EPERM'
+  }
+}
+
+function isUnixSocket(sockPath) {
+  if (WIN) return true
+  if (typeof sockPath !== 'string' || !sockPath) return false
+  try { return fs.lstatSync(sockPath).isSocket() } catch { return false }
+}
+
+function isEntryAlive(data, now = Date.now()) {
+  if (!data || typeof data !== 'object') return false
+  if (!isPidAlive(data.pid)) return false
+  const ts = Number(data.lastSeenAt || data.startedAt || 0)
+  if (!Number.isFinite(ts) || ts <= 0 || now - ts > STALE_MS || ts - now > STALE_MS) return false
+  if (typeof data.socket !== 'string' || !data.socket) return false
+  if (!isUnixSocket(data.socket)) return false
+  return true
+}
 
 /** 没有就建（0700）；有的话必须是自己的真目录（不是软链接），权限多了就收回 0700 */
 function privateDir(dir) {
@@ -46,7 +76,7 @@ function privateDir(dir) {
 }
 
 try {
-  for (const d of new Set([...(WIN ? [] : [UNIX_SOCK]), TOKEN_FILE, LOG_FILE].map((f) => path.dirname(f)))) privateDir(d)
+  for (const d of new Set([DIR, HOSTS_DIR, ...(WIN ? [] : [UNIX_SOCK]), TOKEN_FILE, LOG_FILE].map((f) => (f === DIR || f === HOSTS_DIR ? f : path.dirname(f))))) privateDir(d)
 } catch (e) {
   process.stderr.write(`dsh-bridge: ${e.message}\n`)   // Chrome 会把宿主的 stderr 记进它自己的日志
   process.exit(1)
@@ -61,9 +91,11 @@ const PIPE_RE = new RegExp(`^dsh-bridge-${PIPE_SCOPE}-\\d{17}-[0-9a-f]+$`)
 const SOCK = WIN
   ? process.env.DSH_BRIDGE_SOCK || `\\\\.\\pipe\\dsh-bridge-${PIPE_SCOPE}-${String(Math.round((performance.timeOrigin + performance.now()) * 1000)).padStart(17, '0')}-${crypto.randomBytes(12).toString('hex')}`
   : UNIX_SOCK
+const HOST_SOCK = WIN ? SOCK : path.join(DIR, `h-${process.pid}.sock`)
 // Unix：先在同目录一个只属于自己的临时名字上监听、记下 inode，再原子改名成公开路径。
 // 直接在公开路径上监听的话，监听完、记 inode 之前要是另一个宿主刚好接管，就会把人家的 inode 记成自己的
 const BIND_PATH = WIN ? SOCK : path.join(path.dirname(SOCK), `.s${process.pid}`)
+const HOST_BIND_PATH = WIN ? HOST_SOCK : path.join(DIR, `.h${process.pid}`)
 
 // 日志：开一次、不跟软链接（O_NOFOLLOW），之后一直往这个 fd 写
 let logFd = null
@@ -96,7 +128,7 @@ function writeToken() {
   } finally { fs.rmSync(tmp, { force: true }) }
 }
 
-// ── 与 Chrome 扩展的 native messaging 管道 ──────────────────────────────────
+// ── 宿主注册表与元数据 ──────────────────────────────────────────────────────
 
 let extReady = false
 let lastExtMsg = 0
@@ -104,6 +136,126 @@ const STARTED_AT = Date.now()
 let served = 0          // 处理过多少次 socket 请求（给扩展弹窗看）
 let lastClientAt = 0
 let listening = false
+let isPrimary = false
+let instanceId = `pid-${process.pid}`
+const meta = { extId: '', extVersion: '', browser: '', label: '', focusedAt: 0 }
+
+function updateMeta(msg) {
+  let changed = false
+  if (typeof msg.instanceId === 'string' && /^[A-Za-z0-9_-]{1,48}$/.test(msg.instanceId) && msg.instanceId !== instanceId) {
+    instanceId = msg.instanceId
+    changed = true
+  }
+  for (const k of ['extId', 'extVersion', 'browser', 'label']) {
+    if (typeof msg[k] === 'string' && msg[k] !== meta[k]) {
+      meta[k] = msg[k].slice(0, 128)
+      changed = true
+    }
+  }
+  if (typeof msg.focusedAt === 'number' && Number.isFinite(msg.focusedAt) && msg.focusedAt !== meta.focusedAt) {
+    meta.focusedAt = msg.focusedAt
+    changed = true
+  }
+  return changed
+}
+
+/** 原子写入本宿主在 DIR/hosts/<pid>.json 的注册记录（0600，防软链接） */
+function writeRegistry() {
+  if (!listening) return
+  try {
+    privateDir(HOSTS_DIR)
+    const now = Date.now()
+    const payload = {
+      id: instanceId,
+      pid: process.pid,
+      socket: HOST_SOCK,
+      token: TOKEN,
+      extId: meta.extId,
+      extVersion: meta.extVersion,
+      browser: meta.browser,
+      label: meta.label,
+      hostHash: HOST_HASH,
+      startedAt: STARTED_AT,
+      lastSeenAt: now,
+      focusedAt: meta.focusedAt,
+      extConnected: extReady,
+      isPrimary,
+    }
+    const tmp = `${REGISTRY_FILE}.${process.pid}.tmp`
+    try { fs.unlinkSync(tmp) } catch {}
+    const fd = fs.openSync(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+    try { fs.writeSync(fd, JSON.stringify(payload, null, 2) + '\n') } finally { fs.closeSync(fd) }
+    try {
+      for (let retries = 0; ; retries++) {
+        try { fs.renameSync(tmp, REGISTRY_FILE); break } catch (e) {
+          if (!WIN || retries >= 3 || !['EPERM', 'EBUSY'].includes(e.code)) throw e
+          pause(50)
+        }
+      }
+    } finally { fs.rmSync(tmp, { force: true }) }
+  } catch (e) {
+    log('写注册文件失败:', String(e))
+  }
+}
+
+/** 清理 DIR/hosts/ 里已死 PID、过期心跳或缺 socket 的死注册文件，以及残留的 h-<deadPid>.sock */
+function cleanupDeadHosts() {
+  const now = Date.now()
+  try {
+    const entries = fs.readdirSync(HOSTS_DIR)
+    for (const name of entries) {
+      if (!name.endsWith('.json')) continue
+      const full = path.join(HOSTS_DIR, name)
+      let pid = Number(name.slice(0, -5))
+      let data = null
+      try {
+        const st = fs.lstatSync(full)
+        if (!st.isFile()) continue
+        data = JSON.parse(fs.readFileSync(full, 'utf8'))
+        if (Number.isInteger(data?.pid) && data.pid > 0) pid = data.pid
+      } catch {}
+      if (pid === process.pid) continue
+      if (!isEntryAlive(data, now)) {
+        try { fs.rmSync(full, { force: true }) } catch {}
+        if (!WIN && Number.isInteger(pid) && pid > 0) {
+          try { fs.rmSync(path.join(DIR, `h-${pid}.sock`), { force: true }) } catch {}
+        }
+      }
+    }
+  } catch {}
+  if (!WIN) {
+    try {
+      for (const name of fs.readdirSync(DIR)) {
+        const m = /^h-(\d+)\.sock$/.exec(name)
+        if (!m) continue
+        const pid = Number(m[1])
+        if (pid !== process.pid && !isPidAlive(pid)) {
+          try { fs.rmSync(path.join(DIR, name), { force: true }) } catch {}
+        }
+      }
+    } catch {}
+  }
+}
+
+/** 扫描 DIR/hosts/ 检查是否有活着的兄弟宿主占着主入口 */
+function hasAliveSiblingPrimary(matchSocket = null) {
+  const now = Date.now()
+  try {
+    for (const name of fs.readdirSync(HOSTS_DIR)) {
+      if (!name.endsWith('.json')) continue
+      const full = path.join(HOSTS_DIR, name)
+      try {
+        const st = fs.lstatSync(full)
+        if (!st.isFile()) continue
+        const data = JSON.parse(fs.readFileSync(full, 'utf8'))
+        if (!data || data.pid === process.pid || !isEntryAlive(data, now)) continue
+        if (matchSocket && data.socket === matchSocket) return true
+        if (data.isPrimary) return true
+      } catch {}
+    }
+  } catch {}
+  return false
+}
 
 function toExtension(obj) {
   const payload = Buffer.from(JSON.stringify(obj), 'utf8')
@@ -145,8 +297,14 @@ function onExtensionMessage(raw) {
   let msg
   try { msg = JSON.parse(raw) } catch (e) { log('扩展消息不是 JSON:', String(e)); return }
   if (!msg || typeof msg !== 'object') return
+  const wasReady = extReady
   extReady = true
   lastExtMsg = Date.now()
+  let metaChanged = false
+  if (msg.hostMeta || msg.hello || msg.hostHello) {
+    metaChanged = updateMeta(msg)
+  }
+  if (!wasReady || metaChanged) writeRegistry()
 
   if (msg.chunk) {
     const { id, data, chunk: { seq, total } } = msg
@@ -173,12 +331,13 @@ function onExtensionMessage(raw) {
       } catch { return failChunk(id, '扩展分片重组失败') }
     } else return
   }
-  if (msg.keepalive) return
+  if (msg.keepalive || msg.hostMeta || msg.hostHello) return
   if (msg.hostPing) {
     // 扩展弹窗要看的：宿主活着没、socket 在不在听、最近一次被调用是什么时候
     try {
       toExtension({ hostPong: true, pid: process.pid, startedAt: STARTED_AT, node: process.version,
-        socket: SOCK, hostHash: HOST_HASH, socketOk: listening && (WIN || fs.existsSync(SOCK)), served, lastClientAt, pending: waiting.size })
+        socket: isPrimary ? SOCK : HOST_SOCK, hostSocket: HOST_SOCK, instanceId, hostHash: HOST_HASH,
+        socketOk: listening && (WIN || fs.existsSync(HOST_SOCK)), served, lastClientAt, pending: waiting.size })
     } catch (e) { log('回 hostPong 失败:', String(e)) }
     return
   }
@@ -274,70 +433,203 @@ function handleLine(sock, line) {
   if (req.op === 'status') {
     return reply(sock, {
       id: req.id, ok: true,
-      result: { pid: process.pid, hostHash: HOST_HASH, extConnected: extReady, lastExtMsg,
-                socket: SOCK, standalone: STANDALONE, pending: waiting.size },
+      result: {
+        pid: process.pid, hostHash: HOST_HASH, extConnected: extReady, lastExtMsg,
+        socket: isPrimary ? SOCK : HOST_SOCK, hostSocket: HOST_SOCK, registryFile: REGISTRY_FILE,
+        instanceId, label: meta.label, browser: meta.browser, focusedAt: meta.focusedAt,
+        standalone: STANDALONE, pending: waiting.size,
+      },
     })
   }
   forwardToExtension(sock, req)
 }
 
-function startServer() {
-  if (!WIN) { try { fs.unlinkSync(BIND_PATH) } catch {} }   // 同 pid 的上一个进程留下的
-
-  const server = net.createServer((sock) => {
-    const authLimit = 64 * 1024
-    const lineLimit = 32 * 1024 * 1024
-    let buffer = Buffer.alloc(0)
-    let bytes = 0
-    sock.on('data', (data) => {
-      let start = 0
-      while (start < data.length) {
-        const end = data.indexOf(10, start)
-        const part = data.subarray(start, end < 0 ? data.length : end)
-        const size = bytes + part.length
-        if (size > lineLimit) return sock.destroy()
-        if (!sock.authenticated && size > authLimit) {
-          // cb 和插件把 token 放在第一个字段。先验证有界前缀，大请求也能沿用单行协议。
-          const prefix = Buffer.concat([buffer.subarray(0, bytes), part], authLimit).toString('utf8')
-          if (/^\s*\{\s*"token"\s*:\s*"([a-f0-9]+)"\s*[,}]/.exec(prefix)?.[1] !== TOKEN) return sock.destroy()
-          sock.authenticated = true
-        }
-        if (size > buffer.length) {
-          const next = Buffer.allocUnsafe(Math.min(lineLimit, Math.max(size, buffer.length * 2)))
-          buffer.copy(next, 0, 0, bytes)
-          buffer = next
-        }
-        part.copy(buffer, bytes)
-        bytes = size
-        if (end < 0) return
-        const line = buffer.toString('utf8', 0, size).trim()
-        if (line) handleLine(sock, line)
-        bytes = 0
-        buffer = Buffer.alloc(0)
-        start = end + 1
+function onClientConnection(sock) {
+  const authLimit = 64 * 1024
+  const lineLimit = 32 * 1024 * 1024
+  let buffer = Buffer.alloc(0)
+  let bytes = 0
+  sock.on('data', (data) => {
+    let start = 0
+    while (start < data.length) {
+      const end = data.indexOf(10, start)
+      const part = data.subarray(start, end < 0 ? data.length : end)
+      const size = bytes + part.length
+      if (size > lineLimit) return sock.destroy()
+      if (!sock.authenticated && size > authLimit) {
+        // cb 和插件把 token 放在第一个字段。先验证有界前缀，大请求也能沿用单行协议。
+        const prefix = Buffer.concat([buffer.subarray(0, bytes), part], authLimit).toString('utf8')
+        if (/^\s*\{\s*"token"\s*:\s*"([a-f0-9]+)"\s*[,}]/.exec(prefix)?.[1] !== TOKEN) return sock.destroy()
+        sock.authenticated = true
       }
-    })
-    sock.on('error', () => {})
+      if (size > buffer.length) {
+        const next = Buffer.allocUnsafe(Math.min(lineLimit, Math.max(size, buffer.length * 2)))
+        buffer.copy(next, 0, 0, bytes)
+        buffer = next
+      }
+      part.copy(buffer, bytes)
+      bytes = size
+      if (end < 0) return
+      const line = buffer.toString('utf8', 0, size).trim()
+      if (line) handleLine(sock, line)
+      bytes = 0
+      buffer = Buffer.alloc(0)
+      start = end + 1
+    }
   })
+  sock.on('error', () => {})
+}
 
-  server.on('error', (e) => { log('socket 服务出错:', String(e)); shutdown(1) })
-  server.listen(BIND_PATH, () => {
+function probeUnixSocket(sockPath) {
+  return new Promise((resolve) => {
+    const s = net.connect(sockPath)
+    let settled = false
+    const done = (alive) => {
+      if (settled) return
+      settled = true
+      try { s.destroy() } catch {}
+      resolve(alive)
+    }
+    s.setTimeout(500, () => done(false))
+    s.on('connect', () => done(true))
+    s.on('error', () => done(false))
+  })
+}
+
+let primaryServer = null
+let ownHostSock = null
+let hostPublished = false
+let claimingPrimary = false
+
+async function maybeReconcilePrimary() {
+  if (draining || claimingPrimary) return
+  if (isPrimary) {
+    if (!WIN && !isCurrentHost()) {
+      isPrimary = false
+      ownsToken = false
+      published = false
+      log('主入口已被其他宿主接管，降级为非主宿主')
+    }
+    return
+  }
+  if (hasAliveSiblingPrimary()) return
+  if (!WIN) {
+    const existing = fs.lstatSync(SOCK, { throwIfNoEntry: false })
+    if (existing && existing.isSocket() && await probeUnixSocket(SOCK)) return
+    claimingPrimary = true
+    claimPrimaryUnix(false)
+    return
+  }
+  let curPipe = null
+  try { curPipe = fs.readFileSync(TOKEN_FILE, 'utf8').split('\n')[1]?.trim() || null } catch {}
+  if (hasAliveSiblingPrimary(curPipe)) return
+  try {
+    isPrimary = true
+    ownsToken = true
+    writeToken()
+    writeRegistry()
+    log('主宿主已退出，自动补位接管主入口')
+  } catch (e) {
+    isPrimary = false
+    ownsToken = false
+    log('补位写 token 失败:', String(e))
+  }
+}
+
+function finishStartup() {
+  writeRegistry()
+  cleanupDeadHosts()
+  log(`监听 ${HOST_SOCK}${isPrimary && !WIN ? ` + 主入口 ${SOCK}` : ''}（pid ${process.pid}, primary=${isPrimary}, standalone=${STANDALONE}）`)
+  setInterval(healFiles, HEAL_MS).unref()
+  setInterval(() => {
+    if (draining) return
+    cleanupDeadHosts()
+    maybeReconcilePrimary().finally(() => {
+      if (!draining) writeRegistry()
+    })
+  }, HEARTBEAT_MS).unref()
+}
+
+function claimPrimaryUnix(initial = true) {
+  try { fs.unlinkSync(BIND_PATH) } catch {}
+  const srv = net.createServer(onClientConnection)
+  srv.on('error', (e) => {
+    claimingPrimary = false
+    log('主入口 socket 服务出错:', String(e))
+    if (initial) shutdown(1)
+  })
+  srv.listen(BIND_PATH, () => {
+    try {
+      fs.chmodSync(BIND_PATH, 0o600)
+      const st = fs.lstatSync(BIND_PATH)
+      ownSock = { dev: st.dev, ino: st.ino }
+      fs.renameSync(BIND_PATH, SOCK)
+      published = true
+      isPrimary = true
+      ownsToken = true
+      writeToken()
+    } catch (e) {
+      claimingPrimary = false
+      log('放主入口 socket 失败:', String(e))
+      try { srv.close() } catch {}
+      if (initial) return shutdown(1)
+      return
+    }
+    claimingPrimary = false
+    primaryServer = srv
+    if (initial) finishStartup()
+    else {
+      writeRegistry()
+      log(`主宿主已退出，自动补位接管主入口 ${SOCK}`)
+    }
+  })
+}
+
+function startServer() {
+  if (!WIN) { try { fs.unlinkSync(HOST_BIND_PATH) } catch {} }
+
+  const srv = net.createServer(onClientConnection)
+  srv.on('error', (e) => { log('socket 服务出错:', String(e)); shutdown(1) })
+  srv.listen(HOST_BIND_PATH, async () => {
     if (!WIN) {
       try {
-        fs.chmodSync(BIND_PATH, 0o600)
-        const st = fs.lstatSync(BIND_PATH)
-        ownSock = { dev: st.dev, ino: st.ino }
-        fs.renameSync(BIND_PATH, SOCK)   // 原子换上：旧宿主的 socket 文件（活的死的都一样）被顶掉，旧宿主自己会发现
-        published = true
-      } catch (e) { log('放 socket 失败:', String(e)); return shutdown(1) }
+        fs.chmodSync(HOST_BIND_PATH, 0o600)
+        const st = fs.lstatSync(HOST_BIND_PATH)
+        ownHostSock = { dev: st.dev, ino: st.ino }
+        fs.renameSync(HOST_BIND_PATH, HOST_SOCK)
+        hostPublished = true
+      } catch (e) { log('放独立 socket 失败:', String(e)); return shutdown(1) }
+      listening = true
+      if (hasAliveSiblingPrimary()) {
+        isPrimary = false
+        ownsToken = false
+        return finishStartup()
+      }
+      const existing = fs.lstatSync(SOCK, { throwIfNoEntry: false })
+      if (!existing || !existing.isSocket()) return claimPrimaryUnix()
+      const alive = await probeUnixSocket(SOCK)
+      if (alive) {
+        isPrimary = false
+        ownsToken = false
+        return finishStartup()
+      }
+      return claimPrimaryUnix()
     }
     listening = true
-    try { writeToken() } catch (e) { log('写 token 失败:', String(e)); shutdown(1) }
-    log(`监听 ${SOCK}（pid ${process.pid}, standalone=${STANDALONE}）`)
-    setInterval(healFiles, HEAL_MS).unref()
+    let curPipe = null
+    try { curPipe = fs.readFileSync(TOKEN_FILE, 'utf8').split('\n')[1]?.trim() || null } catch {}
+    if (hasAliveSiblingPrimary(curPipe)) {
+      isPrimary = false
+      ownsToken = false
+    } else {
+      isPrimary = true
+      ownsToken = true
+      try { writeToken() } catch (e) { log('写 token 失败:', String(e)); return shutdown(1) }
+    }
+    finishStartup()
   })
 
-  return server
+  return srv
 }
 
 /**
@@ -358,23 +650,15 @@ let draining = false
  * 管道名里带着启动时刻，列一下 \\.\pipe\ 就知道。
  */
 function isCurrentHost() {
+  if (!isPrimary) return false
   if (!WIN) {
     try {
       const st = fs.lstatSync(SOCK)
       return !!ownSock && st.dev === ownSock.dev && st.ino === ownSock.ino
     } catch { return false }
   }
-  const me = path.win32.basename(SOCK)
-  if (!PIPE_RE.test(me)) return ownsToken   // 自己指定的管道名，比不了先后：只在上次见到的 token 是自己的时候补
-  try {
-    return !fs.readdirSync('\\\\.\\pipe\\').some((n) => PIPE_RE.test(n) && n > me)
-  } catch (e) {
-    if (!pipeListFailed) log('列不出命名管道，退回看上次见到的 token 是不是自己的:', String(e))
-    pipeListFailed = true
-    return ownsToken
-  }
+  return true
 }
-let pipeListFailed = false
 
 let sockGone = false
 function healFiles() {
@@ -384,17 +668,23 @@ function healFiles() {
       if (hostHash() !== HOST_HASH) { log('宿主文件已升级，排空后退出'); return drainThenExit() }
     } catch (e) { log('读取宿主文件失败:', String(e)) }
   }
-  if (!WIN && !fs.existsSync(SOCK)) {
-    // 隔一秒再看一眼：别的宿主退出时会把 socket 挪开一瞬间（见 shutdown），别被这一下骗了
-    sockGone = true
-    setTimeout(() => {
-      sockGone = false
-      if (fs.existsSync(SOCK)) return
-      log('socket 文件被删了（系统清理临时目录？）')
-      if (!STANDALONE) drainThenExit()   // 扩展那边断开就会重连、拉起新宿主
-    }, 1000).unref()
-    return
+  if (!WIN) {
+    const missingHost = hostPublished && !fs.existsSync(HOST_SOCK)
+    const missingPrimary = isPrimary && published && !fs.existsSync(SOCK)
+    if (missingHost || missingPrimary) {
+      // 隔一秒再看一眼：别的宿主退出时会把 socket 挪开一瞬间（见 shutdown），别被这一下骗了
+      sockGone = true
+      setTimeout(() => {
+        sockGone = false
+        if ((!missingHost || fs.existsSync(HOST_SOCK)) && (!missingPrimary || fs.existsSync(SOCK))) return
+        log('socket 文件被删了（系统清理临时目录？）')
+        if (!STANDALONE) drainThenExit()   // 扩展那边断开就会重连、拉起新宿主
+      }, 1000).unref()
+      return
+    }
   }
+  if (!fs.existsSync(REGISTRY_FILE)) writeRegistry()
+  if (!isPrimary) return
   let cur = null
   try {
     cur = fs.readFileSync(TOKEN_FILE, 'utf8')
@@ -443,14 +733,26 @@ let server = null
 /** 自己建的那个 socket 文件（dev+inode）：退出时只删它，别把后来接管的新宿主的 socket 删了 */
 let ownSock = null
 let published = false   // 已经改名成公开路径了（没成功的话公开路径上的东西跟自己无关，退出时别碰）
-function shutdown(code) {
+let cleanedUp = false
+
+function cleanupOwnFiles() {
+  if (cleanedUp) return
+  cleanedUp = true
   // 不调 server.close()：Node 关 Unix socket 服务时会按路径无条件 unlink（实测），
   // 正好会删掉后来接管的新宿主的 socket。反正马上退出，fd 由系统回收。
+  try { fs.rmSync(REGISTRY_FILE, { force: true }) } catch {}
   try {
     if (WIN) {
       // 命名管道随进程消失；token 文件还指着自己的管道就删掉，免得客户端连一个不存在的管道
-      if (fs.readFileSync(TOKEN_FILE, 'utf8').split('\n')[1]?.trim() === SOCK) fs.unlinkSync(TOKEN_FILE)
+      if (isPrimary && fs.readFileSync(TOKEN_FILE, 'utf8').split('\n')[1]?.trim() === SOCK) fs.unlinkSync(TOKEN_FILE)
     } else {
+      try { fs.unlinkSync(HOST_BIND_PATH) } catch {}
+      if (hostPublished) {
+        try {
+          const hst = fs.lstatSync(HOST_SOCK)
+          if (ownHostSock && hst.dev === ownHostSock.dev && hst.ino === ownHostSock.ino) fs.unlinkSync(HOST_SOCK)
+        } catch {}
+      }
       try { fs.unlinkSync(BIND_PATH) } catch {}   // 还没来得及改名就退了
       // 只删自己的 socket 文件：先原子挪到自己的临时名再看是谁的（先看再删的话，中间新宿主刚好换上来就会删错）。
       // 挪下来的是新宿主的就放回去（link 不覆盖：放回之前又来了更新的，就不用放了）
@@ -462,22 +764,28 @@ function shutdown(code) {
             fs.linkSync(BIND_PATH, SOCK)
           } catch (e) {
             // 放不回去（不是因为已经有更新的了）：改名挪回去，挪不回也别删，那是别人的
-            if (e.code !== 'EEXIST') { try { fs.renameSync(BIND_PATH, SOCK) } catch {} ; process.exit(code) }
+            if (e.code !== 'EEXIST') { try { fs.renameSync(BIND_PATH, SOCK) } catch {} ; return }
           }
         }
         fs.unlinkSync(BIND_PATH)
       }
     }
   } catch {}
+}
+
+function shutdown(code) {
+  cleanupOwnFiles()
   process.exit(code)
 }
 
 const socketLimit = process.platform === 'darwin' ? 103 : 107
-if (!WIN && [BIND_PATH, SOCK].some((p) => Buffer.byteLength(p) > socketLimit)) {
+if (!WIN && [BIND_PATH, SOCK, HOST_BIND_PATH, HOST_SOCK].some((p) => Buffer.byteLength(p) > socketLimit)) {
   process.stderr.write(`Unix socket 路径超过 ${socketLimit} 字节，请缩短 DSH_BRIDGE_DIR 或 DSH_BRIDGE_SOCK\n`)
   process.exit(1)
 }
 server = startServer()
 process.on('SIGTERM', () => shutdown(0))
 process.on('SIGINT', () => shutdown(0))
+process.on('SIGHUP', () => shutdown(0))
+process.on('exit', cleanupOwnFiles)
 log('宿主启动', { STANDALONE, node: process.version })

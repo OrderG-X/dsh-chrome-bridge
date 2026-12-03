@@ -11,6 +11,9 @@
  *   ⑨ 设置卡：轮询是模块级共享的一份；写操作期间的旧轮询作废；切回前台立刻刷
  *   ⑩ 弹窗：交接按钮绑 id、看后台确认；三个开关失败就退回原样、不报成功
  *   ⑪ 页内光标：名牌按实际宽度翻边 / 收窄，不出视口；浮条完成按钮只认真人点击
+ *   ⑫ 确认小窗 confirm.* 和欢迎页 welcome.*：三语对齐、用到的键都在、没人用的键没有、字典外没写死中文
+ *   ⑬ 扩展页面（popup / confirm / welcome）和设置卡 client.js 都没有内联脚本（MV3 CSP 不让跑）
+ *   ⑭ 弹窗的受保护网站卡片：输入框是固定骨架、清单只在内容变了时重画；名字框打字时不被刷新盖掉
  * 纯读文件，不碰浏览器和宿主。
  *
  *   node scratch/test-ui-i18n.mjs
@@ -68,7 +71,7 @@ check('弹窗：带单复数的函数都能算出文字', () => {
 check('弹窗：popup.html 和 popup.js 用到的键都在字典里', () => {
   const html = read(path.join(EXT, 'popup.html'))
   const used = new Set([
-    ...[...html.matchAll(/data-i18n(?:-title)?="([^"]+)"/g)].map((m) => m[1]),
+    ...[...html.matchAll(/data-i18n(?:-title|-placeholder)?="([^"]+)"/g)].map((m) => m[1]),
     ...[...popupJs.matchAll(/\bT\('([a-zA-Z]+)'/g)].map((m) => m[1]),
   ])
   assert.ok(used.size > 40, `只找到 ${used.size} 个键，正则可能没对上`)
@@ -76,7 +79,11 @@ check('弹窗：popup.html 和 popup.js 用到的键都在字典里', () => {
   assert.deepStrictEqual(missing, [], `字典里没有：${missing.join(', ')}`)
 })
 check('弹窗：tool / op 两张表认得新工具和新动作', () => {
-  const need = { tool: ['browser_fill', 'browser_handoff'], op: ['clickAndDownload', 'handoff', 'networkIdle', 'waitNewTab', 'diagnostics'] }
+  const need = {
+    tool: ['browser_fill', 'browser_handoff', 'browser_record'],
+    op: ['clickAndDownload', 'handoff', 'networkIdle', 'waitNewTab', 'diagnostics', 'recordStart', 'recordStop', 'recordClip',
+      'shotMarked', 'mockSet', 'mockClear', 'harStart', 'harExport', 'frameSnapshot', 'frameSetField', 'frameSelect'],
+  }
   for (const lang of Object.keys(I18N)) {
     for (const [table, keys] of Object.entries(need)) {
       const miss = keys.filter((k) => !(k in I18N[lang][table]))
@@ -124,7 +131,7 @@ check('扩展：manifest 走 _locales，每种语言的摘要都在、不超过 
 
 // ⑤ 标签组
 check('标签组：几种语言的组名和老版本的组名都认作「我们的组」', () => {
-  const bg = read(path.join(EXT, 'background.js'))
+  const bg = read(path.join(EXT, 'sw/tabui.js'))
   assert.match(bg, /const OUR_GROUP_TITLES = new Set\(\[\.\.\.Object\.values\(GROUP_TITLES\), 'DSH agent 正在操作'\]\)/)
   assert.doesNotMatch(bg, /tabGroups\.query\(\{ title: GROUP_TITLE/, '按单个组名查会漏掉别的语言和老版本的组')
 })
@@ -257,6 +264,99 @@ check('页内光标：名牌按实际宽度比左右空间，两边都不够就�
 })
 check('页内光标：浮条「完成」按钮只认 isTrusted 的点击', () => {
   assert.match(cursorJs, /btn\.addEventListener\('click', \(ev\) => \{\n\s*if \(!ev\.isTrusted\) return;/)
+})
+
+// ⑫ 确认小窗、欢迎页：各自一份 I18N（const I18N = { … } 到 const LANG = 之间）
+for (const page of ['confirm', 'welcome']) {
+  const js = read(path.join(EXT, `${page}.js`))
+  const html = read(path.join(EXT, `${page}.html`))
+  const from = js.indexOf('const I18N = {')
+  const to = js.indexOf('const LANG = ')
+  const dict = from >= 0 && to > from ? new Function(`${js.slice(from, to)}; return I18N`)() : null
+  check(`${page}：中 / 英 / 俄 三份字典键一样、占位符一样`, () => {
+    assert.ok(dict, `${page}.js 里找不到 const I18N = { … } const LANG =`)
+    assert.deepStrictEqual(Object.keys(dict).sort(), ['en', 'ru', 'zh'])
+    sameShape(dict, page)
+  })
+  check(`${page}：html 和 js 用到的键都在字典里、字典里的键都有人用`, () => {
+    const used = new Set([
+      ...[...html.matchAll(/data-i18n(?:-title|-placeholder)?="([^"]+)"/g)].map((m) => m[1]),
+      ...[...js.matchAll(/\bT\('([a-zA-Z]+)'/g)].map((m) => m[1]),
+    ])
+    assert.ok(used.size >= 5, `${page} 只找到 ${used.size} 个键，正则可能没对上`)
+    const missing = [...used].filter((k) => !(k in dict.zh))
+    assert.deepStrictEqual(missing, [], `字典里没有：${missing.join(', ')}`)
+    const unused = Object.keys(dict.zh).filter((k) => !['tool', 'op'].includes(k) && !used.has(k))
+    assert.deepStrictEqual(unused, [], `没人用：${unused.join(', ')}`)
+  })
+  check(`${page}：js 字典以外不再有写死的中文（注释除外）`, () => {
+    const rest = js.slice(0, from) + js.slice(to)
+    const bad = rest.split('\n').map((l) => l.replace(/\/\/.*$/, '').replace(/\/\*.*?\*\//g, ''))
+      .filter((l) => !/^\s*\*/.test(l) && /[一-鿿]/.test(l))
+    assert.deepStrictEqual(bad.map((l) => l.trim()), [])
+  })
+}
+check('确认小窗：认 Esc = 拒绝、放行只认真人点击、默认焦点在「拒绝」、放行按钮开窗后稍等才能点', () => {
+  const js = read(path.join(EXT, 'confirm.js'))
+  const html = read(path.join(EXT, 'confirm.html'))
+  assert.match(js, /ev\.key === 'Escape'[\s\S]{0,60}decide\(false\)/)
+  assert.match(js, /\$\('allow'\)\.addEventListener\('click', \(ev\) => \{ if \(ev\.isTrusted\) decide\(true\)/)
+  assert.match(js, /confirm: 'decide', nonce: info\.nonce/)
+  assert.match(html, /<button id="deny"[^>]*autofocus/)
+  assert.match(html, /<button id="allow"[^>]*disabled/)
+  assert.doesNotMatch(js, /innerHTML/, '网页标题是网页自己写的，只能 textContent')
+})
+check('欢迎页：轮询 welcome 状态、能复制包名、显示急停快捷键、说明受保护网站', () => {
+  const js = read(path.join(EXT, 'welcome.js'))
+  const html = read(path.join(EXT, 'welcome.html'))
+  assert.match(js, /sendMessage\(\{ welcome: 'state' \}\)/)
+  assert.match(js, /setInterval\(poll, \d+\)/)
+  assert.match(js, /clipboard\.writeText\(PKG\)/)
+  assert.match(js, /const PKG = 'dsh-chrome-bridge'/)
+  assert.match(html, /<code>dsh-chrome-bridge<\/code>/)
+  assert.match(html, /id="stopKey">Alt\+Shift\+X</)
+  assert.match(html, /data-i18n="protectText"/)
+})
+
+// ⑬ 没有内联脚本：<script> 只能 src 引外部文件、不能有 on* 事件属性和 javascript: 链接；js 里不拼可执行字符串
+check('扩展页面（popup / confirm / welcome）没有内联脚本，引用的脚本和样式文件都在', () => {
+  for (const page of ['popup', 'confirm', 'welcome']) {
+    const html = read(path.join(EXT, `${page}.html`))
+    const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)]
+    assert.ok(scripts.length >= 1, `${page}.html 没有 <script src>`)
+    for (const [, attrs, body] of scripts) {
+      assert.match(attrs, /\bsrc="[^"]+\.js"/, `${page}.html 有不带 src 的 <script>`)
+      assert.strictEqual(body.trim(), '', `${page}.html 的 <script src> 里面还写了代码`)
+      const src = /\bsrc="([^"]+)"/.exec(attrs)[1]
+      assert.ok(fs.existsSync(path.join(EXT, src)), `${page}.html 引用的 ${src} 不存在`)
+    }
+    for (const [, href] of html.matchAll(/<link [^>]*href="([^"]+)"/g)) assert.ok(fs.existsSync(path.join(EXT, href)), `${page}.html 引用的 ${href} 不存在`)
+    assert.doesNotMatch(html, /\son[a-z]+\s*=/i, `${page}.html 有 on* 内联事件`)
+    assert.doesNotMatch(html, /javascript:/i, `${page}.html 有 javascript: 链接`)
+    const js = read(path.join(EXT, `${page}.js`))
+    assert.doesNotMatch(js, /\beval\(|new Function\(|setTimeout\(\s*['"`]|setInterval\(\s*['"`]/, `${page}.js 里拼了可执行字符串`)
+  }
+})
+check('设置卡 client.js：不往页面里塞脚本（innerHTML / dangerouslySetInnerHTML / eval / new Function）', () => {
+  assert.doesNotMatch(clientJs, /innerHTML|dangerouslySetInnerHTML|\beval\(|new Function\(|createElement\('script'\)/)
+})
+
+// ⑭ 受保护网站卡片
+check('弹窗：受保护网站输入框是固定骨架，清单只经 setHTML 在内容变了时重画；名字框有焦点时不被刷新盖掉', () => {
+  const html = read(path.join(EXT, 'popup.html'))
+  assert.match(html, /<form class="row protect-add" id="protectForm"[\s\S]*?<input class="field" id="protectInput"/)
+  assert.match(html, /<input class="field small" id="profileName"/)
+  assert.match(popupJs, /setHTML\(\$\('protectList'\), /)
+  assert.doesNotMatch(popupJs, /protectInput[^\n]*innerHTML|protectForm'\)\.innerHTML/)
+  assert.match(popupJs, /document\.activeElement !== name && !name\.__saving/)
+  for (const act of ['protectCurrent', 'unprotect']) assert.ok(popupJs.includes(`data-act="${act}"`), `没有 data-act="${act}"`)
+  assert.match(popupJs, /ask\('addProtectedSite', \{ site \}\)/)
+  assert.match(popupJs, /ask\('removeProtectedSite', \{ site \}\)/)
+  assert.match(popupJs, /ask\('setProfileLabel', \{ label \}\)/)
+})
+check('设置卡：受保护网站只报个数、只提示去 Chrome 里改，没有增删按钮', () => {
+  assert.match(clientJs, /state\.protectedCount/)
+  assert.doesNotMatch(clientJs, /ProtectedSite|action: 'protect|action: 'unprotect/)
 })
 
 console.log(failed ? `\n${failed} 项没过` : '\n全部通过')

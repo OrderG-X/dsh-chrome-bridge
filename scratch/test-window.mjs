@@ -1,5 +1,5 @@
 /**
- * 「新页开在单独窗口」的离线测试：从 background.js 里取出干活窗口那几个函数和 open 操作，
+ * 「新页开在单独窗口」的离线测试：导入干活窗口模块和 open 操作，
  * 配一个假的 chrome.windows / chrome.tabs / storage 跑；再从 index.js 取出 userTab 测「用户正在看的页」怎么挑。
  * 不碰真 Chrome（真浏览器里的效果由 e2e-chrome.mjs 测）。
  *
@@ -10,13 +10,12 @@ import assert from 'node:assert'
 import fs from 'node:fs'
 import vm from 'node:vm'
 
-// Windows 上 git 取出来是 CRLF，下面按 \n 找代码，先统一成 LF
-const src = fs.readFileSync(new URL('../plugin/vendor/extension/background.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
-const start = src.indexOf('const agentWindows = {')
-const end = src.indexOf('\nconst ensureInflight = ')
-assert(start > 0 && end > start, 'background.js 里找不到干活窗口的代码')
-const openM = /\n {2}async open\(\{ url, active = false \}\) \{\n[\s\S]*?\n {2}\},\n/.exec(src)
-assert(openM, 'background.js 里找不到 open 操作')
+import { S, resetState } from '../plugin/vendor/extension/sw/state.js'
+import { getOps } from '../plugin/vendor/extension/sw/ops.js'
+import { agentWindowIds, restoreWindows } from '../plugin/vendor/extension/sw/windows.js'
+
+assert.equal(typeof agentWindowIds, 'function')
+assert.equal(typeof getOps().open, 'function')
 
 /**
  * 假 Chrome。windows：id → {type, state, incognito, left, top, width, height}；tabs：[{id, windowId, active}]。
@@ -66,11 +65,13 @@ function world({ windows = {}, tabs = [], lastFocused = 1, session = {}, ownWind
       },
     },
   }
-  const ctx = vm.createContext({ chrome, console, URL, ownWindow })
-  vm.runInContext(`${src.slice(start, end)}\nconst OPS = {${openM[0]}}`, ctx)
+  globalThis.chrome = chrome
+  resetState()
+  S.ownWindow = ownWindow
+  restoreWindows()
   return {
-    open: (args) => vm.runInContext(`OPS.open(${JSON.stringify(args)})`, ctx),
-    ids: () => vm.runInContext('agentWindowIds().then((s) => [...s])', ctx),
+    open: args => getOps().open(args),
+    ids: async () => [...await agentWindowIds()],
     closeWindow: (id) => { delete windows[id] },
     restart: (more = {}) => world({ windows, tabs, lastFocused, session, ownWindow, ids, ...more }),
     focus: (id) => { lastFocused = id },

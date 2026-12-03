@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>DSH Bridge</title>
+  <link rel="stylesheet" href="confirm.css">
+</head>
+<body>
+  <!-- 受保护网站的确认小窗：后台（sw/confirm.js）开的独立 popup 窗口。
+       文字都在 confirm.js 的 I18N 里按 Chrome 的界面语言换；这里的中文只是兜底。
+       网页标题是网页自己写的，只用 textContent 放、字号压小；网站域名是从网址里取的，才是要看的重点。 -->
+  <div class="wall" aria-hidden="true"><i></i><i></i><i></i></div>
+
+  <main class="sheet" id="sheet" role="alertdialog" aria-labelledby="heading" aria-describedby="host" aria-busy="true">
+    <header class="head">
+      <span class="orb" aria-hidden="true">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M8 1.8 2.9 3.7v3.9c0 3.1 2.1 5.6 5.1 6.6 3-1 5.1-3.5 5.1-6.6V3.7z"/><path d="M5.8 8.1 7.3 9.6l3-3.1" stroke-linecap="round"/></svg>
+      </span>
+      <div class="head-text">
+        <h1 id="heading" data-i18n="heading">DSH 要在受保护网站上操作</h1>
+        <p class="host" id="host">…</p>
+      </div>
+    </header>
+
+    <div class="card list">
+      <div class="row">
+        <span class="ic" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2c1.8 2 1.8 10 0 12M8 2c-1.8 2-1.8 10 0 12"/></svg></span>
+        <span class="row-text sub" id="tabTitle"></span>
+      </div>
+      <div class="row">
+        <span class="ic" aria-hidden="true"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M5 3.4v15.4c0 .75.9 1.12 1.42.58l3.6-3.76 2.9 5.94c.24.48.82.68 1.3.45l1.9-.92c.48-.23.68-.8.45-1.28l-2.88-5.9 5.2-.18c.77-.03 1.13-.97.56-1.5L6.64 2.7C6.08 2.18 5 2.6 5 3.4z"/></svg></span>
+        <span class="row-text" id="action"></span>
+      </div>
+    </div>
+
+    <p class="countdown" id="countdown" role="timer" aria-live="off"></p>
+
+    <div class="acts">
+      <button id="deny" class="btn deny" type="button" autofocus><span data-i18n="deny">拒绝</span><kbd>Esc</kbd></button>
+      <button id="allow" class="btn allow" type="button" disabled><span id="allowText"></span></button>
+    </div>
+  </main>
+
+  <p class="gone" id="gone" role="status" hidden></p>
+  <script src="confirm.js"></script>
+</body>
+</html>

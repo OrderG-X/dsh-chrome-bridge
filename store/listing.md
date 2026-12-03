@@ -19,11 +19,15 @@ Lets DSH work in the Chrome you already use: real clicks and typing, a cursor yo
 **Description**
 
 ```
-DSH Bridge lets DSH (DeepSeek Harness), the AI agent running on your computer, work in the Chrome you already use — with your logins and your tabs.
+DSH Bridge lets DSH (DeepSeek Harness), the AI agent running on your computer, work in the Chrome you already use — with your logins and your tabs. Fifteen native tools, one local extension.
 
 What it does:
 • Real clicks and typing — clicks, typing, keys, scrolling, drag and drop and file pickers go through Chrome's own input system (the DevTools Protocol), so pages react just as they do to you.
-• Sees the page — screenshots of the visible area, the whole page or a single element.
+• Sees the page — screenshots of the visible area, the whole page or a single element (cross-site iframe content is in the picture too). Screenshots can label clickable elements with numbers (Set-of-Mark) so the agent can act on what it sees, and are scaled down automatically to keep them small.
+• Records what happened — one call saves a real animated .gif you can double-click to watch, plus a 3×3 keyframe sheet. Only if the agent explicitly asks for mp4 or webm does it use ffmpeg on your machine, and if ffmpeg is missing it saves the .gif instead.
+• Debugs like DevTools — console and network inspection, response bodies, network mocks that keep working across reloads and downloads, and HAR 1.2 export in which tokens, cookies and API keys are redacted inside the extension before the file is written.
+• Works across browsers and profiles — several Chrome or Edge profiles can be connected at once, and each tab can be addressed as profile:tabId.
+• Protected sites, only if you add them — put your bank or payment site on a list and DSH must ask before it reads or acts there, in a separate confirmation window that a web page and the model cannot fake (a grant lasts 15 minutes). The list starts empty, so nothing changes until you add a site.
 • A cursor you can watch — every action shows an on-page cursor with a small label saying what it is about to do. It shows up in screenshots too.
 • A simple panel — click the toolbar icon to see whether everything is connected, which tabs DSH is working in and what it did recently. One switch stops all control; "Release all" lets go of every tab.
 • Stays out of your way — pages DSH opens go into a separate background window of your Chrome (same logins), so your own window keeps its tabs and its focus. You can turn this off in the panel.
@@ -37,7 +41,7 @@ What you need:
 • DSH with the dsh-chrome-bridge plugin: on DSH's Plugins page, click "Add plugin" and enter dsh-chrome-bridge. The plugin sets up a small local helper program that this extension talks to.
 Without that helper the extension does nothing, and its panel tells you what is missing.
 
-Privacy: the extension has no server and no analytics, makes no outside requests of its own and opens no network port. It reads a page only when DSH on your computer asks, and passes it to DSH over a local channel only your user account can use (a private Unix socket on macOS and Linux; on Windows a named pipe that needs a token kept in your own user folder). What DSH does next — including sending anything to the AI model provider you chose in DSH — is up to DSH and your settings. All of its code, including the on-page cursor, ships inside the package; it never loads remote code.
+Privacy: the extension has no server and no analytics, makes no outside requests of its own and opens no network port. It reads a page only when DSH on your computer asks, and passes it to DSH over a local channel only your user account can use (a private Unix socket on macOS and Linux; on Windows a named pipe that needs a token kept in your own user folder). Recordings are encoded on your machine; the protected-site list you create lives only in Chrome's local storage on that machine; HAR exports are redacted inside the extension before the file is written. What DSH does next — including sending anything to the AI model provider you chose in DSH — is up to DSH and your settings. All of its code, including the on-page cursor, ships inside the package; it never loads remote code. Version 2.0.0 adds no new Chrome permissions, so an existing install updates without being disabled and needs no new approval.
 
 Privacy policy: https://github.com/OrderG-X/dsh-chrome-bridge/blob/main/PRIVACY.md
 Source code and issues: https://github.com/OrderG-X/dsh-chrome-bridge
@@ -82,11 +86,15 @@ https://github.com/OrderG-X/dsh-chrome-bridge/blob/main/PRIVACY.md
 **Description (zh_CN)**
 
 ```
-DSH Bridge 让你电脑上的 DSH（DeepSeek Harness）智能体直接操作你正在用的 Chrome——用你的登录状态、你的标签页。
+DSH Bridge 让你电脑上的 DSH（DeepSeek Harness）智能体直接操作你正在用的 Chrome——用你的登录状态、你的标签页。十五个原生工具，一个本地扩展。
 
 能做什么：
 • 真点击、真输入——点击、打字、按键、滚动、拖拽、选文件，都走 Chrome 自己的输入通道（开发者工具协议），网页的反应和你亲手操作一样。
-• 看得见页面——能截可见区域、整页或单个元素。
+• 看得见页面——能截可见区域、整页或单个元素（跨站 iframe 里的内容也照样在画面里）；截图可以给可点元素标上编号（Set-of-Mark），还会自动等比缩小省体积。
+• 录下来——一次调用直接保存双击就能看的 GIF 动图，另附 3×3 关键帧拼图。只有明确要 mp4 / webm 时才用你本机的 ffmpeg，没装就保底存 GIF。
+• 像开发者工具一样查——控制台、网络请求、响应内容；网络 Mock 在刷新页面、下载文件后照样生效；导出的 HAR 1.2 在扩展内先把 Token、Cookie、API Key 脱敏，再写进文件。
+• 多浏览器 / 多 Profile——可以同时连着几个 Chrome / Edge 的 Profile，标签页用 profile:tabId 指代。
+• 受保护网站（只有你加了才生效）——把银行、支付网站加进清单后，DSH 读它或操作它之前必须先在独立确认窗里问你，网页和模型都伪造不了（放行 15 分钟）。清单默认是空的，你不加就一点不打扰。
 • 看得见它在干什么——每一步都会在页面上显示一个光标，旁边写着它要做什么，截图里也看得到。
 • 简单的面板——点工具栏图标，就能看到连没连上、DSH 正在操作哪些标签页、最近做了什么。一个开关停掉所有控制，「全部放开」一键放开所有标签页。
 • 不打扰你——DSH 新开的页放进你 Chrome 里一个单独的后台窗口（登录状态一样），你自己的窗口不多标签页、不抢焦点。不想要可以在面板里关掉。
@@ -100,7 +108,7 @@ DSH Bridge 让你电脑上的 DSH（DeepSeek Harness）智能体直接操作你�
 • DSH 装上 dsh-chrome-bridge 插件：在 DSH「插件」页点「添加插件」，填 dsh-chrome-bridge。插件会装好一个本机程序，扩展就是和它对话。
 没有这个本机程序时，扩展什么也不做，面板会告诉你差哪一步。
 
-隐私：扩展没有服务器、没有统计，自己不发任何外部请求，也不开网络端口。只有你电脑上的 DSH 要求时，它才读取页面，并通过只有你这个系统用户能用的本地通道交给 DSH（macOS、Linux 上是私有的 Unix socket；Windows 上是要凭你用户目录里的令牌才能用的命名管道）。DSH 之后怎么用这些内容——包括发给你在 DSH 里选的模型服务商——由 DSH 和你的设置决定。扩展的全部代码（包括页内光标）都随包内置，不加载任何远程代码。
+隐私：扩展没有服务器、没有统计，自己不发任何外部请求，也不开网络端口。只有你电脑上的 DSH 要求时，它才读取页面，并通过只有你这个系统用户能用的本地通道交给 DSH（macOS、Linux 上是私有的 Unix socket；Windows 上是要凭你用户目录里的令牌才能用的命名管道）。录屏在你本机编码；你建立的受保护网站清单只存在这台机器的 Chrome 本地存储里；HAR 在扩展内脱敏后才写文件。DSH 之后怎么用这些内容——包括发给你在 DSH 里选的模型服务商——由 DSH 和你的设置决定。扩展的全部代码（包括页内光标）都随包内置，不加载任何远程代码。2.0.0 没有新增任何 Chrome 权限，老用户自动更新，不会被停用，也不用重新授权。
 
 完整隐私政策：https://github.com/OrderG-X/dsh-chrome-bridge/blob/main/PRIVACY.md
 源码和问题反馈：https://github.com/OrderG-X/dsh-chrome-bridge
@@ -113,11 +121,15 @@ DSH Bridge 让你电脑上的 DSH（DeepSeek Harness）智能体直接操作你�
 **Description (ru)**
 
 ```
-DSH Bridge позволяет DSH (DeepSeek Harness) — ИИ-агенту, который работает на вашем компьютере, — действовать в вашем обычном Chrome: с вашими входами в аккаунты и вашими вкладками.
+DSH Bridge позволяет DSH (DeepSeek Harness) — ИИ-агенту, который работает на вашем компьютере, — действовать в вашем обычном Chrome: с вашими входами в аккаунты и вашими вкладками. Пятнадцать встроенных инструментов в одном локальном расширении.
 
 Что умеет:
 • Настоящие клики и ввод — клики, набор текста, клавиши, прокрутка, перетаскивание и выбор файлов идут через собственный механизм ввода Chrome (DevTools Protocol), поэтому страница реагирует так же, как на ваши действия.
-• Видит страницу — снимки видимой области, всей страницы или отдельного элемента.
+• Видит страницу — снимки видимой области, всей страницы или отдельного элемента (содержимое межсайтовых iframe тоже попадает в кадр); на снимке можно пронумеровать кликабельные элементы (Set-of-Mark), а размер автоматически уменьшается.
+• Записывает происходящее — один вызов сохраняет настоящий анимированный GIF, который открывается двойным щелчком, плюс сетку ключевых кадров 3×3. Только если явно запрошены mp4 или webm, используется ffmpeg на вашей машине; без него сохраняется GIF.
+• Отладка как в DevTools — консоль, сетевые запросы, тела ответов; сетевые моки работают и после перезагрузки страницы, и после скачивания; экспорт HAR 1.2 очищает токены, cookie и API-ключи ещё внутри расширения, до записи файла.
+• Несколько браузеров и профилей — можно подключить несколько профилей Chrome или Edge; вкладка адресуется как profile:tabId.
+• Защищённые сайты — только если вы их добавите: банк или платёжный сайт попадает в список, и DSH обязан спросить разрешение в отдельном окне, которое не подделать ни странице, ни модели (разрешение действует 15 минут). Список по умолчанию пуст, без вашего участия ничего не меняется.
 • Видно, что он делает — при каждом действии на странице появляется курсор с подписью о том, что он собирается сделать. Его видно и на снимках.
 • Простая панель — нажмите значок на панели инструментов: видно, всё ли подключено, в каких вкладках работает DSH и что он делал недавно. Один переключатель останавливает всё управление, «Отпустить все» освобождает все вкладки.
 • Не мешает — страницы, которые открывает DSH, попадают в отдельное фоновое окно вашего Chrome (с теми же входами), а ваше окно сохраняет свои вкладки и фокус. Это можно отключить в панели.
@@ -131,7 +143,7 @@ DSH Bridge позволяет DSH (DeepSeek Harness) — ИИ-агенту, ко
 • DSH с плагином dsh-chrome-bridge: на странице «Плагины» (Plugins) в DSH нажмите «Добавить плагин» (Add plugin) и введите dsh-chrome-bridge. Плагин установит небольшую локальную программу, с которой и общается это расширение.
 Без этой программы расширение ничего не делает, а панель подскажет, чего не хватает.
 
-Конфиденциальность: у расширения нет сервера и аналитики, оно само не делает внешних запросов и не открывает сетевых портов. Страницу оно читает только по запросу DSH на вашем компьютере и передаёт её DSH по локальному каналу, доступному только вашей учётной записи (закрытый Unix-сокет в macOS и Linux; в Windows — именованный канал, для доступа к которому нужен токен из вашей папки пользователя). Что DSH делает дальше — в том числе отправляет ли что-то выбранному в DSH поставщику ИИ-модели, — зависит от DSH и ваших настроек. Весь код расширения, включая курсор на странице, входит в пакет: удалённый код не загружается.
+Конфиденциальность: у расширения нет сервера и аналитики, оно само не делает внешних запросов и не открывает сетевых портов. Страницу оно читает только по запросу DSH на вашем компьютере и передаёт её DSH по локальному каналу, доступному только вашей учётной записи (закрытый Unix-сокет в macOS и Linux; в Windows — именованный канал, для доступа к которому нужен токен из вашей папки пользователя). Запись кодируется на вашей машине; список защищённых сайтов хранится только в локальном хранилище Chrome на этой машине; HAR очищается внутри расширения до записи файла. Что DSH делает дальше — в том числе отправляет ли что-то выбранному в DSH поставщику ИИ-модели, — зависит от DSH и ваших настроек. Весь код расширения, включая курсор на странице, входит в пакет: удалённый код не загружается. Версия 2.0.0 не запрашивает новых разрешений Chrome, поэтому обновление проходит без отключения расширения и без нового подтверждения.
 
 Политика конфиденциальности: https://github.com/OrderG-X/dsh-chrome-bridge/blob/main/PRIVACY.md
 Исходный код и вопросы: https://github.com/OrderG-X/dsh-chrome-bridge
@@ -149,7 +161,7 @@ Bridge the user's own Chrome to a locally running DSH agent, so that agent can r
 
 - `debugger`:
 ```
-Required to dispatch real Chrome DevTools Protocol input events (mouse, keyboard, scrolling, drag, file chooser) and to read the DOM, console and network activity of the tab the user asked the agent to work on. Chrome shows a permanent debugging banner while attached, and the user can cancel it at any time — cancelling pauses the bridge until the user resumes it in the panel, or presses Alt+Shift+X to stop it outright.
+Required to dispatch real Chrome DevTools Protocol input events (mouse, keyboard, scrolling, drag, file chooser), to read the DOM, console and network activity of the tab the user asked the agent to work on, and — only on that same tab — to serve network mocks (Fetch domain), record a HAR and capture screencast frames for an animated GIF the user asked for. Chrome shows a permanent debugging banner while attached, and the user can cancel it at any time — cancelling pauses the bridge until the user resumes it in the panel, or presses Alt+Shift+X to stop it outright.
 ```
 - `tabGroups`:
 ```
@@ -161,7 +173,7 @@ Required to list the user's tabs (title and URL) so the agent can pick the right
 ```
 - `scripting`:
 ```
-Injects small local UI/control helpers into the tab the user's own agent is currently working on: the packaged on-page cursor overlay (in-page-cursor.js), a temporary favicon link showing a small mouse, an isolated-world user-input detector (records only that the user clicked or typed so the agent yields, never which key or content), and the isolated-world handoff banner when waiting for the user. No other tab is touched, and nothing is sent anywhere.
+Injects small local UI/control helpers into the tab the user's own agent is currently working on: the packaged on-page cursor overlay (in-page-cursor.js), a temporary favicon link showing a small mouse, an isolated-world user-input detector (records only that the user clicked or typed so the agent yields, never which key or content), and the isolated-world handoff banner when waiting for the user. The same isolated-world scripts are injected into subframes of that tab — including cross-site iframes — so the agent can read and operate content the user can already see there. No other tab is touched, and nothing is sent anywhere.
 ```
 - `nativeMessaging`:
 ```
@@ -173,18 +185,18 @@ Keeps the MV3 service worker alive while a debugging session is attached, so lon
 ```
 - `storage`:
 ```
-Stores the extension's own small local settings (for example whether the on-page cursor is enabled).
+Stores the extension's own small local settings (for example whether the on-page cursor is enabled) and the protected-site list the user builds by hand in the popup. That list never leaves the machine and is never written to logs.
 ```
 - Host permission `<all_urls>`:
 ```
 The agent works on whatever page the user points it at, and the on-page cursor overlay must be able to draw on any page. The extension reads a page only while the user's own local agent is operating on it.
 ```
 
-No other permissions are requested or needed. The Alt+Shift+X emergency stop is a `commands` entry in the manifest: it shows no permission prompt and adds no warning, and the user can rebind or disable it at `chrome://extensions/shortcuts`.
+No other permissions are requested or needed. **Version 2.0.0 adds no permission and no host permission** — the list above is unchanged from 1.x, so existing installs update without a "disabled" prompt or a new approval. The Alt+Shift+X emergency stop is a `commands` entry in the manifest: it shows no permission prompt and adds no warning, and the user can rebind or disable it at `chrome://extensions/shortcuts`.
 
 **Remote code** — answer **No**.
 
-Everything the extension itself runs ships inside the package: `background.js`, `popup.js` and the on-page cursor `in-page-cursor.js`. Nothing is fetched at runtime, and the cursor is injected from the packaged file with `chrome.scripting.executeScript({ files: ["in-page-cursor.js"] })`, never from a string.
+Everything the extension itself runs ships inside the package: the background service worker, the popup, the protected-site confirmation window, the welcome page and the on-page cursor `in-page-cursor.js`. Nothing is fetched at runtime, and the cursor is injected from the packaged file with `chrome.scripting.executeScript({ files: ["in-page-cursor.js"] })`, never from a string.
 
 The agent can explicitly run page JavaScript in a tab with `browser_eval`, as it could in DevTools. It runs inside that page with `userGesture: false` by default.
 
@@ -194,7 +206,7 @@ On a web page it only does what the user's own local DSH agent asks for at that 
 
 ## Test instructions tab (for the reviewer)
 
-The dashboard box ("其他说明") takes **500 characters max**. The block below is 493 characters.
+The dashboard box ("其他说明") takes **500 characters max**. The block below is 496 characters.
 
 ```
 No local helper → panel says "not connected" (expected).
@@ -205,7 +217,7 @@ node -e "import('./plugin/setup.js').then(m=>m.ensureInstalled())"
 Press Reconnect in the panel; it turns green. Then (cb = ~/.dsh/bin/cb, Windows: %USERPROFILE%\.dsh\bin\cb.cmd):
 cb open https://example.com --front
 cb click active 100 100
-Expect the cursor click, a tab group, the debug bar. Alt+Shift+X stops it.
+Expect cursor, tab group, debug bar; cb profiles works. Alt+Shift+X stops it.
 ```
 
 The setup command registers the local helper for the existing store extension. The coordinate click on example.com shows the on-page cursor, the "DSH at work" tab group and Chrome's debugging bar. On Windows, use Command Prompt and replace `cb` with the path shown above.

@@ -313,6 +313,44 @@ code { font: 500 12.5px var(--mono); letter-spacing: -0.2px; }
 .toggle:active input:checked + .switch::after { transform: translateX(13px); }
 .toggle input:focus-visible + .switch { outline: 2px solid var(--blue); outline-offset: 2px; }
 
+/* ── 文本框：这个 Chrome 的名字、受保护网站 ── */
+
+.field {
+  flex: 1; min-width: 0; height: 32px; padding: 0 11px; border: 0; border-radius: 10px; outline: none;
+  font: 13px var(--font); color: var(--label); background: var(--fill); box-shadow: inset 0 0 0 0.5px var(--sep);
+  transition: box-shadow 0.2s, background 0.2s;
+}
+.field::placeholder { color: var(--label-3); }
+.field:focus { background: var(--glass-hi); box-shadow: inset 0 0 0 1.5px var(--blue); }
+.field.small { flex: 0 0 112px; }
+
+/* ── 受保护网站 ── */
+
+.protect-body { display: grid; gap: 10px; justify-items: start; padding: 12px 14px; }
+.protect-hint { margin: 0; font-size: 12.5px; line-height: 1.45; color: var(--label-2); }
+.protect-body .chip { max-width: 100%; }
+.protect-body .chip span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.sites { display: flex; flex-wrap: wrap; gap: 6px; max-width: 100%; }
+.site {
+  display: inline-flex; align-items: center; gap: 2px; max-width: 100%; height: 28px; padding: 0 3px 0 11px; border-radius: 14px;
+  font-size: 12.5px; font-weight: 600; color: var(--label);
+  background: color-mix(in srgb, var(--orange) 13%, var(--glass-hi));
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--orange) 38%, transparent);
+}
+.site-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.site-x {
+  flex: none; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 50%; display: grid; place-items: center;
+  color: var(--label-2); background: transparent; cursor: pointer; transition: transform 0.25s var(--ease-spring), background 0.2s, color 0.2s;
+}
+.site-x svg { width: 11px; height: 11px; }
+.site-x:hover { color: var(--red); background: color-mix(in srgb, var(--red) 15%, transparent); }
+.site-x:active { transform: scale(0.86); }
+.site-x:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
+.protect-add { min-height: 48px; padding: 8px 10px 8px 14px; margin: 0; }
+/* 清单和输入框之间的分隔线：跟 iOS 一样从文字处开始 */
+.protect-add::after { content: ""; position: absolute; top: 0; left: 56px; right: 0; height: 0.5px; background: var(--sep); }
+.protect-add .icon-btn { color: var(--blue); }
+
 /* ── 会话 ── */
 
 .sess { margin-bottom: 10px; }
