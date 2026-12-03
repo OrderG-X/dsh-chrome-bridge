@@ -75,7 +75,10 @@ show()
       res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="secret.bin"' })
       return res.end('secret ✓')
     }
-    if (u.pathname === '/xframe') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); return res.end('<p>跨站框架</p><button>外站按钮</button>') }
+    if (u.pathname === '/xframe') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      return res.end('<!doctype html><meta charset=utf-8><p>跨站框架</p><button id="xb" onclick="this.textContent=\'外站已点\'">外站按钮</button><input id="xi" aria-label="外站输入框"><select id="xs" aria-label="外站下拉"><option value="x1">一</option><option value="x2">二</option></select>')
+    }
     res.writeHead(404); res.end()
   })
   const portA = await listen(a, '127.0.0.1')
@@ -106,7 +109,17 @@ show()
     const snap = await run('browser_read', { tab, what: 'snapshot' })
     const ref = (name) => (new RegExp(`\\[(\\d+)\\] \\S+ "${name}"`).exec(snap.text) || [])[1]
     check('快照展开同源框架', snap.text.includes('[iframe] /frame ↓') && snap.text.includes('[/iframe]') && ref('框架按钮'), snap.text.slice(0, 1200))
-    check('快照里跨站框架给提示', /\[iframe\] http:\/\/localhost:\d+\/xframe（跨站框架/.test(snap.text) && !snap.text.includes('外站按钮'), snap.text.slice(-600))
+    const xBtnRef = ref('外站按钮')
+    const xInputRef = ref('外站输入框')
+    const xSelectRef = ref('外站下拉')
+    check('快照穿透跨站框架（OOPIF）', Number(xBtnRef) >= 10000 && Number(xInputRef) >= 10000 && Number(xSelectRef) >= 10000, snap.text.slice(-600))
+    const xClicked = await run('browser_click', { tab, ref: Number(xBtnRef) })
+    const xFilled = await run('browser_input', { tab, action: 'fill', ref: Number(xInputRef), text: '跨站输入' })
+    const xSel = await run('browser_input', { tab, action: 'select', ref: Number(xSelectRef), value: '二' })
+    const xSnapAfter = await run('browser_read', { tab, what: 'snapshot' })
+    check('跨站框架（OOPIF）可点击、填写和选下拉',
+      xClicked.ok && xFilled.ok && xSel.ok && xSnapAfter.text.includes('外站已点') && xSnapAfter.text.includes('跨站输入') && xSnapAfter.text.includes('= "二"'),
+      `${xClicked.text} | ${xFilled.text} | ${xSel.text} | ${xSnapAfter.text.slice(-400)}`)
 
     const frameVal = async (js) => (await run('browser_eval', { tab, expression: `(() => { const d = document.getElementById('f1').contentDocument; return ${js} })()` })).text
     const clicked = await run('browser_click', { tab, ref: Number(ref('框架按钮')) })
@@ -123,7 +136,7 @@ show()
     const shot = await timed('browser_screenshot', { tab, mode: 'element', ref: Number(ref('框架按钮')) })
     check('框架里的元素能单独截图', shot.ok, shot.text)
     const txt = await run('browser_read', { tab, what: 'text' })
-    check('读文字带上框架里的字', txt.text.includes('框架里的字') && txt.text.includes('跨站框架，读不到'), txt.text.slice(-400))
+    check('读文字带上同源和跨站框架里的字', txt.text.includes('框架里的字') && txt.text.includes('跨站框架') && txt.text.includes('外站已点'), txt.text.slice(-400))
     // 超过 limit 要截断并说明，不能报错（PR #8 里 clip 用了没 import 的 tt：一截断就 ReferenceError）
     const cut = await run('browser_read', { tab, what: 'text', limit: 20 })
     check('文字超过 limit：截断并说明全文多少字', cut.ok && cut.text.includes('（截断，全文'), cut.text.slice(-200))

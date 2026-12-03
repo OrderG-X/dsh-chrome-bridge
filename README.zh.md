@@ -34,6 +34,16 @@
 
 <sub>每次点击都会有个小光标飞到目标上，并标出它在干什么。它渲染在**页面里**，所以**会进截图**——人和模型看到的是同一画面。</sub>
 
+## 🆕 2.0.0 新增了什么
+
+- **`browser_record`** —— 第 15 个工具。一次调用把标签页录成双击就能看的 GIF 动图（纯 JS 编码器、零依赖，另附 3×3 关键帧拼图）。只有在明确要 `format=mp4|webm` 时才调用本机 `ffmpeg`，没装就自动保底 `.gif`。
+- **编号截图** —— `marks: true` 给画面里的可点元素画上 Set-of-Mark 编号（后台 `OffscreenCanvas` 绘制，不碰页面 DOM）并附编号图例；`maxWidth`（默认 1280，`0` 关闭）自动等比缩小省 token。
+- **跨站 iframe 穿透** —— `browser_read`（snapshot / text）、`browser_click`、`browser_input`、`browser_fill` 现在能进跨源 iframe 操作，用的是已有的 `scripting` 权限和隔离世界，不需要新权限（跨站框架里的文件上传仍不支持）。
+- **网络 Mock + 脱敏 HAR** —— `browser_devtools` 新增 `mock` / `unmock` / `mocks` / `har_start` / `har_export`。Mock 刷新页面、下载文件后照样生效；HAR 1.2 在扩展内先把 Authorization / Cookie / API Key / Token / 敏感字段脱敏，再以 `0600` 独占创建写盘。
+- **多浏览器 / 多 Profile 同时连** —— 每个宿主注册到 `hosts/<pid>.json`；可用 `browser_tabs action=profiles`、`profile` 参数、`profile:tabId` 写法、`cb profiles`、`cb --host` / `--profile`。同一浏览器的解压版和商店版会被识别为重复安装，自动择高版本。
+- **受保护网站、欢迎页、更硬的确认** —— 清单默认是空的，只放你自己在弹窗里加的域名；读或操作前先弹带 nonce 的确认小窗（默认聚焦「拒绝」、`Esc` 即拒绝、放行只给 15 分钟）。红色 **Stop DSH（Alt+Shift+X）** 更醒目；`welcome.html` 只在商店首次安装时打开一次。
+- **权限零新增** —— manifest 仍然只要 `debugger`、`tabs`、`scripting`、`tabGroups`、`alarms`、`nativeMessaging`、`storage` 和 `<all_urls>`，老用户自动更新，不会被停用。
+
 ## ✨ 为什么还要再造一个
 
 现有方案每次都要你点一下：
@@ -112,24 +122,25 @@ cb tabs
 
 **想让 DSH 往网页里上传文件**：在 `chrome://extensions` 点开 DSH Bridge 的**详情**，打开**允许访问文件网址**（Chrome 默认关着，关着时上传会失败；扩展面板里也有一行「上传文件 · 去打开」）。打开后，DSH 点了网页上的上传按钮，系统的选文件窗口不会弹出来，文件直接由它塞进去。
 
-### 🧩 十四个原生工具
+### 🧩 十五个原生工具
 
 | 工具 | 干什么 |
 |---|---|
-| `browser_tabs` | 列 / 找 / 开 / 关 / 切标签页 |
-| `browser_read` | **给能点/能填的元素编号**（`snapshot`，**同源 iframe 里的也列出、也能按编号操作**；`scope=viewport` 只看当前屏，`diff=true` 只回变化，`query` 过滤，`limit` / `cursor` 翻页看长快照）/ 读文字 / **Markdown** / **表格** / HTML / 属性 / 页面信息 |
-| `browser_click` | 按编号（`ref`）、选择器、文字或坐标点；可选**左 / 右 / 中键**（`button`）和**双击**（`count`），还会报告**是什么挡住了目标**、以及 `window.open` 新开页的 `tabId` |
-| `browser_input` | 输入 / 按键 / 选下拉 / 传文件 / 悬停 / 滚动 |
+| `browser_tabs` | 列 / 找 / 开 / 关 / 切标签页；**`profiles` 看所有已连接的浏览器 / Profile**，`profile` 指定目标 |
+| `browser_read` | **给能点/能填的元素编号**（`snapshot`，**同源和跨站 iframe 都列出；跨站框架里的元素是高位编号（≥ 10001，和主文档不冲突），照样用 `ref` 操作**；`scope=viewport` 只看当前屏，`diff=true` 只回变化，`query` 过滤，`limit` / `cursor` 翻页看长快照）/ 读文字 / **Markdown** / **表格** / HTML / 属性 / 页面信息 |
+| `browser_click` | 按编号（`ref`）、选择器、文字或坐标点；可选**左 / 右 / 中键**（`button`）和**双击**（`count`），跨站 iframe 里也能点；还会报告**是什么挡住了目标**、以及 `window.open` 新开页的 `tabId` |
+| `browser_input` | 输入 / 按键 / 选下拉 / 传文件 / 悬停 / 滚动；跨站 iframe 里能输入、选下拉、悬停、滚动，传文件仍限主文档 |
 | `browser_fill` | **一次填一整张表**：`fields` 里每项是 `{ ref, value }`（复选框写 **`{ ref, action: "check", checked }`**，下拉加 `action: "select"`），可选 `submitRef` 填完直接点提交 |
 | `browser_nav` | 跳转网址、**后退 / 前进 / 刷新**，都等加载完 |
-| `browser_screenshot` | 截图，**以图片返回**（视口 / 整页 / 元素）；**默认 JPEG**，压缩过、体积小 |
+| `browser_screenshot` | 截图，**以图片返回**（视口 / 整页 / 元素）；**默认 JPEG**；**`marks: true`** 给可点元素标编号并附图例（Set-of-Mark），**`maxWidth`**（默认 1280，`0` 关闭）自动缩小省 token |
 | `browser_eval` | 页面里跑 JS |
 | `browser_wait` | 等元素、**文字、网址或某个请求的网址**（`responseUrl`）出现；可以**等网络空闲**（`network: "idle"`）、**等新标签页**（`newTab: true`），或等它消失（`gone`） |
 | `browser_dialog` | 放行 alert / confirm / prompt |
 | `browser_drag` | 拖拽：按编号、选择器、**可见文字**或坐标；HTML5 拖放和靠鼠标拖的组件（滑块、排序列表）都行 |
 | `browser_download` | **下载文件**到「下载」文件夹或会话工作目录，保留已有同名文件。**`click: true`** 点击网页自己的导出按钮，可捕获符合条件的文件响应（上限 45 MB）或 `blob:` / `data:` 下载（上限 300 MB）。 |
-| `browser_devtools` | **控制台输出 + 未捕获的 JS 报错、网络请求（状态码、耗时）、某个请求的返回内容** |
+| `browser_devtools` | **控制台输出 + 未捕获的 JS 报错、网络请求（状态码、耗时）、某个请求的返回内容**；**`mock` / `unmock` / `mocks`** 模拟响应（刷新、下载后仍生效），**`har_start` / `har_export`** 导出 HAR 1.2（扩展内先脱敏） |
 | `browser_handoff` | **把页面交回给你**：登录、验证码、两步验证、确认支付这类必须本人来的步骤，它会暂停，在页面上弹一条小浮条、面板里也提示，等你点 **「我已完成」** 才继续 |
+| `browser_record` | **把标签页录成真正的 GIF 动图**（纯 JS 编码、零依赖，双击就能看，另附 3×3 关键帧拼图）；只有明确传 `format=mp4`/`webm` 才用本机 `ffmpeg`，没装自动保底 `.gif` |
 
 > 新装的 bundle 不会热加载，必须重启一次 app。
 > CLI 的 `dsh plugin add` 对 app 独占的 profile 会拒绝，那种情况走侧栏。
@@ -152,6 +163,7 @@ cb tabs
 
 - **点工具栏上的扩展图标**有个实时面板（跟着 Chrome 的语言显示中文、英文或俄文）：Chrome ↔ 本机程序 ↔ DSH 三段连没连上；**哪个 DSH 对话在动哪几个标签页**（一键切过去看、一键放开）；最近做了什么、哪步失败了为什么；**暂停开关**——关掉后 DSH 一律动不了浏览器，直到你再打开；还有「复制问题报告」方便报 bug。图标角标是正在控制的标签页数（`!` = 本机程序断了，`⏸` = 已暂停）。
 - **DSH 侧栏「插件」→「Chrome 浏览器控制」**也有一张设置卡：连没连上、扩展是本地版还是商店版、正在控制哪些标签页（一键全部放开）；可以在这里暂停、开关页内光标、选新页开在哪。没连上时会告诉你差哪一步，并能一键打开安装页。**恢复控制只能在 Chrome 的扩展面板里点** —— 模型也摸得到 DSH 这边，那一下必须是你本人。
+- **受保护网站由你决定。** 在扩展弹窗里能手动加域名（银行、支付……）；加进去以后，DSH 每次要读或操作它之前，都会弹一个独立的确认小窗：默认聚焦「拒绝」，`Esc` 就是拒绝，放行只给这个标签页 + 这个 origin 15 分钟。清单默认是空的，你不加就什么都不变。
 - **急停：`Alt+Shift+X`** 在任何页面一按，所有标签页立刻暂停；面板里还有一个醒目的红色「停止 DSH」按钮。点 Chrome 调试黄条上的**「取消」现在也是暂停**：agent 立刻放手、不会自己重连，这页一直不能碰，直到你在面板里手动打开。快捷键可在 `chrome://extensions/shortcuts` 改。
 - **它会给你让路。** 你在 agent 正在操作的页面里动键鼠，它会察觉、停掉自己的输入，并提示你交回控制。真需要本人来的步骤（登录、验证码、两步验证、确认支付）会调 `browser_handoff`：页面里一条小浮条、面板里一条提示，然后等你点 **「我已完成」**。
 - **每步操作都会回执。** `click` / `input` / `fill` / `nav` 末尾自动附一段紧凑的变化摘要：网址或标题变了、新开了标签页、弹了窗、有东西挡住目标、页面提示。
@@ -179,7 +191,8 @@ cd dsh-chrome-bridge
 ### `cb` 命令行
 
 ```bash
-cb doctor / cb status / cb version / cb reload   # 一键排障体检（扩展 v1.16+ 还会报它自己的内部状态与最近错误）/ 改完扩展热重载
+cb doctor / cb status / cb version / cb reload   # 一键排障体检 / 改完扩展热重载
+cb profiles [--json]                    # 列出全部存活的浏览器 / Profile（商店版 + 解压版，重复的自动合并）
 
 cb tabs                                 # 列标签页（* = 当前活动）
 cb find 关键词                           # 按标题/URL 找
@@ -207,12 +220,12 @@ cb dialog active accept                 # 放行 alert/confirm，否则页面会
 cb nav    active https://example.com
 cb shot   active --out /tmp/x.png       # --full 整页，--sel "<选择器>" 只截元素
 cb console active / cb network active --reload
-cb record active --ms 5000 --out /tmp/frames   # 录 screencast 帧（做演示 GIF 用）
+cb record active --ms 5000 --out /tmp/frames   # 录 screencast 帧（做 GIF 用；要直接出 GIF 用 browser_record）
 cb cursor active click 400 300          # 手动驱动光标
 cb cdp    active Page.reload '{}'       # 原始 CDP 逃生口
 ```
 
-`active` 可以换成具体 tabId。加 `--json` 出原始 JSON。点击和输入默认带动光标，`--no-cursor` 可关。
+`active` 可以换成具体 tabId；多浏览器同时连着时也可以写 `<profile>:<tabId>`。每条命令都支持 `--host <id|label>` / `--profile <id|label>`（按 id / label / 浏览器名前缀匹配）。加 `--json` 出原始 JSON。点击和输入默认带动光标，`--no-cursor` 可关。
 
 ### 管理命令
 
@@ -230,7 +243,11 @@ dsh-chrome-bridge uninstall
 
 - 桥是**纯本地**的。原生消息是私有管道；CLI socket 是 `0600` 且额外带 token。**自己不监听任何网络端口**（DSH 设置卡走的是 DSH 自带的本机网页服务，那条路由只收本机、拒跨站请求，也不能恢复控制）
 - **零远程代码。** 扩展代码随包内置，页内光标 `in-page-cursor.js` 通过 `chrome.scripting.executeScript({ files })` 以文件方式注入。`browser_eval` 在受控页面里运行 JavaScript，默认 `userGesture: false`。CDP 白名单排除 `Target.*`、`Browser.*`、`Storage.*` 和 `DOM.setFileInputFiles`。
-- **下载限制。** 公网页面通过 URL 下载时禁止访问 localhost 和内网地址。当前页面本身在 localhost 或内网时，允许同主机跨端口下载。插件不会向跨站 URL 转发 Chrome Cookie。跨 CORS 下载回退时，插件仅对同站 URL 调用 `Network.getCookies`，扩展 v1.16.0 还要求这些 URL 与当前受控标签页同主机。
+- **下载限制。** 公网页面通过 URL 下载时禁止访问 localhost 和内网地址。当前页面本身在 localhost 或内网时，允许同主机跨端口下载。插件不会向跨站 URL 转发 Chrome Cookie。跨 CORS 下载回退时，插件仅对同站 URL 调用 `Network.getCookies`，扩展 v2.0.0 还要求这些 URL 与当前受控标签页同主机。
+- **录屏不出本机。** 帧由随包内置的编码器在你机器上编码成 GIF；只有明确要 `mp4` / `webm` 时才在本机跑 `ffmpeg`。文件以 `0600` 独占创建，不覆盖已有文件。
+- **HAR 先脱敏再落盘。** Authorization、Cookie、API Key、Token 这类头，名字敏感的查询 / JSON / 表单字段，以及网址和 referer 里的账号密码、敏感参数，都在扩展内清掉；文件 `0600` 独占创建。脱敏按字段名和模式匹配，不能保证识别所有应用的秘密，导出的 HAR 仍请当作敏感数据。
+- **网络 Mock 不出这个标签页。** 规则只存在扩展内存里 10 分钟，只通过 CDP Fetch 在该受控标签页生效，解绑、暂停或重启扩展就消失。
+- **受保护网站是你自己开的闸。** 清单默认空的，只有你在弹窗里加域名才有内容；清单存在 `chrome.storage.local`，从不写日志，只有弹窗能改它、能答确认窗。一次放行只给一个标签页 + 一个 origin，15 分钟。
 - 附加期间 Chrome 一直显示"…正在调试此浏览器"的提示条 —— 这条提示条正是重点，你随时看得见它在工作
 - 能以你的身份跑的程序本来就能读你的 Chrome 配置，这个不扩大边界。但它让这件事变得**很方便**，所以让 agent 无人值守地跑之前值得想一下
 - **装了 DSH 插件之后，模型操作你的浏览器不会再问你要批准。** 插件工具跑在 DSH 宿主进程里，**不走** `bash` 那套沙箱和批准流程 —— 这正是"原生"的意义，但也意味着一个无人看管的 agent 手里握着你的浏览器。想要那道闸门，就在侧栏把插件停用

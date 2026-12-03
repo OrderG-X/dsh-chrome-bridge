@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>DSH Bridge</title>
+  <link rel="stylesheet" href="welcome.css">
+</head>
+<body>
+  <!-- 首次安装欢迎页：只在从商店新装的那一下打开（sw/welcome.js）。
+       文字都在 welcome.js 的 I18N 里按 Chrome 的界面语言换；这里的中文只是兜底。
+       连接状态是固定骨架、只切 class 和文字：每 1.5 秒轮询一次，不重画。 -->
+  <div class="wall" aria-hidden="true"><i></i><i></i><i></i></div>
+
+  <main class="page">
+    <header class="top">
+      <div class="app-icon"><img src="icons/icon128.png" alt=""></div>
+      <h1 data-i18n="title">DSH Bridge 装好了</h1>
+      <p class="tagline" data-i18n="tagline">让 DSH 用你的 Chrome 干活</p>
+    </header>
+
+    <section id="status" class="card hero checking">
+      <div class="hero-row">
+        <span class="orb" aria-hidden="true">
+          <svg class="i-ok" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M3.6 8.4l2.9 2.9 5.9-6.4"/></svg>
+          <svg class="i-off" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><path d="M8 3.6v5.6"/><path d="M8 12.2v.1"/></svg>
+        </span>
+        <div class="hero-title">
+          <span id="stTitle" data-i18n="checking">正在检查…</span>
+          <small id="stSub"></small>
+        </div>
+      </div>
+      <ol class="steps" id="steps" hidden>
+        <li>
+          <span data-i18n="offStep1">在 DSH 的「插件」页搜这个包名，装上</span>
+          <span class="pkg"><code>dsh-chrome-bridge</code><button class="chip" type="button" id="copyPkg">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="5.5" y="5.5" width="8" height="8.5" rx="2"/><path d="M10.5 5.5V4a2 2 0 0 0-2-2H4.5a2 2 0 0 0-2 2v5a2 2 0 0 0 2 2h1"/></svg>
+            <span data-i18n="copyPkg">复制包名</span></button></span>
+        </li>
+        <li data-i18n="offStep2">重启 DSH</li>
+        <li data-i18n="offStep3">这里会自动变成「已连上」</li>
+      </ol>
+    </section>
+
+    <section class="card list">
+      <div class="row">
+        <span class="tile red" aria-hidden="true"><svg viewBox="0 0 16 16" fill="currentColor"><rect x="4" y="4" width="8" height="8" rx="1.8"/></svg></span>
+        <span class="row-main">
+          <span class="row-title" data-i18n="stopTitle">随时急停</span>
+          <span class="row-sub" data-i18n="stopText">让 DSH 马上停下、放开所有标签页</span>
+        </span>
+        <kbd id="stopKey">Alt+Shift+X</kbd>
+      </div>
+      <div class="row">
+        <span class="tile orange" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M8 1.8 2.9 3.7v3.9c0 3.1 2.1 5.6 5.1 6.6 3-1 5.1-3.5 5.1-6.6V3.7z"/></svg></span>
+        <span class="row-main">
+          <span class="row-title" data-i18n="protectTitle">受保护网站</span>
+          <span class="row-sub" data-i18n="protectText">银行、支付这类网站，可以在工具栏的 DSH Bridge 图标里加进来，DSH 动它们前会先弹窗问你</span>
+        </span>
+      </div>
+    </section>
+
+    <button class="cta" type="button" id="done" data-i18n="done">好了</button>
+  </main>
+
+  <div id="toast" class="toast" role="status"></div>
+  <script src="welcome.js"></script>
+</body>
+</html>

@@ -2,8 +2,9 @@
 /**
  * cb — DSH Bridge 命令行
  *
- * 用法速查（<tab> 可以写 active，省略时默认 active）：
+ * 用法速查（<tab> 可以写 active 或 <profile>:<tabId>，省略时默认 active）：
  *   cb doctor [--json]              一键排障体检（扩展 v1.15.0+）
+ *   cb profiles [--json]            列出全部存活浏览器 / Profile（多宿主模式）
  *   cb status / cb version / cb tabs
  *   cb find <关键词>                 按标题/网址找标签页
  *   cb eval   <tab> <js...> / --file <本地 JS 文件>
@@ -35,7 +36,9 @@
  *   cb logs / cb console [tab]
  *   cb version / cb reload      （改完扩展代码用它热重载，不用点 Chrome 刷新）
  *
- * 任何命令加 --json 出原始 JSON。
+ * 全局参数：
+ *   --host <id|label> / --profile <id|label>  指定目标浏览器 / Profile（支持按 id/label/browser 前缀匹配）
+ *   --json                                     输出原始 JSON
  */
 
 import net from 'node:net'
@@ -49,15 +52,18 @@ import { fileURLToPath } from 'node:url'
 // 和宿主同一个约定：只有当前用户进得去的 /tmp/dsh-bridge-<uid>/（Windows：%TEMP%\dsh-bridge）
 const WIN = process.platform === 'win32'
 const DIR = process.env.DSH_BRIDGE_DIR || (WIN ? path.join(os.tmpdir(), 'dsh-bridge') : `/tmp/dsh-bridge-${process.getuid()}`)
+const HOSTS_DIR = path.join(DIR, 'hosts')
 const TOKEN_FILE = process.env.DSH_BRIDGE_TOKEN || path.join(DIR, 'dsh-bridge.token')
 const FIXED_SOCK = process.env.DSH_BRIDGE_SOCK || (WIN ? null : path.join(DIR, 'dsh-bridge.sock'))
+const STORE_EXT_IDS = ['bippcbbbipppmhjkjomgdnjbooecbimo']
+const STALE_MS = 120_000
 
 /** token 文件：第一行 token；Windows 上第二行是宿主这次起的命名管道 */
 function tokenLines() {
   try { return fs.readFileSync(TOKEN_FILE, 'utf8').split('\n').map((l) => l.trim()) } catch { return [] }
 }
 function hostSock() { return FIXED_SOCK || tokenLines()[1] || null }
-function hostUp() { const s = hostSock(); return Boolean(s) && (WIN || fs.existsSync(s)) }
+function endpointUp(ep) { return Boolean(ep && ep.socket) && (WIN || fs.existsSync(ep.socket)) }
 
 /** socket 所在目录必须是自己的、别人进不去：不然连上的可能是别人摆的假宿主（会把要打的字、要跑的 JS 都交出去） */
 function checkDir(dir) {
@@ -65,6 +71,198 @@ function checkDir(dir) {
   if (!st.isDirectory() || (!WIN && (st.uid !== process.getuid() || (st.mode & 0o077)))) {
     throw new Error(`${dir} 不是只属于当前用户的目录，拒绝连接`)
   }
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try { process.kill(pid, 0); return true } catch (e) { return e.code === 'EPERM' }
+}
+
+function safeDir(dir) {
+  try {
+    const st = fs.lstatSync(dir)
+    if (!st.isDirectory()) return false
+    if (!WIN && (st.uid !== process.getuid() || (st.mode & 0o077) !== 0)) return false
+    return true
+  } catch { return false }
+}
+
+function compareVersion(a, b) {
+  const parse = (v) => (/^\d+(?:\.\d+)*$/.test(String(v || '').trim())
+    ? String(v).trim().split('.').map(Number)
+    : null)
+  const pa = parse(a)
+  const pb = parse(b)
+  if (!pa && !pb) return 0
+  if (!pa) return -1
+  if (!pb) return 1
+  const len = Math.max(pa.length, pb.length)
+  for (let i = 0; i < len; i++) {
+    const diff = (pa[i] || 0) - (pb[i] || 0)
+    if (diff !== 0) return diff
+  }
+  return 0
+}
+
+function extInstallKind(extId) {
+  if (!extId) return 'unknown'
+  return STORE_EXT_IDS.includes(extId) ? 'store' : 'unpacked'
+}
+
+function preferHigherVersion(a, b) {
+  return compareVersion(a.extVersion, b.extVersion)
+    || (Number(a.extConnected !== false) - Number(b.extConnected !== false))
+    || ((Number(a.focusedAt) || 0) - (Number(b.focusedAt) || 0))
+    || ((Number(a.lastSeenAt) || 0) - (Number(b.lastSeenAt) || 0))
+    || ((Number(a.startedAt) || 0) - (Number(b.startedAt) || 0))
+}
+
+function isDuplicatePair(a, b) {
+  if (a.id && b.id && a.id === b.id) return 'sameInstanceId'
+  if (a.pid && b.pid && a.pid === b.pid && a.socket && b.socket && a.socket === b.socket) return 'samePid'
+  return null
+}
+
+function isPossibleDuplicatePair(a, b) {
+  if (a.id && b.id && a.id === b.id) return false
+  const ba = String(a.browser || '').trim().toLowerCase()
+  const bb = String(b.browser || '').trim().toLowerCase()
+  if (!ba || ba !== bb) return false
+  const ka = extInstallKind(a.extId)
+  const kb = extInstallKind(b.extId)
+  return ka !== 'unknown' && kb !== 'unknown' && ka !== kb
+}
+
+function isUnixSocket(sockPath) {
+  if (WIN) return true
+  try { return fs.lstatSync(sockPath).isSocket() } catch { return false }
+}
+
+function scanHosts() {
+  if (!safeDir(DIR) || !safeDir(HOSTS_DIR)) return { hosts: [], duplicates: [], possibleDuplicates: [] }
+  let files = []
+  try { files = fs.readdirSync(HOSTS_DIR) } catch { return { hosts: [], duplicates: [], possibleDuplicates: [] } }
+  const now = Date.now()
+  const raw = []
+  for (const name of files) {
+    if (!name.endsWith('.json')) continue
+    const full = path.join(HOSTS_DIR, name)
+    try {
+      const st = fs.lstatSync(full)
+      if (!st.isFile() || (!WIN && st.uid !== process.getuid())) continue
+      const data = JSON.parse(fs.readFileSync(full, 'utf8'))
+      if (!data || typeof data !== 'object') continue
+      if (!isPidAlive(data.pid)) continue
+      const ts = Number(data.lastSeenAt || data.startedAt || 0)
+      if (!Number.isFinite(ts) || ts <= 0 || now - ts > STALE_MS || ts - now > STALE_MS) continue
+      if (typeof data.socket !== 'string' || !data.socket || typeof data.token !== 'string' || !data.token) continue
+      if (!isUnixSocket(data.socket)) continue
+      raw.push({
+        id: String(data.id || `pid-${data.pid}`),
+        pid: data.pid,
+        socket: data.socket,
+        token: data.token,
+        extId: String(data.extId || ''),
+        extVersion: String(data.extVersion || ''),
+        browser: String(data.browser || ''),
+        label: String(data.label || ''),
+        hostHash: String(data.hostHash || ''),
+        startedAt: Number(data.startedAt) || 0,
+        lastSeenAt: Number(data.lastSeenAt) || 0,
+        focusedAt: Number(data.focusedAt) || 0,
+        extConnected: data.extConnected !== false,
+        isPrimary: Boolean(data.isPrimary),
+        installKind: extInstallKind(data.extId),
+      })
+    } catch {}
+  }
+
+  const kept = []
+  const duplicates = []
+  for (const item of raw) {
+    let dupIdx = -1
+    let dupReason = null
+    for (let i = 0; i < kept.length; i++) {
+      const reason = isDuplicatePair(kept[i], item)
+      if (reason) { dupIdx = i; dupReason = reason; break }
+    }
+    if (dupIdx < 0) { kept.push(item); continue }
+    const existing = kept[dupIdx]
+    const winner = preferHigherVersion(item, existing) > 0 ? item : existing
+    const loser = winner === item ? existing : item
+    const info = {
+      reason: dupReason,
+      keptId: winner.id,
+      keptVersion: winner.extVersion,
+      keptKind: winner.installKind,
+      droppedId: loser.id,
+      droppedPid: loser.pid,
+      droppedExtId: loser.extId,
+      droppedVersion: loser.extVersion,
+      droppedKind: loser.installKind,
+      browser: winner.browser || loser.browser || '',
+    }
+    duplicates.push(info)
+    kept[dupIdx] = { ...winner, duplicate: info }
+  }
+
+  const possibleDuplicates = []
+  for (let i = 0; i < kept.length; i++) {
+    for (let j = i + 1; j < kept.length; j++) {
+      if (!isPossibleDuplicatePair(kept[i], kept[j])) continue
+      const higher = preferHigherVersion(kept[j], kept[i]) > 0 ? kept[j] : kept[i]
+      const lower = higher === kept[j] ? kept[i] : kept[j]
+      lower.possibleDuplicate = true
+      possibleDuplicates.push({
+        reason: 'unpackedAndStore',
+        higherId: higher.id,
+        higherVersion: higher.extVersion,
+        higherKind: higher.installKind,
+        lowerId: lower.id,
+        lowerVersion: lower.extVersion,
+        lowerKind: lower.installKind,
+        browser: higher.browser || lower.browser || '',
+      })
+    }
+  }
+
+  kept.sort((a, b) =>
+    (Number(b.extConnected !== false) - Number(a.extConnected !== false))
+    || (Number(!b.possibleDuplicate) - Number(!a.possibleDuplicate))
+    || ((Number(b.focusedAt) || 0) - (Number(a.focusedAt) || 0))
+    || ((Number(b.lastSeenAt) || 0) - (Number(a.lastSeenAt) || 0))
+    || ((Number(a.startedAt) || 0) - (Number(b.startedAt) || 0)))
+  let topFocused = null
+  for (const h of kept) {
+    if (h.focusedAt > 0 && (!topFocused || h.focusedAt > topFocused.focusedAt)) topFocused = h
+  }
+  const hosts = kept.map((h, i) => ({ ...h, focused: h === topFocused, default: i === 0 }))
+  return { hosts, duplicates, possibleDuplicates }
+}
+
+function sanitizeHost(h) {
+  const { token: _token, ...pub } = h
+  return pub
+}
+
+function matchHost(hosts, query) {
+  const q = String(query || '').trim().toLowerCase()
+  if (!q) return null
+  const fields = (h) => [
+    String(h.id || '').toLowerCase(),
+    String(h.label || '').toLowerCase(),
+    String(h.browser || '').toLowerCase(),
+    String(h.pid || ''),
+  ]
+  for (let idx = 0; idx < 4; idx++) {
+    const hit = hosts.find((h) => fields(h)[idx] === q)
+    if (hit) return hit
+  }
+  for (let idx = 0; idx < 3; idx++) {
+    const hit = hosts.find((h) => fields(h)[idx].startsWith(q))
+    if (hit) return hit
+  }
+  return null
 }
 
 const argv = process.argv.slice(2)
@@ -75,11 +273,43 @@ for (let i = 0; i < argv.length; i++) {
   const a = argv[i]
   if (a === '--json') continue
   if (a.startsWith('--')) {
-    const k = a.slice(2)
-    const next = argv[i + 1]
-    if (next !== undefined && !next.startsWith('--')) { flags[k] = next; i++ }
-    else flags[k] = true
+    const eq = a.indexOf('=')
+    if (eq > 2) {
+      flags[a.slice(2, eq)] = a.slice(eq + 1)
+    } else {
+      const k = a.slice(2)
+      const next = argv[i + 1]
+      if (next !== undefined && !next.startsWith('--')) { flags[k] = next; i++ }
+      else flags[k] = true
+    }
   } else positional.push(a)
+}
+
+let activeHostOverride = null
+
+function requestedHost() {
+  const val = activeHostOverride ?? flags.host ?? flags.profile
+  if (val === true) die('--host / --profile 需要传入宿主 id、label 或浏览器名')
+  return typeof val === 'string' && val.trim() ? val.trim() : null
+}
+
+function resolveEndpoint() {
+  const req = requestedHost()
+  if (req) {
+    const { hosts } = scanHosts()
+    const hit = matchHost(hosts, req)
+    if (!hit) throw new Error(`找不到匹配的宿主/Profile：「${req}」。运行 cb profiles 查看可用列表`)
+    return { socket: hit.socket, token: hit.token, host: hit, legacy: false }
+  }
+  if (process.env.DSH_BRIDGE_SOCK) {
+    return { socket: FIXED_SOCK, token: readToken(), host: null, legacy: true }
+  }
+  const { hosts } = scanHosts()
+  if (hosts.length > 0) {
+    const pick = hosts[0]
+    return { socket: pick.socket, token: pick.token, host: pick, legacy: false }
+  }
+  return { socket: hostSock(), token: readToken(), host: null, legacy: true }
 }
 
 function die(msg) {
@@ -130,21 +360,25 @@ function nudgeLegacyHost() {
 }
 
 async function call(op, args = {}, timeoutMs = 60000) {
-  if (!hostUp() && !process.env.DSH_BRIDGE_SOCK && await nudgeLegacyHost()) {
+  let ep = resolveEndpoint()
+  if (!endpointUp(ep) && ep.legacy && !requestedHost() && !process.env.DSH_BRIDGE_SOCK && await nudgeLegacyHost()) {
     // 扩展重载 + 新宿主起来一般一两秒；最多等 10 秒
-    for (let i = 0; i < 40 && !hostUp(); i++) await new Promise((r) => setTimeout(r, 250))
-    if (op === 'reload' && hostUp()) return { reloading: true }   // 刚才那下就是重载，不用再来一次
+    for (let i = 0; i < 40 && !endpointUp(ep); i++) {
+      await new Promise((r) => setTimeout(r, 250))
+      ep = resolveEndpoint()
+    }
+    if (op === 'reload' && endpointUp(ep)) return { reloading: true }   // 刚才那下就是重载，不用再来一次
   }
   return new Promise((resolve, reject) => {
-    const SOCK = hostSock()
-    if (!hostUp()) {
-      if (!WIN && fs.existsSync(LEGACY_SOCK)) {
+    const SOCK = ep.socket
+    if (!endpointUp(ep)) {
+      if (!WIN && ep.legacy && fs.existsSync(LEGACY_SOCK)) {
         return reject(new Error(`宿主没在跑（找不到 ${SOCK}）。老版宿主还占着 ${LEGACY_SOCK}、叫不醒：重启一次 Chrome`))
       }
       return reject(new Error(`宿主没在跑（找不到 ${SOCK || TOKEN_FILE}）。Chrome 开着吗？扩展装了吗？`))
     }
     try { checkDir(WIN ? DIR : path.dirname(SOCK)) } catch (e) { return reject(e) }
-    const token = readToken()
+    const token = ep.token
     const id = crypto.randomUUID()
     const sock = net.connect(SOCK)
     let acc = ''
@@ -175,7 +409,29 @@ async function call(op, args = {}, timeoutMs = 60000) {
 }
 
 async function resolveTab(spec) {
-  if (spec && spec !== 'active') return Number(spec)
+  let tabPart = spec
+  if (typeof spec === 'string') {
+    const m = /^([^:\s][^:]*):(\d+|active)$/.exec(spec.trim())
+    if (m) {
+      const flagHost = flags.host ?? flags.profile
+      if (typeof flagHost === 'string' && flagHost.trim()) {
+        const a = flagHost.trim()
+        const b = m[1].trim()
+        if (a.toLowerCase() !== b.toLowerCase()) {
+          const { hosts } = scanHosts()
+          const hitA = matchHost(hosts, a)
+          const hitB = matchHost(hosts, b)
+          if (!hitA || !hitB || hitA.id !== hitB.id) {
+            die(`参数冲突：--host/--profile 指定了「${a}」，但标签页参数指定了「${b}」；请只保留一个或保持一致`)
+          }
+        }
+      } else {
+        activeHostOverride = m[1]
+      }
+      tabPart = m[2]
+    }
+  }
+  if (tabPart && tabPart !== 'active') return Number(tabPart)
   const tabs = await call('tabs')
   const act = tabs.find(t => t.active && t.focused) || tabs.find(t => t.active && !t.agentWindow) || tabs.find(t => t.active)
   if (!act) throw new Error('没有活动标签页')
@@ -349,7 +605,9 @@ async function doctor() {
   add('os', 'ok', `${os.type()} ${os.release()}（${process.platform} ${process.arch}）`)
   const nodeMajor = Number(process.versions.node.split('.')[0])
   add('node', nodeMajor >= 18 ? 'ok' : 'error', `Node ${process.versions.node}${nodeMajor >= 18 ? '' : '，要求 ≥18'}`, nodeMajor >= 18 ? null : '升级 Node.js 到 18 或更高版本后重试')
-  const sock = hostSock()
+  let resolvedEp = null
+  try { resolvedEp = resolveEndpoint() } catch {}
+  const sock = (resolvedEp && resolvedEp.socket) || hostSock()
   const socketLength = sock ? Buffer.byteLength(sock) : 0
   const pathStatus = !WIN && socketLength > 107 ? 'error' : !WIN && socketLength > 103 ? 'warn' : 'ok'
   add('socket-path', pathStatus, `DSH_BRIDGE_DIR=${DIR}；socket=${sock || '(Windows 管道待宿主启动)'}；路径 ${socketLength} 字节（Unix 建议 ≤103，上限 107）`,
@@ -385,8 +643,37 @@ async function doctor() {
     installs.length ? `检测到扩展：${installs.map(i => `v${i.version}${i.local ? '（本地解压）' : '（商店/其他）'}`).join('、')}` : '未能从 Chrome 用户目录确认扩展安装',
     local && other ? '商店版与本地解压版可能同时抢 native host/socket；请只在 chrome://extensions 保留一个 DSH Bridge' : installs.length ? null : '打开 chrome://extensions，确认 DSH Bridge 已启用', installs)
 
-  add('token', fs.existsSync(TOKEN_FILE) ? 'ok' : 'error', `${fs.existsSync(TOKEN_FILE) ? '存在' : '缺失'}：${TOKEN_FILE}`,
-    fs.existsSync(TOKEN_FILE) ? null : '重启 Chrome 让扩展拉起宿主；若 Chrome 已开，检查启动错误日志')
+  const { hosts: aliveHosts, duplicates: dupHosts, possibleDuplicates } = scanHosts()
+  const publicProfiles = aliveHosts.map(sanitizeHost)
+  const profileSummary = publicProfiles.map((p) => {
+    const name = [p.browser || 'Chrome', p.label].filter(Boolean).join('/')
+    const flagsText = [p.default && '默认', p.focused && '聚焦', p.possibleDuplicate && '可能重复'].filter(Boolean).join(',')
+    return `${p.id}(${name}${p.extVersion ? ` v${p.extVersion}` : ''}${flagsText ? `, ${flagsText}` : ''})`
+  }).join('、')
+  const hasDupWarn = dupHosts.length > 0 || possibleDuplicates.length > 0
+  const dupMsg = dupHosts.length
+    ? `；另有 ${dupHosts.length} 组重复扩展安装（已自动优先高版本）`
+    : possibleDuplicates.length
+      ? `；同浏览器检测到 ${possibleDuplicates.length} 组商店版与解压版共存（默认优先高版本，均保留可选）`
+      : ''
+  const dupFix = dupHosts.length
+    ? '检测到同 Profile 存在重复扩展安装；请只在 chrome://extensions 保留一个 DSH Bridge'
+    : possibleDuplicates.length
+      ? '同浏览器下同时运行着商店版与解压版：若它们在同一个 Chrome Profile 下，建议只留一个；不同 Profile 可忽略'
+      : null
+  add('profiles', hasDupWarn ? 'warn' : 'ok',
+    publicProfiles.length
+      ? `发现 ${publicProfiles.length} 个存活宿主/Profile：${profileSummary}${dupMsg}`
+      : '单宿主兼容模式（未发现多 Profile 注册文件）',
+    dupFix,
+    { profiles: publicProfiles, duplicates: dupHosts, possibleDuplicates })
+
+  const hasToken = Boolean((resolvedEp && !resolvedEp.legacy && resolvedEp.token) || fs.existsSync(TOKEN_FILE))
+  add('token', hasToken ? 'ok' : 'error',
+    resolvedEp && !resolvedEp.legacy && resolvedEp.token
+      ? `独立宿主 token 就绪（${resolvedEp.host.id}, pid ${resolvedEp.host.pid}）`
+      : `${fs.existsSync(TOKEN_FILE) ? '存在' : '缺失'}：${TOKEN_FILE}`,
+    hasToken ? null : '重启 Chrome 让扩展拉起宿主；若 Chrome 已开，检查启动错误日志')
   add('socket', sock && (WIN || fs.existsSync(sock)) ? 'ok' : 'error', `${sock && (WIN || fs.existsSync(sock)) ? '存在' : '缺失'}：${sock || TOKEN_FILE}`,
     sock && (WIN || fs.existsSync(sock)) ? null : '重启 Chrome；若路径存在但连接被拒绝，说明是残留死 socket')
   let status = null
@@ -467,6 +754,26 @@ async function main() {
   switch (cmd) {
     case 'doctor': {
       await doctor()
+      return
+    }
+    case 'profiles': {
+      const { hosts, duplicates, possibleDuplicates } = scanHosts()
+      const pub = hosts.map(sanitizeHost)
+      const lines = pub.map((p) => {
+        const mark = p.default ? '*' : ' '
+        const name = [p.browser || 'Chrome', p.label].filter(Boolean).join(' / ')
+        const ver = p.extVersion ? ` v${p.extVersion}` : ''
+        const tags = [p.default && '默认', p.focused && '聚焦', !p.extConnected && '扩展未连接', p.possibleDuplicate && '可能重复'].filter(Boolean)
+        const tagStr = tags.length ? ` [${tags.join(', ')}]` : ''
+        return `${mark} ${p.id}  ${name}${ver}  pid=${p.pid}${tagStr}`
+      })
+      if (duplicates.length) {
+        lines.push(`⚠️ 检测到 ${duplicates.length} 组重复扩展安装（已自动优先高版本）：${duplicates.map(d => `${d.browser || d.keptId} 保留 v${d.keptVersion || '?'}，忽略 ${d.droppedId} v${d.droppedVersion || '?'}`).join('；')}`)
+      }
+      if (possibleDuplicates.length) {
+        lines.push(`ℹ️ 同浏览器下同时存在商店版与解压版（均已保留，默认优先高版本）：若它们在同一个 Chrome Profile 下，建议只留一个；不同 Profile 可忽略`)
+      }
+      out(lines.join('\n') || '(没有发现存活的宿主/Profile)', pub)
       return
     }
     case 'status': {

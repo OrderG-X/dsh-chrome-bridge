@@ -2,268 +2,22 @@
  * 元素编号：browser_read(what=snapshot) 给页面上能点 / 能填的元素编上号 [N]，
  * 之后 browser_click / browser_input / browser_screenshot 直接传 ref=N，不用猜 CSS 选择器。
  *
- * 全在插件这一层做，只用宿主已有的 eval op —— 不改扩展。
- * （改扩展得让用户去 chrome://extensions 重新加载；插件改了重启 DSH 就行。）
- *
  * 编号怎么记：
  *   · 用 window.__dshSnap.refs 的 WeakRef 和 ids 的反向记录核对元素身份
  *   · 仅当 [data-dsh-ref="N"] 命中同一元素时，才把它当作动作的选择器
  *   · shadow root、同源 iframe 或属性被替换时，按元素的整页视口坐标定位
- *   · 跨站的 iframe 读不到里面（浏览器不让），只列一行提示
+ *   · 跨站 iframe 由扩展在隔离世界维护编号；旧扩展保留框架提示
  *   · 同一个元素再快照沿用旧编号（模型手里的旧编号继续有效）；页面跳转后全部失效
  */
 
+import { scanPage } from './vendor/extension/sw/frames.js'
+import { frameField, isFrameRef, locateFrame, mergeFrameSnapshot, mergeFrameTexts } from './features/frames.js'
 import { tt } from './i18n/index.js'
 
 const ATTR = 'data-dsh-ref'
 
-const SENSITIVE_FN = `(el, style) => {
-  if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA' && !el.isContentEditable) return false;
-  const value = String(el.isContentEditable ? el.innerText || '' : el.value || '');
-  const fields = ['name', 'id', 'autocomplete'].map(attr => el.getAttribute(attr) || '').join(' ');
-  return ['password', 'tel'].includes(el.type) ||
-    (style.webkitTextSecurity && style.webkitTextSecurity !== 'none') ||
-    (/^numeric$/i.test(el.getAttribute('inputmode') || '') && !!value) ||
-    /(?:^|[\\s_-])pin(?:$|[\\s_-])|otp|passcode|verif|2fa|mfa|sms[_-]?code|auth[_-]?code|cvv|cvc|card|secret|token|api[_-]?key|pwd|pass(?:word|wd)?/i.test(fields) ||
-    /(?:^|\\s)(?:one-time-code|cc-number|cc-csc)(?:\\s|$)/i.test(fields) ||
-    (/(?:^|[\\s_-])code(?:$|[\\s_-])/i.test(fields) && /^[a-z0-9]{4,10}$/i.test(value.trim())) ||
-    /(?:\\d[\\s-]?){11}\\d/.test(value);
-}`
-
-/** 在页面里跑：扫一遍可操作元素，打编号，返回一行一个的清单。 */
-const SNAPSHOT_JS = (selector, scope, query) => `(() => {
-  const S = window.__dshSnap || (window.__dshSnap = { next: 1, shadow: new Map(), ids: new WeakMap() });
-  const ATTR = ${JSON.stringify(ATTR)};
-  const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim();
-  const cut = (s, n) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
-  const q = (s) => JSON.stringify(s);
-
-  const root = ${selector ? `document.querySelector(${JSON.stringify(selector)})` : 'document.body'};
-  const query = ${JSON.stringify(query)};
-  const viewport = ${scope === 'viewport'};
-  if (!root) return { error: 'scope' };
-
-  const TAGS = new Set(['A', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY']);
-  const ROLES = new Set(['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox',
-    'menuitemradio', 'option', 'combobox', 'textbox', 'searchbox', 'slider', 'spinbutton', 'treeitem', 'listbox']);
-  const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'META', 'LINK']);
-  const FORM = new Set(['INPUT', 'SELECT', 'TEXTAREA']);
-
-  // 框架里的元素按它自己那一页算样式
-  const css = (el) => (el.ownerDocument.defaultView || window).getComputedStyle(el);
-  const cursorOf = (el) => { try { return css(el).cursor } catch { return '' } };
-  const shown = (el, st) => {
-    const r = el.getBoundingClientRect();
-    if (r.width < 1 || r.height < 1) return false;
-    if (st.visibility === 'hidden') return false;
-    // 自定义样式的复选框常常把 <input> 设成透明叠在上面 —— 它照样接得住点击
-    if (!FORM.has(el.tagName) && Number(st.opacity) === 0) return false;
-    return true;
-  };
-  const interactive = (el, st) => {
-    const tag = el.tagName;
-    if (TAGS.has(tag)) {
-      if (tag === 'A') return el.hasAttribute('href') || el.hasAttribute('onclick');
-      if (tag === 'INPUT') return el.type !== 'hidden';
-      return true;
-    }
-    const role = (el.getAttribute('role') || '').split(' ')[0];
-    if (ROLES.has(role)) return true;
-    if (el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable)) return true;
-    if (el.hasAttribute('onclick')) return true;
-    if (el.getAttribute('tabindex') !== null && el.tabIndex >= 0 && role !== 'dialog') return true;
-    // 手搓的 <div> 按钮：认 cursor:pointer，但只认「从这里开始变成手型」的那一层，子元素继承的不算
-    if (st.cursor === 'pointer') {
-      const p = el.parentElement;
-      return !p || cursorOf(p) !== 'pointer';
-    }
-    return false;
-  };
-  const roleOf = (el) => {
-    const r = (el.getAttribute('role') || '').split(' ')[0];
-    if (r) return r;
-    const tag = el.tagName;
-    if (tag === 'A') return 'link';
-    if (tag === 'BUTTON' || tag === 'SUMMARY') return 'button';
-    if (tag === 'SELECT') return el.multiple ? 'listbox' : 'combobox';
-    if (tag === 'TEXTAREA') return 'textbox';
-    if (tag === 'INPUT') {
-      const t = (el.type || 'text').toLowerCase();
-      return ({ checkbox: 'checkbox', radio: 'radio', range: 'slider', file: 'file', button: 'button',
-        submit: 'button', reset: 'button', image: 'button', search: 'searchbox', number: 'spinbutton',
-        color: 'color', date: 'date', 'datetime-local': 'date', month: 'date', week: 'date', time: 'time' })[t] || 'textbox';
-    }
-    if (el.isContentEditable) return 'textbox';
-    return 'clickable';
-  };
-  const byId = (el, id) => {
-    const r = el.getRootNode();
-    return (r.getElementById && r.getElementById(id)) || document.getElementById(id);
-  };
-  const nameOf = (el, masked) => {
-    const aria = norm(el.getAttribute('aria-label'));
-    if (aria) return aria;
-    const lb = el.getAttribute('aria-labelledby');
-    if (lb) {
-      const t = norm(lb.split(/\\s+/).map((id) => { const n = byId(el, id); return n ? n.innerText || n.textContent : ''; }).join(' '));
-      if (t) return t;
-    }
-    if (el.labels && el.labels.length) {
-      const t = norm([...el.labels].map((l) => l.innerText).join(' '));
-      if (t) return t;
-    }
-    if (el.tagName === 'INPUT' && ['button', 'submit', 'reset'].includes(el.type)) return masked ? '••••' : norm(el.value || el.type);
-    if (el.tagName === 'INPUT' && el.type === 'image') return norm(el.alt || el.title || 'image');
-    if (!FORM.has(el.tagName) && !masked) {
-      const t = norm(el.innerText);
-      if (t) return t;
-      const img = el.querySelector('img[alt]');
-      if (img && norm(img.alt)) return norm(img.alt);
-      const svgTitle = el.querySelector('svg title');
-      if (svgTitle && norm(svgTitle.textContent)) return norm(svgTitle.textContent);
-    }
-    return norm(el.getAttribute('title'));
-  };
-  const hrefOf = (el) => {
-    const h = el.getAttribute('href');
-    if (!h || h.startsWith('javascript:')) return '';
-    try {
-      const u = new URL(h, el.baseURI);
-      return u.origin === location.origin ? (u.pathname + u.search + u.hash) : (u.host + u.pathname);
-    } catch { return h; }
-  };
-  const sensitive = ${SENSITIVE_FN};
-  const stateOf = (el, role, masked) => {
-    const out = [];
-    const tag = el.tagName;
-    if (tag === 'INPUT' && ['checkbox', 'radio'].includes(el.type)) { if (el.checked) out.push('已勾选'); }
-    else if (el.getAttribute('aria-checked') === 'true') out.push('已勾选');
-    if (el.getAttribute('aria-selected') === 'true') out.push('已选中');
-    const ex = el.getAttribute('aria-expanded');
-    if (ex === 'true') out.push('已展开'); else if (ex === 'false') out.push('已收起');
-    if (el.disabled || el.getAttribute('aria-disabled') === 'true') out.push('不可用');
-    if (el.readOnly) out.push('只读');
-    let extra = '';
-    if (tag === 'SELECT') {
-      const o = el.selectedOptions && el.selectedOptions[0];
-      extra = ' = ' + q(cut(norm(o ? o.textContent : ''), 40)) + '（' + el.options.length + ' 个选项）';
-    } else if (masked) {
-      if (el.isContentEditable ? norm(el.innerText) : el.value) extra = ' = ••••';
-    } else if ((tag === 'INPUT' && !['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'file'].includes(el.type)) || tag === 'TEXTAREA') {
-      if (el.value) extra = ' = ' + q(cut(norm(el.value), 60));
-    } else if (role === 'textbox' && el.isContentEditable) {
-      const t = norm(el.innerText);
-      if (t) extra = ' = ' + q(cut(t, 60));
-    }
-    const ph = el.getAttribute('placeholder');
-    if (ph && !el.value) extra += ' 提示' + q(cut(norm(ph), 40));
-    if (tag === 'A') { const h = hrefOf(el); if (h) extra += ' → ' + cut(h, 70); }
-    return extra + (out.length ? ' (' + out.join('，') + ')' : '');
-  };
-
-  S.ids ||= new WeakMap();
-  S.refs ||= new Map();
-  for (const [ref, weak] of S.refs) {
-    if (!weak.deref()?.isConnected) { S.refs.delete(ref); S.shadow.delete(ref); }
-  }
-  const assign = (el) => {
-    let n = S.ids.get(el);
-    if (!n) { n = S.next++; S.ids.set(el, n); }
-    if (el.getAttribute(ATTR) !== String(n)) el.setAttribute(ATTR, String(n));
-    if (!S.refs.has(n)) S.refs.set(n, new WeakRef(el));
-    if (el.getRootNode() !== document) S.shadow.set(n, S.refs.get(n));
-    return n;
-  };
-  const inViewport = (el) => {
-    const rect = el.getBoundingClientRect();
-    let left = rect.left, top = rect.top, right = rect.right, bottom = rect.bottom;
-    const parentOf = (node) => node.parentElement || node.getRootNode().host;
-    let node = el;
-    for (let view = el.ownerDocument.defaultView; view;) {
-      for (let parent = parentOf(node); parent; parent = parentOf(parent)) {
-        const { overflowX, overflowY } = css(parent);
-        const clips = (overflow) => /^(hidden|auto|clip|scroll)$/.test(overflow);
-        if (!clips(overflowX) && !clips(overflowY)) continue;
-        const bounds = parent.getBoundingClientRect();
-        if (clips(overflowX)) {
-          left = Math.max(left, bounds.left + parent.clientLeft);
-          right = Math.min(right, bounds.left + parent.clientLeft + parent.clientWidth);
-        }
-        if (clips(overflowY)) {
-          top = Math.max(top, bounds.top + parent.clientTop);
-          bottom = Math.min(bottom, bounds.top + parent.clientTop + parent.clientHeight);
-        }
-      }
-      left = Math.max(0, left);
-      top = Math.max(0, top);
-      right = Math.min(view.innerWidth, right);
-      bottom = Math.min(view.innerHeight, bottom);
-      if (right <= left || bottom <= top) return false;
-      if (view === window) return true;
-      const frame = view.frameElement;
-      if (!frame) return false;
-      const bounds = frame.getBoundingClientRect();
-      const x = bounds.left + frame.clientLeft, y = bounds.top + frame.clientTop;
-      left += x; right += x; top += y; bottom += y;
-      view = view.parent;
-      node = frame;
-    }
-    return false;
-  };
-
-  const rows = [];
-  let count = 0, outside = 0, scanned = 0;
-  const scanLimit = 30000;
-  const walk = (el, depth = 0) => {
-    if (scanned >= scanLimit || SKIP.has(el.tagName) || el.id === '__dsh_cursor__') return;
-    scanned++;
-    let st;
-    try { st = css(el); } catch { return; }
-    if (st.display === 'none') return;
-    if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
-      if (!shown(el, st)) return;
-      const label = '[iframe] ' + cut(el.getAttribute('src') || el.getAttribute('title') || el.getAttribute('name') || '', 80);
-      const context = !query && (!viewport || inViewport(el));
-      let doc = null;
-      try { doc = el.contentDocument; } catch {}
-      if (doc?.body && depth < 5) {
-        if (context) rows.push({ line: label + ' ↓' });
-        walk(doc.body, depth + 1);
-        if (context) rows.push({ line: '[/iframe]' });
-      } else if (context) {
-        rows.push({ line: label + '（跨站框架，读不到里面：browser_screenshot 看，按坐标 x/y 点）' });
-      }
-      return;
-    }
-    const masked = sensitive(el, st);
-    if (shown(el, st)) {
-      const heading = /^H([1-3])$/.exec(el.tagName);
-      if (heading && !masked && !query && (!viewport || inViewport(el))) {
-        const title = norm(el.innerText);
-        if (title) rows.push({ line: '#'.repeat(Number(heading[1])) + ' ' + cut(title, 80) });
-      }
-      if (interactive(el, st)) {
-        const role = roleOf(el);
-        const name = nameOf(el, masked);
-        const state = stateOf(el, role, masked);
-        const value = masked ? '' : norm(String(el.value || ''));
-        if (!query || (role + ' ' + name + ' ' + value + ' ' + state).toLowerCase().includes(query)) {
-          if (viewport && !inViewport(el)) outside++;
-          else {
-            const ref = assign(el);
-            rows.push({ ref, line: '[' + ref + '] ' + role + (name ? ' ' + q(cut(name, 80)) : '') + state });
-            count++;
-          }
-        }
-      }
-    }
-    if (el.tagName === 'SELECT' || el.tagName === 'svg' || (masked && el.isContentEditable)) return;
-    for (const child of el.children) walk(child, depth);
-    if (el.shadowRoot) for (const child of el.shadowRoot.children) walk(child, depth);
-  };
-  walk(root);
-  return { rows, count, outside, capped: scanned >= scanLimit, title: document.title, url: location.href, documentId: S.documentId ||= Math.random().toString(36).slice(2) };
-})()`
+const SNAPSHOT_JS = (selector, scope, query) =>
+  `(${scanPage})(${JSON.stringify(selector)}, ${JSON.stringify(scope)}, ${JSON.stringify(query)}, null)`
 
 /** 在页面里跑：编号 → 元素。普通元素给选择器；shadow 里的给坐标（顺带滚进视口）。 */
 const LOCATE_JS = (ref, wantPoint, expectedDocId) => `(async () => {
@@ -274,7 +28,7 @@ const LOCATE_JS = (ref, wantPoint, expectedDocId) => `(async () => {
   if (!el || !el.isConnected || !el.ownerDocument.defaultView) return { gone: true };
   const shadow = el.getRootNode() !== document || document.querySelector(sel) !== el;
   // 敏感输入不进入工具结果或光标名牌。
-  const masked = (${SENSITIVE_FN})(el, el.ownerDocument.defaultView.getComputedStyle(el));
+  const masked = (${scanPage})(el, 'mask', el.ownerDocument.defaultView.getComputedStyle(el));
   const out = { shadow, selector: shadow ? null : sel, tag: el.tagName.toLowerCase(),
     text: (masked ? '••••' : el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 60) };
   if (!${wantPoint ? 'true' : 'false'} && !shadow) return out;
@@ -339,6 +93,8 @@ export async function snapshot(call, tabId, { selector, scope = 'all', diff = fa
   if (!v) throw new Error(tt('err.snapshotFailed'))
   if (v.error === 'scope') throw new Error(tt('err.noElement', { sel: selector }))
 
+  await mergeFrameSnapshot(call, tabId, v, scope, query)
+
   tabDocs.delete(tabId)
   tabDocs.set(tabId, v.documentId)
   if (tabDocs.size > 256) tabDocs.delete(tabDocs.keys().next().value)
@@ -402,6 +158,7 @@ export async function snapshot(call, tabId, { selector, scope = 'all', diff = fa
 export async function locate(call, tabId, ref, { wantPoint = false } = {}) {
   const n = Number(ref)
   if (!Number.isInteger(n) || n < 1) throw new Error(tt('err.refNotInt', { ref }))
+  if (isFrameRef(n)) return locateFrame(call, tabId, n)
   const r = await call('eval', { tabId, expression: LOCATE_JS(n, wantPoint, tabDocs.get(tabId)), userGesture: false })
   const v = r.value
   if (!v || v.gone) throw goneError(n)
@@ -431,6 +188,7 @@ export async function elementBox(call, tabId, { ref, selector }) {
 
 /** 选择器无法定位时，直接聚焦快照记录的元素。 */
 export async function focusShadow(call, tabId, ref) {
+  if (isFrameRef(ref)) return frameField(call, tabId, 'frameSetField', { ref, action: 'focus' })
   const n = Number(ref)
   const r = await call('eval', {
     tabId,
@@ -447,6 +205,7 @@ export async function focusShadow(call, tabId, ref) {
 
 /** shadow DOM / 框架里的下拉框：直接在页面里选（扩展的 select 只认 document.querySelector 找得到的）。 */
 export async function selectInPage(call, tabId, ref, value) {
+  if (isFrameRef(ref)) return frameField(call, tabId, 'frameSelect', { ref, value: String(value) })
   const n = Number(ref)
   const r = await call('eval', {
     tabId,
@@ -482,30 +241,33 @@ export async function selectInPage(call, tabId, ref, value) {
   return v
 }
 
-/** 同源 iframe 里的可见文字（document.body.innerText 不含框架内容）；跨站的只给一行提示。 */
+/** 按嵌套位置合并每个 iframe 的可见文字，旧版扩展保留跨站提示。 */
 export async function frameTexts(call, tabId) {
   const r = await call('eval', {
     tabId,
     expression: `(() => {
       const out = [];
-      const walk = (doc, depth) => {
+      const walk = (doc, depth, path) => {
         for (const f of doc.querySelectorAll('iframe, frame')) {
           const b = f.getBoundingClientRect();
           if (b.width < 2 || b.height < 2) continue;
           const src = (f.getAttribute('src') || f.getAttribute('title') || f.getAttribute('name') || '').slice(0, 120);
+          const index = Array.prototype.indexOf.call(doc.defaultView.frames || [], f.contentWindow);
+          const childPath = [...path, index];
           let d = null;
           try { d = f.contentDocument; } catch {}
-          if (!d || !d.body) { out.push({ src, cross: true }); continue; }
+          if (!d?.body || d.defaultView?.origin !== doc.defaultView.origin) { out.push({ src, cross: true, path: childPath }); continue; }
           out.push({ src, text: (d.body.innerText || '').trim() });
-          if (depth < 4) walk(d, depth + 1);
+          if (depth < 4) walk(d, depth + 1, childPath);
         }
       };
-      walk(document, 0);
+      walk(document, 0, []);
       return out.slice(0, 30);
     })()`,
     userGesture: false,
   })
-  return Array.isArray(r.value) ? r.value : []
+  const rows = Array.isArray(r.value) ? r.value : []
+  return mergeFrameTexts(call, tabId, rows)
 }
 
 const elementFor = (tabId, { ref, selector }) => ref != null ? tabRefElementJs(tabId, ref)
@@ -518,6 +280,7 @@ function missingTarget({ ref, selector }) {
 export async function setField(call, tabId, args) {
   const { action, checked, value } = args
   if (action === 'select') return selectInPage(call, tabId, args.ref, value)
+  if (isFrameRef(args.ref)) return frameField(call, tabId, 'frameSetField', args)
   const { value: result } = await call('eval', {
     tabId,
     userGesture: false,

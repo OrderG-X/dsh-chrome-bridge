@@ -1,4 +1,4 @@
-// 校验 plugin/i18n/ 的三种语言字典和 index.js 的调用点是否一致。
+// 校验 plugin/i18n/ 的三种语言字典和插件的调用点是否一致。
 // 用法：node scratch/test-i18n.mjs
 //
 // 证明这些事：
@@ -17,9 +17,16 @@ import { DICTS, LOCALES, DEFAULT_LOCALE, normalizeLocale, placeholders, fmt, cre
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const PLUGIN = path.join(here, '..', 'plugin')
-// 会给用户 / 模型看文案的模块。index.js 是工具本体，其余是各个动作的实现和安装提示。
+// 会给用户 / 模型看文案的模块，包括拆分后的工具和核心逻辑。
 const SOURCES = ['index.js', 'refs.js', 'nav.js', 'download.js', 'drag.js', 'devtools.js', 'panel.js', 'setup.js']
   .map((f) => path.join(PLUGIN, f))
+for (const dir of ['core', 'tools', 'features']) {
+  const folder = path.join(PLUGIN, dir)
+  if (!fs.existsSync(folder)) continue
+  for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+    if (entry.isFile() && entry.name.endsWith('.js')) SOURCES.push(path.join(folder, entry.name))
+  }
+}
 const CJK = /[\u3400-\u4dbf\u4e00-\u9fff]/
 
 let failures = 0
@@ -79,22 +86,21 @@ check(`DICTS / LOCALES 覆盖 zh、en、ru（默认 ${DEFAULT_LOCALE}）`,
   LOCALES.join(',') === 'zh,en,ru' && DEFAULT_LOCALE === 'zh' && LOCALES.every((l) => DICTS[l] && (l in DICTS)))
 
 // ⑤ 各模块引用的键都在字典里；字典里的键也都被引用
-const sources = SOURCES.map((f) => [path.basename(f), fs.readFileSync(f, 'utf8')])
+const sources = SOURCES.map((f) => [path.relative(PLUGIN, f), fs.readFileSync(f, 'utf8')])
 const used = new Set(sources.flatMap(([, src]) => [...src.matchAll(/\b(?:t|tt)\(\s*'([^']+)'/g)].map((m) => m[1])))
-const cardCalls = [...sources[0][1].matchAll(/present\('([a-z]+)', 'browser_([a-z]+)'\)/g)]
+const cardCalls = sources.flatMap(([, src]) => [...src.matchAll(/present\('([a-z]+)', 'browser_([a-z]+)'\)/g)])
 const cardKeys = new Set(cardCalls.map(([, key]) => 'card.' + key))
 used.delete('card.') // The title prefix is combined with each card key at runtime.
 for (const key of cardKeys) used.add(key)
-check('14 个工具都声明了对应的本地化卡片标题',
-  cardCalls.length === 14 && cardKeys.size === 14 && cardCalls.every(([, key, tool]) => key === tool))
+check('15 个工具都声明了对应的本地化卡片标题',
+  cardCalls.length === 15 && cardKeys.size === 15 && cardCalls.every(([, key, tool]) => key === tool))
 const unknown = [...used].filter((k) => !(k in DICTS.zh))
 check(`${sources.length} 个模块用到的键都在字典里`, unknown.length === 0, unknown.join(', '))
 const unusedKeys = zhKeys.filter((k) => !used.has(k))
 check('字典里的键都被模块用到（防多余 / 拼错）', unusedKeys.length === 0, unusedKeys.join(', '))
 
 // ⑥ 模型可见的那层没有写死中文：描述 / 参数说明 / 报错都走 t()
-const indexSource = sources[0][1]
-const cjkDescriptions = [...indexSource.matchAll(/(?:^\s*description:|[{,]\s*description:)\s*([^\n]*)/gm)]
+const cjkDescriptions = sources.flatMap(([, src]) => [...src.matchAll(/(?:^\s*description:|[{,]\s*description:)\s*([^\n]*)/gm)])
   .map((m) => m[1])
   .filter((tail) => CJK.test(tail))
 check('没有写死中文的 description', cjkDescriptions.length === 0, cjkDescriptions.slice(0, 5).join('\n    '))
@@ -102,15 +108,16 @@ const cjkErrors = sources.flatMap(([name, src]) => [...src.matchAll(/new Error\(
   .map((m) => `${name}: ${m[1]}`))
   .filter((tail) => CJK.test(tail))
 check('没有写死中文的 new Error', cjkErrors.length === 0, cjkErrors.slice(0, 5).join('\n    '))
-check('description 都从 t() 取（14 个工具 × 参数）',
-  (indexSource.match(/description: t\(/g) || []).length >= 70,
-  `实际 ${(indexSource.match(/description: t\(/g) || []).length} 处`)
+const descriptionCalls = sources.flatMap(([, src]) => src.match(/description: t\(/g) || []).length
+check('description 都从 t() 取（15 个工具 × 参数）', descriptionCalls >= 70, `实际 ${descriptionCalls} 处`)
 
-// index.js 里 t 是翻译函数：回调参数 / 局部变量再叫 t 会把它盖掉（1.19 前 PR #8 列标签页时就崩过：t is not a function）
-const indexSrc = sources.find(([n]) => n === 'index.js')[1]
-const shadowT = indexSrc.split('\n').map((l, i) => [i + 1, l])
-  .filter(([, l]) => /\(t\)\s*=>|[(,]\s*t\s*[,)]\s*=>|(^|[^.\w])t\s*=>|\b(const|let|var)\s+t\b|\{\s*t\s*[,}]/.test(l) && !/^let t = createT\(/.test(l))
-check('index.js 没有别的变量叫 t（不盖掉翻译函数）', shadowT.length === 0, shadowT.map(([n, l]) => `${n}: ${l.trim()}`).join('\n    '))
+// t 是翻译函数，回调参数或局部变量再叫 t 会把它盖掉（PR #8 一度导致列标签页时报错）。
+const shadowT = sources.filter(([, src]) => /\bt\(\s*'/.test(src)).flatMap(([name, src]) => src.split('\n').map((line, i) => [i + 1, line])
+  .filter(([, line]) => /\(t\)\s*=>|[(,]\s*t\s*[,)]\s*=>|(^|[^.\w])t\s*=>|\b(const|let|var)\s+t\b|\{\s*t\s*[,}]/.test(line) &&
+    !/^import \{ t \} from ['"](?:\.\/|\.\.\/core\/)locale\.js['"]/.test(line) &&
+    !(name === path.join('core', 'locale.js') && /^export let t = createT\(/.test(line)))
+  .map(([n, line]) => `${name}:${n}: ${line.trim()}`))
+check('模块没有用别的变量盖掉翻译函数 t', shadowT.length === 0, shadowT.join('\n    '))
 
 // 用了 tt() 的模块必须 import 了它（PR #8 里 index.js 的 clip 用了 tt 却没 import：读超长页面就 ReferenceError）
 const ttNoImport = sources.filter(([, src]) => /(^|[^.\w])tt\(/m.test(src) &&

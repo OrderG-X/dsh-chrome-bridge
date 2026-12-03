@@ -1,0 +1,411 @@
+import { dropChooser, inspectChooser, releaseHold } from './chooser.js'
+import { beginAgentInput, installInputListener, markCursor, refreshControls } from './cursor.js'
+import { getOps } from './ops.js'
+import { setPaused } from './popup-api.js'
+import { CDP_VERSION, CHOOSER_TTL_MS, DETACH_IDLE_MS, NET_MAX, PAUSED_MSG, S } from './state.js'
+import { markTab, unmarkTab } from './tabui.js'
+import { log, notify, subscribe, timeLeft, within } from './util.js'
+
+// Each subscription returns an unsubscribe function. Keep-alive predicates are synchronous.
+function onCdpEvent(fn) { return subscribe(S.cdpEvents, fn) }
+function onTabAttached(fn) { return subscribe(S.tabAttached, fn) }
+function onTabDetached(fn) { return subscribe(S.tabDetached, fn) }
+function shouldKeepAlive(fn) { return subscribe(S.keepAlive, fn) }
+
+function rememberAttached(id) {
+  if (S.attached.has(id)) return
+  S.attached.add(id)
+  notify(S.tabAttached, id)
+}
+
+function forgetAttached(id, reason) {
+  if (S.attached.delete(id)) notify(S.tabDetached, id, reason)
+}
+
+async function detachIdle() {
+  const now = Date.now()
+  for (const tabId of [...S.attached]) {
+    if (now - (S.lastUsed.get(tabId) || 0) < DETACH_IDLE_MS) continue
+    if (S.activeHandoff?.tabId === tabId || now - S.choosers.get(tabId)?.at < CHOOSER_TTL_MS || S.tabQueues.has(tabId)) continue
+    if ([...S.keepAlive].some(fn => fn(tabId))) continue
+    if (S.inflight.has(tabId)) continue          // 有 CDP 调用在飞（长 evaluate、截图…）
+    if (S.loadWaiters.has(tabId)) continue       // 正在等页面加载完成
+
+    // reason 'idle'：空闲断开不算解绑（照样通知 onTabDetached 的订阅者，受保护网站的放行据此留着）
+    await getOps().detach({ tabId }, { reason: 'idle' })
+  }
+}
+
+async function ensure(tabId) {
+  const id = Number(tabId)
+  if (S.paused) throw new Error(PAUSED_MSG)
+  S.lastUsed.set(id, Date.now())
+  if (S.ensureInflight.has(id)) return S.ensureInflight.get(id)
+  if (S.attached.has(id)) return id
+  const check = () => {
+    if (S.paused || S.ensureInflight.get(id) !== job) throw new Error(S.paused ? PAUSED_MSG : '调试器已断开')
+  }
+  const job = Promise.resolve().then(async () => {
+    check()
+    try { await chrome.debugger.attach({ tabId: id }, CDP_VERSION) }
+    catch (e) { if (!String(e.message || e).includes('Already attached')) throw e }
+    try {
+      for (const d of ['Page', 'DOM', 'Runtime', 'Network', 'Log']) {
+        check()
+        await chrome.debugger.sendCommand({ tabId: id }, d + '.enable', {})
+      }
+      check()
+      await chrome.debugger.sendCommand({ tabId: id }, 'Emulation.setFocusEmulationEnabled', { enabled: true })
+      check()
+      rememberAttached(id)
+      await installInputListener(id)
+      check()
+      await markTab(id)
+      check()
+      return id
+    } catch (e) {
+      if (S.ensureInflight.get(id) === job || (!S.ensureInflight.has(id) && !S.attached.has(id))) {
+        forgetAttached(id, 'attach_failed')
+        await chrome.debugger.detach({ tabId: id }).catch(() => {})
+        if (!S.attached.has(id)) await unmarkTab(id)
+      }
+      throw e
+    }
+  }).finally(() => { if (S.ensureInflight.get(id) === job) S.ensureInflight.delete(id) })
+  S.ensureInflight.set(id, job)
+  return job
+}
+
+/** 慢的 CDP 命令单独放宽：整页 / 大页面截图 15 秒常常不够 */
+const CDP_TIMEOUT_MS = { 'Page.captureScreenshot': 60_000 }
+
+async function send(tabId, method, params, timeoutMs = CDP_TIMEOUT_MS[method] || 15000) {
+  const id = Number(tabId)
+  // 每条命令前都重查暂停：用户中途按了暂停，进行中的点击 / 输入不再往下发
+  if (S.paused) throw new Error(PAUSED_MSG)
+  // 必修：以前只有 evaluate 之前才 ensure，key/hover/scroll/dialog 这些直接 send 的 op
+  // 在空闲松手后永远失败。统一在这里 ensure：既能自动重连，也顺带刷新 lastUsed。
+  const deadline = Date.now() + timeoutMs
+  await within(ensure(id), timeoutMs, '等待调试器超时')
+  timeoutMs = timeLeft(deadline)
+  if (S.paused) throw new Error(PAUSED_MSG)
+  S.inflight.set(id, (S.inflight.get(id) || 0) + 1)
+  let timer
+  try {
+    if (method.startsWith('Input.')) beginAgentInput(id)
+    const p = chrome.debugger.sendCommand({ tabId: id }, method, params || {})
+    // 兜底：任何 CDP 命令都不该把 op 挂死（历史上 mouseWheel 就不回包）
+    return await Promise.race([
+      p,
+      new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`CDP ${method} ${Math.round(timeoutMs / 1000)} 秒没回应`)), timeoutMs) }),
+    ])
+  } finally {
+    clearTimeout(timer)
+    const n = (S.inflight.get(id) || 1) - 1
+    if (n <= 0) S.inflight.delete(id); else S.inflight.set(id, n)
+  }
+}
+
+/**
+ * 发出去、不要求回包的 CDP 命令。
+ * 实测：Input.dispatchMouseEvent 的 mouseWheel 在 Chrome 155 上**事件生效但不回包**，
+ * 用 send() 等回复会把 scroll 挂死（客户端 45 秒超时）。这里等一小会儿就走。
+ */
+async function sendNoReply(tabId, method, params, graceMs = 1500) {
+  const id = Number(tabId)
+  if (S.paused) throw new Error(PAUSED_MSG)
+  await ensure(id)
+  if (S.paused) throw new Error(PAUSED_MSG)
+  S.inflight.set(id, (S.inflight.get(id) || 0) + 1)
+  let timer
+  try {
+    await Promise.race([
+      chrome.debugger.sendCommand({ tabId: id }, method, params || {}).catch(() => {}),
+      new Promise((res) => { timer = setTimeout(res, graceMs) }),
+    ])
+  } finally {
+    clearTimeout(timer)
+    const n = (S.inflight.get(id) || 1) - 1
+    if (n <= 0) S.inflight.delete(id); else S.inflight.set(id, n)
+  }
+}
+
+/** 等页面加载的标签页关掉了 / 调试器断开了：立刻让 nav 失败，别白等到超时、还报「已到」 */
+function failLoadWaiter(tabId, why) {
+  for (const entry of S.loadWaiters.get(tabId) || []) entry.finish(new Error(why))
+}
+
+function handleDetach(src, reason) {
+  if (src && src.tabId != null) {
+    failLoadWaiter(src.tabId, reason === 'target_closed' ? '标签页在加载中被关掉了' : '等页面加载时调试器被断开了（多半是点掉了 Chrome 的调试提示条）')
+    S.ensureInflight.delete(src.tabId)
+    if (S.activeDownload?.tabId === src.tabId) S.activeDownload.interrupt()
+    clearPending(src.tabId)
+    S.dialogs.delete(src.tabId)
+    if (reason === 'canceled_by_user') S.prefsReady.then(() => setPaused(true, 'canceled_by_user')).catch(e => log(String(e)))
+    forgetAttached(src.tabId, reason)
+    S.lastUsed.delete(src.tabId)
+    S.chooserArmed.delete(src.tabId)   // 拦截跟着调试会话没了；拦下的那个框（choosers）不用删，节点 id 换会话照样认
+    unmarkTab(src.tabId).catch((e) => log('unmark 失败:', String(e && e.message || e)))   // 用户点掉调试提示也算松手
+  }
+}
+
+function handleCdpEvent(src, method, params) {
+  if (method === 'Page.loadEventFired') {
+    refreshControls(src.tabId)
+    S.cursorReady.delete(src.tabId)
+    markCursor(src.tabId, false).catch(() => {})   // 导航后页内光标没了，标签上的小鼠标跟着灭
+    for (const entry of S.loadWaiters.get(src.tabId) || []) entry.finish(true)
+  }
+  if (method === 'Page.javascriptDialogOpening') {
+    S.dialogs.set(src.tabId, { type: params.type, message: params.message, at: Date.now() })
+  }
+  if (method === 'Page.javascriptDialogClosed') {
+    S.dialogs.delete(src.tabId)
+  }
+  if (method === 'Page.fileChooserOpened') {
+    // 没有 backendNodeId：不是 <input type=file>（showOpenFilePicker 这类），拦下来等于给网页取消了，也塞不进去。
+    // 记下来回话里说清楚，这个标签页之后一阵不再拦，模型再点一次就会照常弹出系统窗口
+    if (!params.backendNodeId) S.chooserSkip.set(src.tabId, Date.now())
+    const c = {
+      id: crypto.randomUUID(), key: `__dshPick_${Date.now()}_${Math.random().toString(36).slice(2)}`, owner: S.chooserOwner.get(src.tabId), mode: params.mode,
+      backendNodeId: params.backendNodeId || null, frameId: params.frameId || null, at: Date.now(),
+    }
+    releaseHold(src.tabId, S.choosers.get(src.tabId))   // 同一标签页新框顶掉旧框
+    c.ready = inspectChooser(src.tabId, c)
+    S.choosers.set(src.tabId, c)
+    const w = S.chooserWaiters.get(src.tabId)
+    if (w) w()
+  }
+  if (method === 'Page.frameNavigated' && params.frame?.parentId && S.attached.has(src.tabId))
+    void installInputListener(src.tabId)
+  if (method === 'Page.frameNavigated' && params.frame && !params.frame.parentId) {
+    if (typeof params.frame.url === 'string' && params.frame.url) S.tabUrl.set(src.tabId, params.frame.url)
+    dropChooser(src.tabId)   // 换页了，原来那个文件框也没了
+    S.chooserSkip.delete(src.tabId)
+  }
+  if (method === 'Network.requestWillBeSent') {
+    // WebSocket/SSE 这类连接永不 finished，netPending 得有个上限（NET 有 400，它原来没有）
+    if (S.netPending.size > NET_MAX) {
+      const oldest = S.netPending.keys().next().value
+      S.netPending.delete(oldest)
+    }
+    if (!['WebSocket', 'EventSource'].includes(params.type)) S.netChanged.set(src.tabId, Date.now())
+    const key = src.tabId + '/' + params.requestId
+    const prev = S.netPending.get(key)
+    const chain = new Set(prev?.urls || [])
+    if (prev?.url) chain.add(prev.url)
+    if (params.redirectResponse?.url) chain.add(params.redirectResponse.url)
+    if (params.request?.url) chain.add(params.request.url)
+    if (params.documentURL) chain.add(params.documentURL)
+    const topUrl = S.tabUrl.get(src.tabId) || ''
+    if (topUrl) chain.add(topUrl)
+    const pageUrl = params.documentURL || prev?.pageUrl || topUrl
+    S.netPending.set(key, {
+      id: params.requestId, tabId: src.tabId, method: params.request.method, url: params.request.url,
+      urls: [...chain], pageUrl,
+      type: params.type, at: Date.now(), remoteIP: params.redirectResponse?.remoteIPAddress || prev?.remoteIP || '',
+    })
+  }
+  if (method === 'Network.responseReceived') {
+    const p = S.netPending.get(src.tabId + '/' + params.requestId)
+    if (p) {
+      p.status = params.response.status
+      p.mime = params.response.mimeType
+      p.type = params.type || p.type
+      if (params.response?.url && p.urls && !p.urls.includes(params.response.url)) p.urls.push(params.response.url)
+      if (params.response?.remoteIPAddress) p.remoteIP = params.response.remoteIPAddress
+    }
+  }
+  if (method === 'Network.loadingFinished' || method === 'Network.loadingFailed') {
+    const p = S.netPending.get(src.tabId + '/' + params.requestId)
+    if (p) {
+      p.ms = Date.now() - p.at
+      if (method === 'Network.loadingFailed') p.failed = params.errorText
+      S.NET.push(p)
+      if (S.NET.length > NET_MAX) S.NET.shift()
+      S.netPending.delete(src.tabId + '/' + params.requestId)
+      if (!['WebSocket', 'EventSource'].includes(p.type)) S.netChanged.set(src.tabId, Date.now())
+    }
+  }
+  if (method === 'Runtime.consoleAPICalled') {
+    const args = params.args || []
+    const f = params.stackTrace && params.stackTrace.callFrames && params.stackTrace.callFrames[0]
+    const item = { tabId: src.tabId, level: params.type, kind: 'console', text: args.map(fmtArg).join(' '),
+      at: params.timestamp, where: f && f.url ? `${f.url}:${f.lineNumber + 1}` : '', pageUrl: S.tabUrl.get(src.tabId) || '' }
+    // 调试器接上前打的旧消息是 V8 补发的，补发不带对象预览（只剩 "Object"）——回页面里展开一下
+    if (pushConsole(item) && args.some(needsExpand)) {
+      expandArgs(src.tabId, args).then((t) => { item.text = t.slice(0, 2000) }).catch(() => {})
+    }
+  }
+  if (method === 'Runtime.exceptionThrown') {
+    // 没被 catch 的 JS 报错 —— 调试网页时最要紧的一类，console API 那条路收不到
+    const d = params.exceptionDetails || {}
+    pushConsole({ tabId: src.tabId, level: 'error', kind: 'exception',
+      text: (d.exception && (d.exception.description || d.exception.value)) || d.text || 'Uncaught',
+      at: params.timestamp, where: d.url ? `${d.url}:${(d.lineNumber || 0) + 1}` : '', pageUrl: S.tabUrl.get(src.tabId) || '' })
+  }
+  if (method === 'Log.entryAdded') {
+    // 浏览器自己报的：请求失败、CSP 拦截、废弃 API 警告……
+    const e = params.entry || {}
+    if (e.level !== 'verbose') {
+      pushConsole({ tabId: src.tabId, level: e.level, kind: e.source || 'browser', text: e.text || '',
+        at: e.timestamp, where: e.url || '', pageUrl: S.tabUrl.get(src.tabId) || '' })
+    }
+  }
+}
+
+/** console 参数 → 一段字。对象/数组用 V8 带的预览拼成 {a: 1, b: "x"}，不然只看得到 "Object"。 */
+function clearPending(tabId) {
+  S.userTakeover.delete(tabId)
+  S.agentInputUntil.delete(tabId)
+  for (const [key, req] of S.netPending) if (req.tabId === tabId) S.netPending.delete(key)
+  S.netChanged.delete(tabId)
+}
+
+function fmtArg(a) {
+  if (a.value !== undefined) return typeof a.value === 'string' ? a.value : JSON.stringify(a.value)
+  if (a.unserializableValue) return a.unserializableValue
+  const p = a.preview
+  if (p && p.properties && (p.subtype === 'array' || (p.type === 'object' && !p.subtype))) {
+    const val = (x) => (x.type === 'string' ? JSON.stringify(x.value) : x.value ?? x.type)
+    const more = p.overflow ? ', …' : ''
+    return p.subtype === 'array'
+      ? `[${p.properties.map(val).join(', ')}${more}]`
+      : `{${p.properties.map((x) => `${x.name}: ${val(x)}`).join(', ')}${more}}`
+  }
+  return a.description || a.type
+}
+
+const needsExpand = (a) => a.objectId && !a.preview && a.type === 'object' && (!a.subtype || a.subtype === 'array')
+
+/** 页内把对象拼成和预览一样的样子：{a: 1, b: "x"} / [1, 2] */
+const EXPAND_FN = `function () {
+  const v = (x) => typeof x === 'string' ? JSON.stringify(x) : x === null ? 'null'
+    : Array.isArray(x) ? 'Array(' + x.length + ')'
+    : typeof x === 'object' ? ((x.constructor && x.constructor.name) || 'Object')
+    : typeof x === 'function' ? 'ƒ' : String(x);
+  if (Array.isArray(this)) return '[' + this.slice(0, 20).map(v).join(', ') + (this.length > 20 ? ', …' : '') + ']';
+  const ks = Object.keys(this);
+  return '{' + ks.slice(0, 20).map((k) => k + ': ' + v(this[k])).join(', ') + (ks.length > 20 ? ', …' : '') + '}';
+}`
+
+async function expandArgs(tabId, args) {
+  const parts = []
+  for (const a of args) {
+    if (!needsExpand(a)) { parts.push(fmtArg(a)); continue }
+    try {
+      const r = await chrome.debugger.sendCommand({ tabId }, 'Runtime.callFunctionOn',
+        { objectId: a.objectId, functionDeclaration: EXPAND_FN, returnByValue: true, silent: true })
+      parts.push(r && r.result && typeof r.result.value === 'string' ? r.result.value : fmtArg(a))
+    } catch {
+      parts.push(fmtArg(a))
+    }
+  }
+  return parts.join(' ')
+}
+
+/** 重新 attach 时 V8 会把旧消息补发一遍 —— 按「标签页 + 时间 + 内容」去重。 */
+function pushConsole(item) {
+  item.text = String(item.text || '').slice(0, 2000)
+  item.at = Math.round(Number(item.at) || Date.now())
+  item.key = item.text   // 去重按原始文字比：text 之后可能被 expandArgs 改写
+  const dup = S.CONSOLE.some(c => c.tabId === item.tabId && c.at === item.at && c.key === item.key)
+  if (dup) return false
+  S.CONSOLE.push(item)
+  if (S.CONSOLE.length > 300) S.CONSOLE.shift()
+  return true
+}
+
+/**
+ * 注入表达式并取值（有异常就抛，别把 undefined 当成功）。
+ * userGesture 仅在调用方显式要求时启用：读页面、找元素、画光标都不带，不白送页面一次「用户激活」。
+ */
+async function evaluate(tabId, expression, userGesture = false, timeoutMs) {
+  const r = await send(tabId, 'Runtime.evaluate', {
+    expression,
+    returnByValue: true,
+    awaitPromise: true,
+    userGesture: !!userGesture,
+  }, timeoutMs)
+  if (r.exceptionDetails) {
+    const d = r.exceptionDetails
+    throw new Error((d.exception && (d.exception.description || d.exception.value)) || d.text || '页面 JS 抛异常')
+  }
+  return r.result ? r.result.value : undefined
+}
+
+/** 页内找一个元素的中点（顺带滚动到可视区），返回视口坐标 */
+const POINT_HELPER = `
+const __dsh_norm = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+const __dsh_visible = (el) => {
+  const r = el.getBoundingClientRect();
+  if (r.width < 1 || r.height < 1) return false;
+  const st = getComputedStyle(el);
+  if (st.visibility === 'hidden' || st.display === 'none' || Number(st.opacity) === 0) return false;
+  return true;
+};
+const __dsh_cover = (el, x, y) => {
+  const hit = document.elementFromPoint(x, y);
+  const inside = (node, ancestor) => {
+    while (node) {
+      if (ancestor.contains(node)) return true;
+      node = node.getRootNode().host;
+    }
+    return false;
+  };
+  if (!hit || inside(hit, el) || inside(el, hit)) return {};
+  return { occluded: { tag: hit.tagName.toLowerCase(), text: __dsh_norm(hit.innerText).slice(0, 80),
+    id: hit.id, className: hit.getAttribute('class') || '' } };
+};
+const __dsh_point = (el) => {
+  el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  return new Promise((res) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      const r = el.getBoundingClientRect();
+      res({ ...__dsh_cover(el, r.left + r.width / 2, r.top + r.height / 2), x: r.left + r.width / 2, y: r.top + r.height / 2,
+            tag: el.tagName.toLowerCase(),
+            // 输入框没 innerText，退到 aria-label / placeholder；密码框的 value 绝不拿出来（会上名牌、进工具结果）
+            text: __dsh_norm(el.innerText || (['button', 'submit', 'reset'].includes(el.type) ? el.value : '') || el.getAttribute('aria-label') ||
+              el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || '').slice(0, 80) });
+    };
+    // 后台标签页里 Chrome 会暂停 requestAnimationFrame —— 只等 rAF 的话这个 Promise
+    // 永远不 resolve，整个 click-el / click-text 就卡死（45 秒超时、还不回话）。
+    // 所以 rAF 之外再挂一个定时器兜底。
+    requestAnimationFrame(() => requestAnimationFrame(finish));
+    setTimeout(finish, 120);
+  });
+};
+`
+
+async function pointOf(tabId, finderJs, deadline) {
+  const pt = await evaluate(tabId, `(async () => { ${POINT_HELPER} ${finderJs} })()`, false, deadline && timeLeft(deadline))
+  if (!pt) throw new Error('没找到目标元素（可能不可见或文字不匹配）')
+  return pt
+}
+
+const CDP_ALLOWLIST = new Set([
+  'Page.captureScreenshot', 'Page.getLayoutMetrics', 'Page.getNavigationHistory', 'Page.navigateToHistoryEntry',
+  'Page.reload', 'Page.navigate', 'Page.getFrameTree', 'Page.handleJavaScriptDialog', 'Page.setInterceptFileChooserDialog',
+  'Page.startScreencast', 'Page.stopScreencast', 'Page.screencastFrameAck', 'Page.bringToFront', 'Page.printToPDF',
+  'Runtime.evaluate', 'Runtime.callFunctionOn', 'Runtime.releaseObjectGroup', 'Runtime.getProperties',
+  'Network.getResponseBody', 'Network.getCookies',
+])
+function checkCdp(method, params) {
+  const domain = /^(Input|Emulation|DOM|Accessibility|CSS|Overlay|Log)\.[A-Za-z]+$/
+  if (typeof method !== 'string' || method === 'DOM.setFileInputFiles' || (!domain.test(method) && !CDP_ALLOWLIST.has(method)))
+    throw new Error(`CDP 方法不在允许列表内: ${method}`)
+  if (method === 'Network.getCookies' && (!Array.isArray(params?.urls) || !params.urls.length ||
+    !params.urls.every(url => { try { return ['http:', 'https:'].includes(new URL(url).protocol) && typeof url === 'string' } catch { return false } })))
+    throw new Error('Network.getCookies 需要明确指定 http/https urls')
+}
+
+export {
+  onCdpEvent, onTabAttached, onTabDetached, shouldKeepAlive, rememberAttached, forgetAttached,
+  detachIdle, ensure, CDP_TIMEOUT_MS, send, sendNoReply, failLoadWaiter, handleDetach,
+  handleCdpEvent, clearPending, fmtArg, needsExpand, EXPAND_FN, expandArgs, pushConsole,
+  evaluate, POINT_HELPER, pointOf, CDP_ALLOWLIST, checkCdp,
+}

@@ -34,6 +34,16 @@
 
 <sub>Every click flies a cursor to the target and labels what it is doing. It renders *inside the page*, so it lands in screenshots too — you and the model look at the same picture.</sub>
 
+## 🆕 What 2.0.0 adds
+
+- **`browser_record`** — the 15th tool. One call records the tab into a real animated `.gif` (pure-JS encoder, no dependencies; plus a 3×3 keyframe sheet). `format=mp4|webm` uses local `ffmpeg` only when explicitly asked, and falls back to `.gif` when it isn't installed.
+- **Numbered screenshots** — `marks: true` draws Set-of-Mark numbers on the clickable elements in view (drawn off-DOM, so the page's DOM is never mutated) with a legend; `maxWidth` (default 1280, `0` off) scales images down to save tokens.
+- **Cross-site iframes** — `browser_read` (snapshot/text), `browser_click`, `browser_input` and `browser_fill` now work inside cross-origin frames, using the existing `scripting` permission in the isolated world. No new permission. (File uploads inside a cross-site frame are still out of scope.)
+- **Network mocking + redacted HAR** — `browser_devtools` gains `mock` / `unmock` / `mocks` / `har_start` / `har_export`. Mocks survive reloads and downloads; HAR 1.2 is scrubbed of Authorization / Cookie / API keys / tokens / secret fields inside the extension before it is written (`0600`, exclusive create).
+- **Several browsers and profiles at once** — each host registers in `hosts/<pid>.json`; `browser_tabs action=profiles`, a `profile` argument, `profile:tabId` names, `cb profiles`, and `cb --host` / `--profile`. A store build and an unpacked build of the same browser are detected as duplicates and the higher version wins.
+- **Protected sites, welcome page, stronger confirmation** — the list starts empty and only holds domains you add in the popup; reads and actions there first open a nonce-checked confirmation window (Deny focused, `Esc` denies, approval lasts 15 minutes). The red **Stop DSH (Alt+Shift+X)** button is unmissable, and `welcome.html` opens only on a first store install.
+- **Zero new permissions** — the manifest still asks for exactly `debugger`, `tabs`, `scripting`, `tabGroups`, `alarms`, `nativeMessaging`, `storage` and `<all_urls>`, so existing installs update without being disabled.
+
 ## ✨ Why another browser bridge?
 
 Every existing option makes you click something, every time:
@@ -112,24 +122,25 @@ Until step 2 is done the `browser_*` tools fail **loudly with exactly these step
 
 **To let DSH upload files into web pages**: in `chrome://extensions` open DSH Bridge's **Details** and turn on **Allow access to file URLs** (Chrome keeps it off by default, and uploads fail while it is off; the extension popup also shows a "File uploads · Open" row). With it on, when DSH clicks a page's upload button the system file picker stays closed and DSH hands the file over itself.
 
-### 🧩 The fourteen native tools
+### 🧩 The fifteen native tools
 
 | Tool | What it does |
 |---|---|
-| `browser_tabs` | list / find / open / close / activate tabs |
-| `browser_read` | **numbered list of clickable / fillable elements** (`snapshot` — **same-origin iframes included, and their elements are clickable by number too**; `scope=viewport` for what is on screen, `diff=true` for only what changed, `query` to filter, `limit` / `cursor` to page through long snapshots), visible text, **Markdown**, **tables**, HTML, attributes, page info |
-| `browser_click` | click by element number (`ref`), selector, text, or coordinates — **left / right / middle button** (`button`) and **double-click** (`count`); also reports **what was covering the target** and the `tabId` of a tab that `window.open` just opened |
-| `browser_input` | type, press keys, select, upload, hover, scroll |
+| `browser_tabs` | list / find / open / close / activate tabs, and **`profiles` to see every connected browser / profile**; pass `profile` to target one |
+| `browser_read` | **numbered list of clickable / fillable elements** (`snapshot` — **same-origin *and* cross-site iframes included; elements in a cross-site frame get a high number range (≥ 10001) and work with the same `ref`**; `scope=viewport` for what is on screen, `diff=true` for only what changed, `query` to filter, `limit` / `cursor` to page through long snapshots), visible text, **Markdown**, **tables**, HTML, attributes, page info |
+| `browser_click` | click by element number (`ref`), selector, text, or coordinates — **left / right / middle button** (`button`) and **double-click** (`count`); works inside cross-site iframes too; also reports **what was covering the target** and the `tabId` of a tab that `window.open` just opened |
+| `browser_input` | type, press keys, select, upload, hover, scroll — typing, selecting, hovering and scrolling also work inside cross-site iframes; file uploads stay top-document only |
 | `browser_fill` | **fill many fields in one call** — `fields` is a list of `{ ref, value }` (checkboxes **`{ ref, action: "check", checked }`**, dropdowns `action: "select"`), plus `submitRef` to click submit at the end |
 | `browser_nav` | go to a URL, **back / forward / reload**, and wait for load |
-| `browser_screenshot` | screenshot **returned as an image** (viewport / full / element); **JPEG by default**, compressed to keep it small |
+| `browser_screenshot` | screenshot **returned as an image** (viewport / full / element); **JPEG by default**; **`marks: true`** numbers the clickable elements in view and appends a legend (Set-of-Mark), **`maxWidth`** (default 1280, `0` off) scales it down to save tokens |
 | `browser_eval` | run JS in the page |
 | `browser_wait` | wait for an element, **text, a URL or a response URL** (`responseUrl`) — **network idle** (`network: "idle"`), **a new tab** (`newTab: true`), or for it to go away (`gone`) |
 | `browser_dialog` | release alert / confirm / prompt |
 | `browser_drag` | drag by element number, selector, **visible text** or coordinates — HTML5 drag-and-drop and mouse-driven widgets (sliders, sortable lists) |
 | `browser_download` | **Download files** to Downloads or the session's working directory, preserving existing files. Use **`click: true`** to click the page's export button and capture supported file responses (up to 45 MB) or `blob:` / `data:` downloads (up to 300 MB). |
-| `browser_devtools` | **console output + uncaught JS errors, network requests (status, timing), a request's response body** |
+| `browser_devtools` | **console output + uncaught JS errors, network requests (status, timing), a request's response body**; **`mock` / `unmock` / `mocks`** serve fake responses that survive reloads and downloads, **`har_start` / `har_export`** write a HAR 1.2 with secrets redacted inside the extension |
 | `browser_handoff` | **hand the page back to you** — login, captcha, 2FA or a payment approval: it pauses, shows a small banner in the page and a note in the panel, and continues only after you click **“I'm done”** |
+| `browser_record` | **record the tab as a real animated `.gif`** you can double-click to watch (pure-JS encoder, no dependencies, plus a 3×3 keyframe contact sheet); `format=mp4`/`webm` uses local `ffmpeg` only when explicitly asked, and falls back to `.gif` if it is missing |
 
 > A freshly installed bundle is not hot-loaded; DSH must be restarted once.
 > `dsh plugin add` from the CLI refuses the app-managed profile — use the sidebar there.
@@ -152,6 +163,7 @@ Restart DSH after changing it — the descriptions are part of the context a ses
 
 - **Click the toolbar icon** for a live panel (in English, Chinese or Russian, following Chrome's language): whether Chrome ↔ local helper ↔ DSH are connected, **which DSH conversations are driving which tabs** (jump to a tab, or release it with one click), the last actions with their errors, a **pause switch** that makes the browser off-limits until you turn it back on, and *Copy report* for bug reports. The icon badge shows how many tabs are under control (`!` = helper down, `⏸` = paused).
 - **In DSH, Plugins → Chrome Bridge** has a settings card too: connection status, whether the extension is the local or the Web Store build, which tabs are under control (release them all with one click), plus pause, on-page-cursor and separate-window switches. When it isn't connected it tells you the missing step and can open the install page for you. **Resuming control only works from the Chrome extension panel** — the model can reach the DSH side as well, so that click has to be yours.
+- **Protected sites are opt-in.** In the popup you can add a hostname (a bank, a payment site). From then on, before the agent reads or acts there, a separate confirmation window asks you: **Deny** is focused, `Esc` denies, an approval lasts 15 minutes for that tab and origin. The list starts empty, so nothing changes until you add a site.
 - **Emergency stop: `Alt+Shift+X`** pauses every tab at once, from any Chrome tab; the panel also has a big red **Stop DSH** button. Pressing **Cancel** on Chrome's debugging banner now *pauses* too: the agent lets go, does not retry, and the page stays off-limits until you switch control back on in the panel. Rebind the shortcut at `chrome://extensions/shortcuts`.
 - **It gets out of your way.** If you use the keyboard or mouse in a tab the agent is driving, it notices, stops its own input and asks you to hand control back. When a step genuinely needs you — sign-in, captcha, 2FA, a payment confirmation — the agent calls `browser_handoff`, shows a small banner in the page plus a note in the panel, and waits for **“I'm done”**.
 - **Every action reports what changed.** `click`, `input`, `fill` and `nav` end with a compact summary: URL or title changed, a new tab opened, a dialog appeared, something covered the target, a page notice.
@@ -179,7 +191,8 @@ Then point DSH at the checkout for the native tools: **Plugins → Add plugin** 
 ### `cb` — from the shell
 
 ```bash
-cb doctor / cb status / cb version / cb reload   # checklist with fixes (v1.16+ extensions also report their own diagnostics) / hot-reload the extension
+cb doctor / cb status / cb version / cb reload   # checklist with fixes / hot-reload the extension
+cb profiles [--json]                    # every live browser / profile (store + unpacked, duplicates merged)
 
 cb tabs                                 # list tabs (* = active)
 cb find <keyword>                       # filter by title/URL
@@ -207,12 +220,12 @@ cb dialog active accept                 # release an alert/confirm — otherwise
 cb nav    active https://example.com
 cb shot   active --out /tmp/x.png       # --full whole page, --sel "<selector>" one element
 cb console active / cb network active --reload
-cb record active --ms 5000 --out /tmp/frames   # screencast frames (demo GIFs)
+cb record active --ms 5000 --out /tmp/frames   # screencast frames (for GIFs; browser_record saves one directly)
 cb cursor active click 400 300          # drive the cursor by hand
 cb cdp    active Page.reload '{}'       # raw CDP escape hatch
 ```
 
-`active` can be replaced by a tab id. Add `--json` for raw output.
+`active` can be replaced by a tab id, or by `<profile>:<tabId>` when several browsers are connected. Every command also takes `--host <id|label>` / `--profile <id|label>` (prefix match on id, label or browser name). Add `--json` for raw output.
 Clicks and typing move the visible cursor by default; pass `--no-cursor` to skip it.
 
 ### Management
@@ -231,7 +244,11 @@ Be honest about what this is: **the extension can read and control every page yo
 
 - The bridge is **local-only**. Native messaging is a private pipe; the CLI socket is `0600` and additionally token-guarded. **It opens no network listener of its own** (the DSH settings card goes through DSH's built-in local web server; that route only accepts loopback, rejects cross-site requests, and cannot resume control).
 - **No remote code.** The extension ships its code in the package and injects `in-page-cursor.js` as a file via `chrome.scripting.executeScript({ files })`. `browser_eval` runs JavaScript in the controlled page with `userGesture: false` by default. The CDP whitelist excludes `Target.*`, `Browser.*`, `Storage.*` and `DOM.setFileInputFiles`.
-- **Downloads.** URL downloads from public pages block localhost and private-network destinations. A page on localhost or a private address can download from its own hostname across ports. The plugin does not forward Chrome cookies to cross-site URLs. For the cross-CORS download fallback, the plugin queries `Network.getCookies` only for same-site URLs, and extension v1.16.0 requires those URLs to share the hostname of the current controlled tab.
+- **Downloads.** URL downloads from public pages block localhost and private-network destinations. A page on localhost or a private address can download from its own hostname across ports. The plugin does not forward Chrome cookies to cross-site URLs. For the cross-CORS download fallback, the plugin queries `Network.getCookies` only for same-site URLs, and extension v2.0.0 requires those URLs to share the hostname of the current controlled tab.
+- **Recordings stay local.** Screencast frames are encoded into a GIF by a bundled encoder on your machine; `ffmpeg` runs locally and only when you explicitly ask for `mp4`/`webm`. Files are created with `0600` and never overwrite an existing file.
+- **HAR is redacted before it exists.** Authorization, Cookie, API-key and token headers, secret-named query/JSON/form fields, URL credentials and credentials embedded in referer/location headers are stripped inside the extension; the file is written `0600`, exclusive create. Redaction is pattern-based — still treat a HAR as sensitive.
+- **Network mocks never leave the tab.** Rules live in extension memory for 10 minutes, are served through CDP Fetch only on the controlled tab, and disappear on detach, pause or restart.
+- **Protected sites are opt-in.** The list is empty until you add a hostname in the popup; it stays in `chrome.storage.local`, is never logged, and only the popup can change it or answer its confirmation window. A grant lasts 15 minutes for one tab + origin.
 - Chrome shows a permanent *"… is debugging this browser"* banner while attached. That banner is the point — you can always see that it is active.
 - Anything that can already run as your user can read your Chrome profile; this does not widen that boundary. It does make it *convenient*, which is worth a thought before leaving an agent unattended.
 - **Once the DSH plugin is installed, the model drives your browser without asking.** Plugin tools run inside the DSH host process, so they are *not* gated by the workspace sandbox or the approval prompts that guard `bash`. That is what "native" buys you — and it means an unattended agent holds your browser. Disable the plugin in the sidebar if you want that gate back.

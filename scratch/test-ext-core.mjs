@@ -1,11 +1,16 @@
 // Exercise the complete service worker using local Chrome event and CDP doubles.
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 import vm from 'node:vm'
 
-const source = readFileSync(new URL('../plugin/vendor/extension/background.js', import.meta.url), 'utf8')
+import { S, resetState, MAX_INBOX_BYTES } from '../plugin/vendor/extension/sw/state.js'
+import { boot, getOps } from '../plugin/vendor/extension/sw/boot.js'
+import { addPreHook, handle } from '../plugin/vendor/extension/sw/dispatch.js'
+import { detachIdle, onCdpEvent, onTabAttached, onTabDetached, shouldKeepAlive } from '../plugin/vendor/extension/sw/cdp.js'
+import { registerOps } from '../plugin/vendor/extension/sw/ops.js'
+import { connect, sweepInbox } from '../plugin/vendor/extension/sw/native.js'
+
 const tick = () => new Promise(resolve => setImmediate(resolve))
 const noop = async () => {}
 function event() {
@@ -40,21 +45,26 @@ async function world(t, { debugged = [], lang = 'en' } = {}) {
     calls.push({ tabId, method, params })
     return w.command(method, params, tabId)
   }
-  const env = vm.createContext({ chrome, crypto: { randomUUID }, URL, TextEncoder, navigator: { userAgent: 'offline test' },
-    console: { log() {} }, setTimeout(fn, ms) {
-      const timer = setTimeout(() => { timers.delete(timer); fn() }, ms)
-      timers.add(timer)
-      return timer
-    }, clearTimeout(timer) { clearTimeout(timer); timers.delete(timer) } })
-  t.after(() => { for (const timer of timers) clearTimeout(timer) })
-  vm.runInContext(source, env)
-  w.run = s => vm.runInContext(s, env)
-  w.ops = w.run('OPS')
+  const originalChrome = globalThis.chrome
+  globalThis.chrome = chrome
+  t.after(() => { globalThis.chrome = originalChrome })
+  resetState()
+  const schedule = globalThis.setTimeout
+  const cancel = globalThis.clearTimeout
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    const timer = schedule(() => { timers.delete(timer); fn(...args) }, ms)
+    timers.add(timer)
+    return timer
+  })
+  t.mock.method(globalThis, 'clearTimeout', timer => { cancel(timer); timers.delete(timer) })
+  t.after(() => { for (const timer of timers) cancel(timer) })
+  boot()
+  w.ops = getOps()
   w.bridge = (msg, tabId = 1, id = 'test') => chrome.runtime.onMessage.emit(msg, { id, tab: tab(tabId) }, () => {})
   w.popup = msg => new Promise(resolve => chrome.runtime.onMessage.emit(msg, { id: 'test' }, resolve))
   w.request = async (op, args = {}, extra = {}) => {
     const id = randomUUID()
-    await w.run('handle')({ id, op, args, ...extra })
+    await handle({ id, op, args, ...extra })
     const reply = posted.find(m => m.id === id)
     if (!reply.ok) throw new Error(reply.error)
     return reply.result
@@ -91,7 +101,7 @@ test('CDP allowlist, cookie URL scope, extension-page precedence, gestures and u
 
 test('attach single flight, generation invalidation and worker-restart idle release', async t => {
   const w = await world(t, { debugged: [9] })
-  assert(w.run('attached.has(9) && lastUsed.has(9)'))
+  assert(S.attached.has(9) && S.lastUsed.has(9))
   let attaches = 0, release
   w.chrome.debugger.attach = async () => { attaches++ }
   w.command = async method => {
@@ -100,7 +110,7 @@ test('attach single flight, generation invalidation and worker-restart idle rele
   }
   const a = w.ops.attach({ tabId: '1' }), b = w.ops.attach({ tabId: 1 })
   await tick()
-  assert(!w.run('attached.has(1)'))
+  assert(!S.attached.has(1))
   assert.equal(w.calls.filter(c => c.method.endsWith('.enable')).length, 5)
   release()
   await Promise.all([a, b])
@@ -110,22 +120,25 @@ test('attach single flight, generation invalidation and worker-restart idle rele
   w.chrome.debugger.onDetach.emit({ tabId: 2 }, 'target_closed')
   release()
   await assert.rejects(invalid, /断开/)
-  assert(!w.run('attached.has(2) || ensureInflight.has(2)'))
-  await w.run('lastUsed.set(1,0); lastUsed.set(9,0); choosers.set(1,{at:Date.now()}); detachIdle()')
+  assert(!(S.attached.has(2) || S.ensureInflight.has(2)))
+  S.lastUsed.set(1, 0)
+  S.lastUsed.set(9, 0)
+  S.choosers.set(1, { at: Date.now() })
+  await detachIdle()
   assert(w.detached.includes(9))
   assert(!w.detached.includes(1))
 })
 
 test('yellow-bar stop, shortcut and popup release tabs and preserve pause authority', async t => {
   const w = await world(t, { debugged: [1, 2] })
-  w.run('dialogs.set(1,{})')
+  S.dialogs.set(1,{})
   w.chrome.debugger.onDetach.emit({ tabId: 1 }, 'canceled_by_user')
   await tick()
   const st = await w.ops.panel({})
   assert.equal(st.pauseReason, 'canceled_by_user')
   assert.equal(w.saved.paused, true)
   assert.equal(w.badges.at(-1), '⏸')
-  assert(!w.run('dialogs.has(1)'))
+  assert(!S.dialogs.has(1))
   assert(w.detached.includes(2))
   await assert.rejects(w.ops.panel({ action: 'pause', on: false }), /只能/)
   await assert.rejects(w.request('key', { tabId: 1, key: 'Enter' }), /暂停/)
@@ -155,7 +168,7 @@ test('writes serialize per tab, reads and other tabs proceed while a write is pe
   release()
   await Promise.all([first, second])
   assert.deepEqual(entered, ['a', 'c', 'b'])
-  assert.equal(w.run('tabQueues.size'), 0)
+  assert.equal(S.tabQueues.size, 0)
 })
 
 test('chunk assembly accepts empty strings once, enforces TTL, id and total byte bounds', async t => {
@@ -163,18 +176,19 @@ test('chunk assembly accepts empty strings once, enforces TTL, id and total byte
   const part = (id, seq, data, total = 2) => w.port.onMessage.emit({ id, chunk: { seq, total }, data })
   part('c', 0, '')
   part('c', 0, '')
-  assert.equal(w.run('inbox.get("c").received'), 1)
+  assert.equal(S.inbox.get("c").received, 1)
   part('c', 1, '{"op":"ping","id":"reassembled"}')
   await tick()
   assert(w.posted.find(m => m.id === 'reassembled')?.ok)
   for (let i = 0; i < 65; i++) part(i + 1, 0, '字')
-  assert.equal(w.run('inbox.size'), 64)
-  assert.equal(w.run('inbox.get(1).bytes'), 3)
-  w.run('inbox.get(1).at -= 30001; sweepInbox()')
-  assert(!w.run('inbox.has(1)'))
-  w.run('inbox.get(2).bytes = MAX_INBOX_BYTES - 1')
+  assert.equal(S.inbox.size, 64)
+  assert.equal(S.inbox.get(1).bytes, 3)
+  S.inbox.get(1).at -= 30001
+  sweepInbox()
+  assert(!S.inbox.has(1))
+  S.inbox.get(2).bytes = MAX_INBOX_BYTES - 1
   part(70, 0, '字')
-  assert(!w.run('inbox.has(70)'))
+  assert(!S.inbox.has(70))
 })
 
 function pageDouble() {
@@ -215,7 +229,7 @@ test('local cursor, right double clicks, cover hints, opened tabs, takeover and 
   assert(page.seen.includes('Click Save'))
   page.cursor.takeover = () => ({ type: 'keydown', at: Date.now() })
   await w.request('type', { tabId: 1, text: 'foo' })
-  w.run('agentInputUntil.clear()')
+  S.agentInputUntil.clear()
   w.bridge({ bridgeEvent: 'userInput', type: 'keydown' })
   await assert.rejects(w.request('type', { tabId: 1, text: 'foo' }), /^Error: USER_ACTIVE /)
   for (const [fields, text, expected] of [
@@ -236,10 +250,10 @@ test('navigation errors clean waiters immediately and concurrent waiters survive
   w.command = async (method, params) => params.url === 'bad' ? { errorText: 'net::ERR_CONNECTION_REFUSED' } : {}
   const one = w.ops.nav({ tabId: 1, url: 'ok' })
   await assert.rejects(w.ops.nav({ tabId: 1, url: 'bad' }), /ERR_CONNECTION_REFUSED/)
-  assert.equal(w.run('loadWaiters.get(1).size'), 1)
+  assert.equal(S.loadWaiters.get(1).size, 1)
   w.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Page.loadEventFired', {})
   assert((await one).loaded)
-  assert.equal(w.run('loadWaiters.size'), 0)
+  assert.equal(S.loadWaiters.size, 0)
 })
 
 test('download intercepts target Fetch attachments and page blobs, cleans hooks on error and timeout', async t => {
@@ -284,7 +298,7 @@ test('download intercepts target Fetch attachments and page blobs, cleans hooks 
   const attach = w.chrome.debugger.attach
   w.chrome.debugger.attach = async () => { throw new Error('attach failed') }
   await assert.rejects(download(), /attach failed/)
-  assert.equal(w.run('activeDownload'), null)
+  assert.equal(S.activeDownload, null)
   w.chrome.debugger.attach = attach
   const r1 = await download()
   assert.equal(r1.source, 'fetch')
@@ -325,6 +339,7 @@ test('download intercepts target Fetch attachments and page blobs, cleans hooks 
   assert.equal(w.injections.at(-1).args[1], true)
   assert.ok(w.calls.some(c => c.method === 'Fetch.disable'))
   assert.equal(w.chrome.debugger.onEvent.listeners.size, count)
+  assert.equal(S.cdpEvents.size, 0)
 })
 
 test('handoff page, popup, replacement, deadline and pause', async t => {
@@ -339,14 +354,14 @@ test('handoff page, popup, replacement, deadline and pause', async t => {
   assert.equal(state.handoff.reason, 'Review')
   assert.equal(w.badges.at(-1), '✋')
   assert.equal((await w.popup({ popup: 'handoffDone', id: 'stale' })).handoffConfirmed, false)
-  assert(w.run('activeHandoff'))
+  assert(S.activeHandoff)
   assert.equal((await w.popup({ popup: 'handoffDone', id: state.handoff.id })).handoffConfirmed, true)
   const done = await current
   assert.equal(done.by, 'popup')
   assert.equal(done.url, w.tab(1).url)
   const resumed = handoff()
   await tick()
-  const id = w.run('activeHandoff.id')
+  const id = S.activeHandoff.id
   const mounts = () => w.injections.filter(i => i.world === 'ISOLATED' && i.args?.[0]?.id === id)
   w.chrome.tabs.onUpdated.emit(1, { status: 'complete' }, w.tab(1))
   w.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Page.loadEventFired', {})
@@ -359,7 +374,7 @@ test('handoff page, popup, replacement, deadline and pause', async t => {
   w.bridge(msg, 1, 'other')
   w.bridge({ ...msg, id: 'stale' })
   await tick()
-  assert.equal(w.run('activeHandoff.id'), id)
+  assert.equal(S.activeHandoff.id, id)
   // Exercise the actual injected button callback against a closed shadow root.
   let button, shadowMode, removed = false, stopped = false
   const node = () => ({ style: {}, append() {}, setAttribute() {}, addEventListener(type, fn) { button = fn },
@@ -379,7 +394,7 @@ test('handoff page, popup, replacement, deadline and pause', async t => {
   await tick()
   await w.popup({ popup: 'emergencyStop' })
   assert((await last).aborted)
-  assert.equal(w.run('activeHandoff'), null)
+  assert.equal(S.activeHandoff, null)
   assert(w.injections.some(i => i.world === 'ISOLATED' && String(i.func).includes('delete globalThis.__dshHandoff')))
 })
 
@@ -392,7 +407,7 @@ test('network idle, matched requests, and new-tab filters including initially em
   await assert.rejects(w.ops.networkIdle({ tabId: 1, timeoutMs: 25 }), /超时/)
   network(1, 'responseReceived', { requestId: '1', response: { status: 201 } })
   network(1, 'loadingFinished', { requestId: '1' })
-  w.run('NET.forEach(r => { r.at -= 10000 })')
+  S.NET.forEach(r => { r.at -= 10000 })
   await assert.rejects(w.ops.networkIdle({ tabId: 1, urlFilter: '/data', since: Date.now(), timeoutMs: 10 }), /超时/)
   const found = await w.ops.networkIdle({ tabId: 1, urlFilter: '/data' })
   assert.equal(found.status, 201)
@@ -408,6 +423,7 @@ test('network idle, matched requests, and new-tab filters including initially em
   w.chrome.tabs.onRemoved.emit(3)
   await assert.rejects(w.ops.waitNewTab({ openerTabId: 1, timeoutMs: 10 }), /超时/)
   assert.equal(w.chrome.tabs.onCreated.listeners.size + w.chrome.tabs.onUpdated.listeners.size, 2)
+  assert.equal(S.tabCreated.size + S.tabUpdated.size, 0)
 })
 
 test('disconnect diagnostics retain host error until first new message', async t => {
@@ -417,7 +433,7 @@ test('disconnect diagnostics retain host error until first new message', async t
   const state = await w.popup({ popup: 'state' })
   assert.equal(state.disconnectReason, 'hostNotFound')
   assert.equal(state.disconnectError, w.chrome.runtime.lastError.message)
-  w.run('connect()')
+  connect()
   w.port.onMessage.emit({ hostPong: true })
   const report = await w.ops.diagnostics()
   assert.equal(report.disconnectReason, null)
@@ -434,7 +450,7 @@ test('transport timeout reaches CDP and settled commands clear their watchdogs',
   const at = Date.now()
   await assert.rejects(w.request('shot', { tabId: 1 }, { timeoutMs: 1000 }), /没回应/)
   assert(Date.now() - at < 4000)
-  assert.equal(w.run('inflight.size'), 0)
+  assert.equal(S.inflight.size, 0)
   assert(w.timers.size <= baseline)
 })
 
@@ -450,7 +466,7 @@ test('closing a handoff tab aborts and restores its badge', async t => {
 
 test('isolated trusted input is idempotent in every frame, even with cursor off, and raw drag input yields no takeover', async t => {
   const w = await world(t)
-  w.run('showCursor = false')
+  S.showCursor = false
   await w.ops.attach({ tabId: 1 })
   const inputScripts = () => w.injections.filter(i => i.world === 'ISOLATED' && i.target.tabId === 1 && i.target.allFrames)
   assert.equal(inputScripts().length, 1)
@@ -474,20 +490,20 @@ test('isolated trusted input is idempotent in every frame, even with cursor off,
   }
   await w.request('cdp', { tabId: 1, method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed' } })
   assert.equal(messages.length, 1)
-  assert.equal(w.run('userTakeover.size'), 0)
-  w.run('agentInputUntil.set(1, 0)')
+  assert.equal(S.userTakeover.size, 0)
+  S.agentInputUntil.set(1, 0)
   fire('keydown')
   assert.equal(messages.length, 1)
   now += 201
   fire('keydown')
-  assert.equal(w.run('userTakeover.get(1).type'), 'keydown')
+  assert.equal(S.userTakeover.get(1).type, 'keydown')
   await assert.rejects(w.request('key', { tabId: 1, key: 'Enter' }), /USER_ACTIVE/)
-  w.run('userTakeover.get(1).at -= 12001')
+  S.userTakeover.get(1).at -= 12001
   await w.request('key', { tabId: 1, key: 'Enter' })
   await w.ops.detach({ tabId: 1 })
-  assert.equal(w.run('userTakeover.size + agentInputUntil.size'), 0)
+  assert.equal(S.userTakeover.size + S.agentInputUntil.size, 0)
   w.bridge({ bridgeEvent: 'userInput', type: 'keydown' })
-  assert.equal(w.run('userTakeover.size'), 0)
+  assert.equal(S.userTakeover.size, 0)
 })
 
 test('transport deadline caps navigation, panel pause records its source and cookies stay on host', async t => {
@@ -550,4 +566,37 @@ test('FileSaver detached-anchor dispatch captures bytes, restores prototypes and
   await tick()
   assert.deepEqual(Object.keys(page.window.__dshDl), [ok.dlId])
   assert.equal(Target.prototype.dispatchEvent, originalDispatch)
+})
+
+test('registered operations, request gates and CDP subscriptions use the running dispatcher', async t => {
+  const w = await world(t)
+  registerOps({ echo: async ({ value }) => value })
+  const removeGate = addPreHook(async ({ op }) => {
+    if (op === 'echo') throw new Error('confirmation required')
+  })
+  await assert.rejects(w.request('echo', { value: 42 }), /confirmation required/)
+  removeGate()
+  assert.equal(await w.request('echo', { value: 42 }), 42)
+
+  const lifecycle = [], events = []
+  const removeAttach = onTabAttached(id => lifecycle.push(['attach', id]))
+  const removeDetach = onTabDetached((id, reason) => lifecycle.push(['detach', id, reason]))
+  const removeEvent = onCdpEvent((src, method) => events.push([src.tabId, method]))
+  await w.ops.attach({ tabId: 1 })
+  await w.ops.attach({ tabId: 1 })
+  w.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Test.first', {})
+  removeEvent()
+  w.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Test.second', {})
+  assert.deepEqual(events, [[1, 'Test.first']])
+
+  S.lastUsed.set(1, 0)
+  const release = shouldKeepAlive(id => id === 1)
+  await detachIdle()
+  assert(S.attached.has(1))
+  release()
+  await detachIdle()
+  w.chrome.debugger.onDetach.emit({ tabId: 1 }, 'target_closed')
+  assert.deepEqual(lifecycle, [['attach', 1], ['detach', 1, 'idle']])
+  removeAttach()
+  removeDetach()
 })

@@ -70,12 +70,37 @@
         <input type="checkbox" role="switch" data-act="window" checked>
         <span class="switch" aria-hidden="true"></span>
       </label>
+      <!-- 多个 Chrome（用户资料）同时连着 DSH 时，靠这个名字分辨；回车或点别处就存 -->
+      <label class="row" for="profileName">
+        <span class="tile gray" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="8" cy="5.4" r="2.4"/><path d="M3.6 13.2c.6-2.4 2.3-3.7 4.4-3.7s3.8 1.3 4.4 3.7"/></svg></span>
+        <span class="row-main"><span class="row-title" data-i18n="profileName">这个 Chrome 的名字</span></span>
+        <input class="field small" id="profileName" type="text" maxlength="24" autocomplete="off" spellcheck="false" data-i18n-placeholder="profilePlaceholder" placeholder="比如：工作">
+      </label>
       <!-- 「允许访问文件网址」没开才显示：Chrome 默认关着，关着时 DSH 往网页里上传文件会失败（issue #7） -->
       <div class="row" id="fileRow" hidden>
         <span class="tile purple" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 1.8H4.6c-.9 0-1.6.7-1.6 1.6v9.2c0 .9.7 1.6 1.6 1.6h6.8c.9 0 1.6-.7 1.6-1.6V5.8z"/><path d="M9 1.8v4h4M8 12V8.2M6.3 9.8 8 8.1l1.7 1.7"/></svg></span>
         <span class="row-main"><span class="row-title" data-i18n="files">上传文件</span><span class="row-hint" data-i18n="filesHint">先打开「允许访问文件网址」</span></span>
         <button class="link" type="button" data-act="fileAccess" data-i18n="filesGo">去打开</button>
       </div>
+    </div>
+  </section>
+
+  <!-- 受保护网站：用户自己加的网站，DSH 读它、在它上面动手前先弹确认小窗。默认空着，平时不打扰。
+       清单那块（#protectList）只在内容变了时重画；输入框是固定骨架，每秒刷新不会打断正在打的字 -->
+  <section class="block">
+    <div class="block-head">
+      <h2 data-i18n="protectTitle">受保护网站</h2>
+      <span class="count" id="protectCount">0</span>
+    </div>
+    <div class="card list protect">
+      <div id="protectList"></div>
+      <form class="row protect-add" id="protectForm" autocomplete="off">
+        <span class="tile orange" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M8 1.8 2.9 3.7v3.9c0 3.1 2.1 5.6 5.1 6.6 3-1 5.1-3.5 5.1-6.6V3.7z"/></svg></span>
+        <input class="field" id="protectInput" type="text" inputmode="url" maxlength="300" spellcheck="false" autocapitalize="off" data-i18n-placeholder="protectPlaceholder" placeholder="输入网址，回车添加" data-i18n-title="protectPlaceholder" title="输入网址，回车添加" aria-label="输入网址，回车添加">
+        <button class="icon-btn" type="submit" data-i18n-title="protectAdd" title="添加" aria-label="添加">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 3.5v9M3.5 8h9"/></svg>
+        </button>
+      </form>
     </div>
   </section>
 

@@ -29,6 +29,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { WIN, OS, FIXED_EXT_ID, sleep, checker, browserBin, launchBrowser, cb, dumpLogs } from './e2e-lib.mjs'
 import { featureChecks } from './e2e-features.mjs'
 import { uploadChecks } from './e2e-upload.mjs'
+import { refsChecks } from './test-refs.mjs'
+import { moreChecks } from './test-more.mjs'
+import { defaultTabChecks } from './test-default-tab.mjs'
+import { faviconChecks } from './test-favicon.mjs'
+import { v2Checks } from './e2e-v2.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const argv = process.argv.slice(2)
@@ -246,14 +251,28 @@ try {
   // ⑥ 下载文件、同源 iframe（见 e2e-features.mjs）
   await featureChecks({ check, tools, browserCdp: browser.cdp })
 
-  // ⑦ 上传文件（会切「允许访问文件网址」、让扩展重载，放最后；Edge 的扩展页不一样，只在 Chrome 上测）
+  // ⑦ 元素编号、更多页面操作、多会话默认标签页、favicon
+  const runFor = (session) => async (name, args) => String((await tools.get(name).execute(args,
+    { agent: { sessionId: `e2e-${session}` }, callId: String(Math.random()) })).text)
+  await refsChecks({ check, tools, run: runFor('refs') })
+  await moreChecks({ check, tools, run: runFor('more') })
+  await defaultTabChecks({ check, tools, runFor: (session) => runFor(`default-tab-${session}`) })
+  await faviconChecks({ check, tools, run: runFor('favicon'), raw: (op, { tabId }) => cb(p.cb, op, String(tabId)), cbFile: p.cb })
+
+  // ⑦b v2.0 旗舰能力真机验收（Set-of-Mark、GIF 录屏、Fetch Mock + HAR 脱敏、多 Profile、受保护网站默认值）
+  await v2Checks({ check, tools, cbFile: p.cb })
+
+  // ⑧ 上传文件（会切「允许访问文件网址」、让扩展重载，放最后；Edge 的扩展页不一样，只在 Chrome 上测）
   if (BROWSER === 'chrome') await uploadChecks({ check, tools, browserCdp: browser.cdp, extId: browser.extId, cbFile: p.cb, headed: HEADED })
 } catch (e) {
   check('没有异常', false, e && e.stack || e)
 } finally {
   if (failed().length) dumpLogs(browser ? `── 浏览器 stderr ──\n${browser.log().split('\n').slice(-30).join('\n')}` : '')
   if (browser) await browser.close()
-  if (server) server.close()
+  if (server) {
+    server.closeAllConnections?.()
+    await new Promise((resolve) => server.close(resolve))
+  }
   if (tmpHome) try { fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 5 }) } catch {}
   summary(`浏览器桥真机测试 · ${OS} · ${label}`)
   process.exit(failed().length ? 1 : 0)

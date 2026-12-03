@@ -30,6 +30,11 @@ const TESTS = [
   ['scratch/test-security-tools.mjs', '工具参数校验与越权拦截'],
   ['scratch/test-cb.mjs', 'cb 命令行：doctor、上传 / 截图守卫、eval --file'],
   ['scratch/test-ext-core.mjs', '扩展核心引擎：写队列、白名单、黄条暂停、handoff 与下载'],
+  ['scratch/test-oopif.mjs', '跨站 iframe（OOPIF）穿透与隔离 Ref'],
+  ['scratch/test-mock-har.mjs', 'Fetch 中枢、网络 Mock 与脱敏 HAR 导出'],
+  ['scratch/test-gif-record.mjs', 'Set-of-Mark 截图与零依赖 GIF 录屏'],
+  ['scratch/test-multi-profile.mjs', '多 Profile 宿主注册表、路由与 cb --host'],
+  ['scratch/test-confirm-welcome.mjs', '受保护网站确认闸门与首次安装欢迎页'],
   ['scratch/check-ext-version.mjs', '扩展升版防呆（改了源码必须升 manifest 版本）'],
 ]
 

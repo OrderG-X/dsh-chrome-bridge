@@ -20,24 +20,25 @@ A DSH plugin (插件) that registers native `browser_*` tools (原生工具), pl
 
 Requirements: macOS / Windows / Linux, Chrome 116+, Node.js 18+. From a source checkout `./install.sh` is macOS only; on Windows / Linux let the plugin install the host itself.
 
-## The 14 native tools
+## The 15 native tools
 
 | Tool | Purpose |
 |---|---|
-| `browser_tabs` | list / find / open / close / activate tabs |
-| `browser_read` | numbered snapshot of clickable & fillable elements (`ref`) — `scope=viewport`, `diff`, `query`, `limit` / `cursor` paging — plus text, Markdown, tables, HTML, attributes, page info |
-| `browser_click` | click by `ref`, selector, visible text or coordinates; `button` left/right/middle, `count` for double-click; reports occlusion and a `window.open` tab id |
-| `browser_input` | type, press keys, select, upload, focus, hover, scroll |
+| `browser_tabs` | list / find / open / close / activate tabs; `action=profiles` lists every connected browser / profile, `profile` targets one |
+| `browser_read` | numbered snapshot of clickable & fillable elements (`ref`) — same-origin and cross-site iframes (cross-site refs are ≥ 10001); `scope=viewport`, `diff`, `query`, `limit` / `cursor` paging — plus text, Markdown, tables, HTML, attributes, page info |
+| `browser_click` | click by `ref`, selector, visible text or coordinates; `button` left/right/middle, `count` for double-click; works in cross-site iframes; reports occlusion and a `window.open` tab id |
+| `browser_input` | type, press keys, select, upload, focus, hover, scroll (cross-site iframes supported except file uploads) |
 | `browser_fill` | fill many fields in one call: `fields: [{ ref, value }]` (checkboxes `{ ref, action: "check", checked }`, dropdowns `action: "select"`), optional `submitRef` |
 | `browser_nav` | go / back / forward / reload, waiting for load |
-| `browser_screenshot` | viewport / full / element screenshot, JPEG by default |
+| `browser_screenshot` | viewport / full / element screenshot, JPEG by default; `marks: true` for Set-of-Mark numbering + legend, `maxWidth` (default 1280, `0` off) |
 | `browser_eval` | run JS in the page (no user gesture) |
 | `browser_wait` | wait for element / text / URL / `responseUrl`, `network: "idle"`, `newTab: true`, or `gone` |
 | `browser_dialog` | accept or dismiss alert / confirm / prompt |
 | `browser_drag` | HTML5 drag-and-drop and mouse-driven widgets |
 | `browser_download` | download a file with your Chrome login, no overwrite; `click: true` catches POST-form and Blob exports |
-| `browser_devtools` | console + JS errors, network requests, response bodies |
+| `browser_devtools` | console + JS errors, network requests, response bodies; `mock` / `unmock` / `mocks`, `har_start` / `har_export` (HAR 1.2, secrets redacted in-extension) |
 | `browser_handoff` | hand login / captcha / 2FA / payment confirmation to the user and wait for "I'm done" |
+| `browser_record` | record the tab as an animated GIF (pure-JS encoder, 3×3 keyframe sheet); `format=mp4`/`webm` uses local ffmpeg only when asked, falls back to GIF |
 
 ## Key points (核心特点)
 
@@ -47,6 +48,9 @@ Requirements: macOS / Windows / Linux, Chrome 116+, Node.js 18+. From a source c
 - Separate work window, blue "DSH at work" tab group, one-click pause/resume.
 - Emergency stop `Alt+Shift+X`; clicking Chrome's debugging-bar Cancel pauses and only the panel can resume.
 - `browser_handoff` pauses for sign-in / captcha / 2FA / payment; the agent also steps aside when you use the page yourself.
+- Protected sites: empty by default; once you add a domain in the popup, a nonce-checked confirmation window (Deny focused, Esc denies, 15-minute grant) gates reads and actions there.
+- Several browsers / profiles coexist (`hosts/<pid>.json`, `profile:tabId`, `cb profiles`, `cb --host` / `--profile`).
+- All local: GIF encoded on your machine, HAR redacted before writing, no cloud upload. Version 2.0.0 adds no Chrome permission.
 - Tool text in Chinese (default), English or Russian via `config.locale`.
 
 ## Docs

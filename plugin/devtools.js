@@ -8,6 +8,11 @@
 
 import { tt } from './i18n/index.js'
 
+export async function mockHarAction(...args) {
+  const { mockHarAction: run } = await import('./features/mock-har.js')
+  return run(...args)
+}
+
 const time = (ms) => new Date(ms).toTimeString().slice(0, 8)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const LEVELS = {
@@ -51,7 +56,7 @@ export async function consoleLog(call, tabId, { level = 'all', filter, limit = 4
 
 export async function networkLog(call, tabId, { filter, reload = false, waitMs = 2500, limit = 40 } = {}) {
   const wait = Number.isFinite(Number(waitMs)) ? Math.max(0, Math.min(120_000, Number(waitMs))) : 2500
-  const r = await call('network', { tabId, limit: 400, reload: !!reload, waitMs: wait }, reload ? Math.max(30_000, wait + 25_000) : 30_000)
+  const r = await call('network', { tabId, limit: 400, reload: !!reload, waitMs: wait }, (reload ? wait + 25_000 : 0) + 65_000)
   let items = r.items || []
   if (filter) {
     const f = String(filter).toLowerCase()

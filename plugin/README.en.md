@@ -2,7 +2,9 @@
 
 Lets DSH work in the Chrome you already use: real clicks and typing, a cursor you can see on the page, and your own logins.
 
-- Ships 14 native `browser_*` tools: read pages, click (left / right / middle, double-click), type, batch form fill, downloads (including files that only exist after a click), network-idle waits, console and network inspection — plus `browser_handoff` when a login, captcha, 2FA or payment step needs you.
+- Ships 15 native `browser_*` tools: read pages (cross-site iframes included), click (left / right / middle, double-click), type, batch form fill, downloads (including files that only exist after a click), network-idle waits, console / network inspection, network mocks and redacted HAR export, `browser_handoff` when a login, captcha, 2FA or payment step needs you, and `browser_record` to save the session as an animated GIF.
+- Screenshots can number the clickable elements in view (`marks`), and actions work inside cross-site iframes; several browsers and profiles can be connected at once.
+- It won't touch a page you mark as protected without asking: the list starts empty, and once you add a domain in the popup, a confirmation window (deny by default, 15-minute grants) appears before it reads or acts there.
 - Pages it opens go into a separate window, so your own window gets no new tabs and keeps focus.
 - It never touches the page you are looking at on its own.
 - Pause it any time: press `Alt+Shift+X`, or click the DSH Bridge icon in Chrome's toolbar and turn off "Let DSH control the browser". Clicking Cancel on Chrome's debugging bar also pauses — only the panel can resume it.
