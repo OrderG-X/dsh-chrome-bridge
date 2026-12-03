@@ -40,8 +40,8 @@ function startHost(extraEnv = {}) {
   // 外面设了这些就会盖过 DSH_BRIDGE_DIR：清掉，免得测试去动真宿主的 socket / token / 日志
   for (const k of ['DSH_BRIDGE_SOCK', 'DSH_BRIDGE_TOKEN', 'DSH_BRIDGE_LOG']) delete env[k]
   const p = spawn(process.execPath, [path.join(ROOT, 'plugin/vendor/host/host.js')], { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
-  const h = { p, exited: false, toHost: [] }
-  p.on('exit', () => { h.exited = true })
+  const h = { p, exited: false, code: null, toHost: [] }
+  p.on('exit', (code) => { h.exited = true; h.code = code })
   p.stderr.resume()
   let buf = Buffer.alloc(0)
   p.stdout.on('data', (d) => {   // 宿主发给「扩展」的消息
@@ -186,9 +186,14 @@ try {
     await until(() => !fs.existsSync(aRegFile) && (WIN || !fs.existsSync(aReg.socket)), 3000))
   const sb2 = clientTo(bSock, bReg.token, { id: 'hb2', op: 'status' })
   check('清理后存活宿主保持连通', await until(() => sb2.lines.length) && sb2.lines[0].ok && sb2.lines[0].result.pid === b.p.pid)
-  b.p.kill('SIGTERM')
-  await until(() => b.exited)
-  check('优雅退出后删掉自己的注册文件与独立 socket', !fs.existsSync(bRegFile) && (WIN || !fs.existsSync(bSock)))
+  // Windows 上 child.kill('SIGTERM') 直接 TerminateProcess 强杀（不触发退出钩子）；
+  // 真实浏览器优雅关闭原生宿主靠关 stdin 管道（host.js stdin end → shutdown(0)）
+  if (WIN) b.p.stdin.end()
+  else b.p.kill('SIGTERM')
+  const bExited = await until(() => b.exited)
+  check('优雅退出后删掉自己的注册文件与独立 socket',
+    bExited && b.code === 0 && !fs.existsSync(bRegFile) && (WIN || !fs.existsSync(bSock)),
+    `exited=${bExited} code=${b.code}`)
 
   // 起一个新的主宿主承接后续协议与排空测试（旧主入口 sock 残留已被自动承接）
   const b2 = startHost()

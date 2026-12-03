@@ -86,9 +86,11 @@ async function decodeImage(base64, mime) {
   }
 }
 
-function canvas2d(width, height, read = false) {
+function canvas2d(width, height) {
   const canvas = new OffscreenCanvas(width, height)
-  const ctx = canvas.getContext('2d', read ? { willReadFrequently: true } : undefined)
+  // MV3 Service Worker 在 Windows 上默认 GPU OffscreenCanvas + DirectWrite 文本绘制会触发底层崩溃；
+  // 强制走 CPU 2D 软件画布（willReadFrequently），并且全部标签改用自绘像素字形，彻底绕开系统字体子系统。
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })
   return ctx ? { canvas, ctx } : null
 }
 
@@ -161,6 +163,55 @@ function rounded(ctx, x, y, width, height, radius) {
 
 const overlap = (a, b) => a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
 
+const GLYPH_W = 5
+const GLYPH_H = 7
+const GLYPHS = {
+  0: [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
+  1: [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e],
+  2: [0x0e, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1f],
+  3: [0x1e, 0x01, 0x01, 0x0e, 0x01, 0x01, 0x1e],
+  4: [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02],
+  5: [0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e],
+  6: [0x0e, 0x10, 0x1e, 0x11, 0x11, 0x11, 0x0e],
+  7: [0x1f, 0x01, 0x02, 0x04, 0x04, 0x04, 0x04],
+  8: [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
+  9: [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c],
+  '[': [0x0e, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0e],
+  ']': [0x0e, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0e],
+  '.': [0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c],
+  s: [0x00, 0x00, 0x0f, 0x10, 0x0e, 0x01, 0x1e],
+  '-': [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00],
+  ' ': [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+}
+
+function measurePixelText(text, px) {
+  const s = String(text || '').slice(0, 32)
+  if (!s.length) return { width: 0, height: GLYPH_H * px }
+  return {
+    width: (s.length * (GLYPH_W + 1) - 1) * px,
+    height: GLYPH_H * px,
+  }
+}
+
+function drawPixelText(ctx, text, x, y, px) {
+  const s = String(text || '').slice(0, 32)
+  const limitX = ctx.canvas ? ctx.canvas.width : Infinity
+  let cursor = x
+  for (let i = 0; i < s.length && cursor < limitX; i++) {
+    const rows = GLYPHS[s[i]] || GLYPHS[' ']
+    for (let r = 0; r < GLYPH_H; r++) {
+      const bits = rows[r]
+      if (!bits) continue
+      for (let c = 0; c < GLYPH_W; c++) {
+        if (bits & (1 << (GLYPH_W - 1 - c))) {
+          ctx.fillRect(cursor + c * px, y + r * px, px, px)
+        }
+      }
+    }
+    cursor += (GLYPH_W + 1) * px
+  }
+}
+
 async function drawMarks(base64, mime = 'image/jpeg', marks = [], viewportWidth = null, format, quality = 82) {
   const sourceMime = mimeOf(formatOf(mime), mime)
   const targetMime = mimeOf(format || formatOf(sourceMime), sourceMime)
@@ -176,7 +227,8 @@ async function drawMarks(base64, mime = 'image/jpeg', marks = [], viewportWidth 
     const vw = Number(viewportWidth)
     const ratio = vw > 0 ? Math.max(0.25, Math.min(8, bitmap.width / vw)) : 1
     const list = marks
-      .filter(m => m && Number.isFinite(Number(m.x)) && Number.isFinite(Number(m.y)) && Number(m.width) > 1 && Number(m.height) > 1)
+      .filter(m => m && Number.isInteger(Number(m.ref)) && Number(m.ref) >= 0 && Number(m.ref) <= 99999999 &&
+        Number.isFinite(Number(m.x)) && Number.isFinite(Number(m.y)) && Number(m.width) > 1 && Number(m.height) > 1)
       .slice(0, 80)
     if (!list.length) return { data: base64, width: bitmap.width, height: bitmap.height, mime: sourceMime, format: formatOf(sourceMime) }
 
@@ -195,18 +247,31 @@ async function drawMarks(base64, mime = 'image/jpeg', marks = [], viewportWidth 
       ctx.restore()
     }
 
-    const fontSize = Math.max(10, Math.round(12 * ratio))
-    const padX = Math.max(3, 4 * ratio)
-    const padY = Math.max(2, 2.5 * ratio)
-    const gap = Math.max(2, 2 * ratio)
-    ctx.font = `700 ${fontSize}px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`
-    ctx.textBaseline = 'middle'
+    const basePx = Math.max(1, Math.round(1.5 * ratio))
+    const basePadX = Math.max(3, Math.round(4 * ratio))
+    const basePadY = Math.max(2, Math.round(3 * ratio))
+    const gap = Math.max(2, Math.round(2 * ratio))
+    const shadowOff = Math.max(1, Math.round(ratio))
+    const maxW = Math.max(2, canvas.width - 2)
+    const maxH = Math.max(2, canvas.height - 2)
     const placed = []
     for (const mark of list) {
-      const text = `[${mark.ref}]`
-      const metrics = ctx.measureText(text)
-      const labelWidth = Math.ceil(metrics.width + padX * 2)
-      const labelHeight = Math.ceil(fontSize + padY * 2)
+      const text = `[${Number(mark.ref)}]`
+      let px = basePx
+      let padX = basePadX
+      let padY = basePadY
+      let metrics = measurePixelText(text, px)
+      while (px > 1 && (metrics.width + padX * 2 > maxW || metrics.height + padY * 2 > maxH)) {
+        px--
+        padX = Math.max(1, Math.round(padX * 0.7))
+        padY = Math.max(1, Math.round(padY * 0.7))
+        metrics = measurePixelText(text, px)
+      }
+      if (metrics.width + padX * 2 > maxW) padX = Math.max(1, Math.floor((maxW - metrics.width) / 2))
+      if (metrics.height + padY * 2 > maxH) padY = Math.max(1, Math.floor((maxH - metrics.height) / 2))
+      const labelWidth = Math.min(maxW, Math.ceil(metrics.width + padX * 2))
+      const labelHeight = Math.min(maxH, Math.ceil(metrics.height + padY * 2))
+      const radius = Math.min(Math.max(2, Math.round(4 * ratio)), labelWidth / 2, labelHeight / 2)
       const ex = Number(mark.x) * ratio
       const ey = Number(mark.y) * ratio
       const box = {
@@ -223,19 +288,22 @@ async function drawMarks(base64, mime = 'image/jpeg', marks = [], viewportWidth 
       }
       placed.push(box)
       const color = colorForRole(mark.role)
+      const shadowY = Math.max(box.y, Math.min(canvas.height - box.height, box.y + shadowOff))
       ctx.save()
-      ctx.shadowColor = 'rgba(0, 0, 0, 0.55)'
-      ctx.shadowBlur = Math.max(1, 1.5 * ratio)
-      ctx.shadowOffsetY = Math.max(0.5, ratio)
-      rounded(ctx, box.x, box.y, box.width, box.height, Math.max(3, 4 * ratio))
+      rounded(ctx, box.x, shadowY, box.width, box.height, radius)
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.45)'
+      ctx.fill()
+      rounded(ctx, box.x, box.y, box.width, box.height, radius)
       ctx.fillStyle = color
       ctx.fill()
-      ctx.shadowColor = 'transparent'
       ctx.lineWidth = Math.max(1, 1.1 * ratio)
       ctx.strokeStyle = '#ffffff'
       ctx.stroke()
+      ctx.beginPath()
+      ctx.rect(box.x, box.y, box.width, box.height)
+      ctx.clip()
       ctx.fillStyle = '#ffffff'
-      ctx.fillText(text, box.x + padX, box.y + box.height / 2 + 0.5)
+      drawPixelText(ctx, text, Math.round(box.x + Math.max(1, (box.width - metrics.width) / 2)), Math.round(box.y + Math.max(0, (box.height - metrics.height) / 2)), px)
       ctx.restore()
     }
     return { ...await encodeCanvas(canvas, targetMime, quality), marked: true }
@@ -274,7 +342,7 @@ async function decodeFramesToRgb(frames, targetWidth = 640) {
         result.width = width
         result.height = height
       }
-      const target = canvas2d(width, height, true)
+      const target = canvas2d(width, height)
       if (!target) continue
       target.ctx.imageSmoothingEnabled = true
       target.ctx.imageSmoothingQuality = 'high'
@@ -333,14 +401,24 @@ async function buildContactSheet(frames, { cols = 3, rows = 3, cellWidth = 360 }
       ctx.drawImage(bitmap, x, y, cw, ch)
       const at = Number(picked[i].frame && picked[i].frame.atMs) || 0
       const label = `${((at - base) / 1000).toFixed(1)}s`
-      ctx.font = '700 13px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
-      ctx.textBaseline = 'middle'
-      const w = Math.ceil(ctx.measureText(label).width + 12)
+      const compact = ch < 32
+      const px = compact ? 1 : 2
+      const pad = compact ? 1 : 5
+      const padX = compact ? 3 : 6
+      const padY = compact ? 2 : 4
+      const metrics = measurePixelText(label, px)
+      const w = Math.min(Math.max(2, cw - pad * 2), Math.ceil(metrics.width + padX * 2))
+      const h = Math.min(Math.max(2, ch - pad * 2), Math.ceil(metrics.height + padY * 2))
+      ctx.save()
+      ctx.beginPath()
+      ctx.rect(x, y, cw, ch)
+      ctx.clip()
       ctx.fillStyle = 'rgba(0, 0, 0, 0.68)'
-      rounded(ctx, x + 5, y + 5, w, 22, 5)
+      rounded(ctx, x + pad, y + pad, w, h, Math.min(compact ? 3 : 5, w / 2, h / 2))
       ctx.fill()
       ctx.fillStyle = '#ffffff'
-      ctx.fillText(label, x + 11, y + 16)
+      drawPixelText(ctx, label, x + pad + Math.max(1, Math.round((w - metrics.width) / 2)), y + pad + Math.max(0, Math.round((h - metrics.height) / 2)), px)
+      ctx.restore()
     } finally {
       bitmap.close?.()
     }

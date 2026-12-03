@@ -151,8 +151,8 @@ export async function refsChecks({ run, check, tools } = {}) {
 
     await verify('元素截图（ref）', async () => {
       const t = await run('browser_screenshot', { tab, mode: 'element', ref: ref('button "加一"') })
-      const file = /已存到 (\S+)，/.exec(t)?.[1]
-      assert.ok(file && fs.statSync(file).size > 100, t)
+      const file = /已存到 (.+?)，可以用/.exec(t)?.[1]
+      assert.ok(file && path.basename(file).startsWith('dsh-shot-') && fs.statSync(file).size > 100, t)
       fs.unlinkSync(file)
     })
 
@@ -165,8 +165,8 @@ export async function refsChecks({ run, check, tools } = {}) {
 
     await verify('后台标签页：selector 元素截图不卡', async () => {
       const t = await run('browser_screenshot', { tab, mode: 'element', selector: '#city' })
-      const file = /已存到 (\S+)，/.exec(t)?.[1]
-      assert.ok(file && fs.statSync(file).size > 100, t)
+      const file = /已存到 (.+?)，可以用/.exec(t)?.[1]
+      assert.ok(file && path.basename(file).startsWith('dsh-shot-') && fs.statSync(file).size > 100, t)
       fs.unlinkSync(file)
     })
 

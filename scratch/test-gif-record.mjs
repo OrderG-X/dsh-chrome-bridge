@@ -346,17 +346,23 @@ function installCanvasMock() {
       this.height = height
       this.draws = []
       this.texts = []
+      this.fillRects = []
+      this.strokeRects = []
+      this.contextOptions = null
       canvases.push(this)
     }
-    getContext() {
+    getContext(_type, opts) {
       const canvas = this
+      canvas.contextOptions = opts || null
       return {
         canvas,
         imageSmoothingEnabled: true,
         imageSmoothingQuality: 'high',
-        save() {}, restore() {}, beginPath() {}, closePath() {}, moveTo() {}, lineTo() {}, quadraticCurveTo() {},
-        fill() {}, stroke() {}, fillRect() {}, strokeRect() {},
-        measureText: (text) => ({ width: String(text).length * 7 }),
+        save() {}, restore() {}, beginPath() {}, closePath() {}, moveTo() {}, lineTo() {}, quadraticCurveTo() {}, rect() {}, clip() {},
+        fill() {}, stroke() {},
+        fillRect(...args) { canvas.fillRects.push(args) },
+        strokeRect(...args) { canvas.strokeRects.push(args) },
+        measureText: (text) => { canvas.texts.push(`measure:${text}`); return { width: String(text).length * 7 } },
         fillText(text) { canvas.texts.push(String(text)) },
         drawImage(...args) { canvas.draws.push(args) },
         getImageData(x, y, width, height) {
@@ -400,10 +406,17 @@ await check('imaging：缩放、Set-of-Mark 标签、RGB 解码与 3×3 关键�
     assert.notEqual(down.data, JPEG)
     const marked = await imaging.drawMarks(JPEG, 'image/jpeg', [
       { ref: 1, x: 10, y: 20, width: 100, height: 40, role: 'link' },
-      { ref: 2, x: 12, y: 22, width: 80, height: 30, role: 'button' },
+      { ref: 2, x: 200, y: 20, width: 80, height: 30, role: 'button' },
+      { ref: '1'.repeat(50000), x: 300, y: 20, width: 80, height: 30, role: 'button' },
     ], 800, 'jpeg', 82)
     assert.equal(marked.marked, true)
-    assert.ok(mock.canvases.some(c => c.texts.includes('[1]') && c.texts.includes('[2]')))
+    const markCanvas = mock.canvases.find(c => c.strokeRects.length === 2)
+    assert.ok(markCanvas, 'drawMarks 应只绘制 2 个合法整数 ref 的框并忽略恶意超长 ref')
+    // [1] = 11+10+11 = 32 像素，[2] = 11+15+11 = 37 像素，分别落在左右两个区域
+    const leftPixels = markCanvas.fillRects.filter(([x]) => x < 150)
+    const rightPixels = markCanvas.fillRects.filter(([x]) => x >= 150)
+    assert.equal(leftPixels.length, 32)
+    assert.equal(rightPixels.length, 37)
     const decoded = await imaging.decodeFramesToRgb([{ atMs: 0, jpeg: JPEG }, { atMs: 333, jpeg: JPEG }], 640)
     assert.equal(decoded.width, 640)
     assert.equal(decoded.height, 400)
@@ -418,6 +431,11 @@ await check('imaging：缩放、Set-of-Mark 标签、RGB 解码与 3×3 关键�
     assert.equal(sheet.height, 672)
     assert.ok(sheet.data)
     assert.equal(Buffer.from(sheet.data, 'base64').subarray(0, 2).toString('hex'), 'ffd8')
+    const sheetCanvas = mock.canvases[mock.canvases.length - 1]
+    assert.equal(sheetCanvas.draws.length, 3)
+    assert.ok(sheetCanvas.fillRects.length > 20, 'contactSheet 应自绘像素时间戳而非系统字体')
+    assert.ok(mock.canvases.every(c => c.texts.length === 0 && c.contextOptions?.willReadFrequently === true),
+      '所有画布均不得调用 fillText/measureText 且必须启用 willReadFrequently')
   } finally {
     mock.restore()
   }

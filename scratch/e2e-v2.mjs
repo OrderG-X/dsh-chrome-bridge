@@ -12,7 +12,13 @@ import os from 'node:os'
 import path from 'node:path'
 import http from 'node:http'
 import { execFileSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { WIN, sleep, cb } from './e2e-lib.mjs'
+
+const EXT_VERSION = JSON.parse(fs.readFileSync(
+  path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../plugin/vendor/extension/manifest.json'),
+  'utf8',
+)).version
 
 function jpegSize(buf) {
   let i = 2
@@ -39,7 +45,7 @@ function gifFrameCount(buf) {
   return count
 }
 
-export async function v2Checks({ check, tools, cbFile }) {
+export async function v2Checks({ check, tools, cbFile, browserKind = 'chrome' }) {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-e2e-v2-'))
   const exec = { agent: { sessionId: 'e2e-v2', session: { header: { cwd: work } } } }
   const run = async (name, args) => {
@@ -102,7 +108,7 @@ export async function v2Checks({ check, tools, cbFile }) {
 
     // 1. Set-of-Mark screenshot + maxWidth scaling + zero DOM mutation
     const som = await run('browser_screenshot', { tab, marks: true, maxWidth: 960 })
-    const somFile = (/已存到 (.+?)，/.exec(som.text) || [])[1]
+    const somFile = (/已存到 (.+?)，可以用/.exec(som.text) || [])[1]
     const somBuf = somFile && fs.existsSync(somFile) ? fs.readFileSync(somFile) : null
     const somDim = somBuf ? jpegSize(somBuf) : null
     const domCheck = await run('browser_eval', { tab, expression: "String(document.querySelectorAll('[data-dsh-mark]').length)" })
@@ -187,15 +193,17 @@ export async function v2Checks({ check, tools, cbFile }) {
       profCli = JSON.parse(out)
     } catch (e) { profCli = { error: e.message } }
     const firstProf = Array.isArray(profCli?.profiles) ? profCli.profiles[0] : (Array.isArray(profCli) ? profCli[0] : null)
-    check('v2: browser_tabs(profiles) 与 cb profiles --json 返回 v2.0.0 身份且零 token 泄露',
-      profTool.ok && profTool.text.includes('Chrome') && !!firstProf &&
-      firstProf.extVersion === '2.0.0' && !!firstProf.id && !JSON.stringify(profCli).includes('"token"'),
+    const expectedBrowser = browserKind === 'edge' ? 'Edge' : 'Chrome'
+    check(`v2: browser_tabs(profiles) 与 cb profiles --json 返回 v${EXT_VERSION} 身份且零 token 泄露`,
+      profTool.ok && profTool.text.includes(expectedBrowser) && !!firstProf &&
+      firstProf.browser === expectedBrowser && firstProf.extVersion === EXT_VERSION &&
+      !!firstProf.id && profTool.text.includes(firstProf.id) && !JSON.stringify(profCli).includes('"token"'),
       `${profTool.text} | cli=${JSON.stringify(profCli).slice(0, 300)}`)
 
     // 5. Panel state & default-empty protected sites
     const panel = await call('panel', {})
-    check('v2: 扩展 panel 返回 v2.0.0 且受保护网站默认空列表（protectedCount === 0）',
-      panel && panel.version === '2.0.0' && panel.protectedCount === 0,
+    check(`v2: 扩展 panel 返回 v${EXT_VERSION} 且受保护网站默认空列表（protectedCount === 0）`,
+      panel && panel.version === EXT_VERSION && panel.protectedCount === 0,
       JSON.stringify(panel).slice(0, 260))
   } finally {
     if (tab) await run('browser_tabs', { action: 'close', tab }).catch(() => {})
