@@ -260,7 +260,7 @@ try {
   await faviconChecks({ check, tools, run: runFor('favicon'), raw: (op, { tabId }) => cb(p.cb, op, String(tabId)), cbFile: p.cb })
 
   // ⑦b v2.0 旗舰能力真机验收（Set-of-Mark、GIF 录屏、Fetch Mock + HAR 脱敏、多 Profile、受保护网站默认值）
-  await v2Checks({ check, tools, cbFile: p.cb })
+  await v2Checks({ check, tools, cbFile: p.cb, browserKind: BROWSER })
 
   // ⑧ 上传文件（会切「允许访问文件网址」、让扩展重载，放最后；Edge 的扩展页不一样，只在 Chrome 上测）
   if (BROWSER === 'chrome') await uploadChecks({ check, tools, browserCdp: browser.cdp, extId: browser.extId, cbFile: p.cb, headed: HEADED })

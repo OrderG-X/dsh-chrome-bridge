@@ -46,10 +46,23 @@ export async function defaultTabChecks({ runFor, check, tools } = {}) {
   })
   await new Promise((r) => server.listen(0, '127.0.0.1', r))
   const base = `http://127.0.0.1:${server.address().port}`
+  const { call } = await import('../plugin/core/transport.js')
+  const initTabs = await call('tabs')
+  const initUser = initTabs.find((tb) => tb.active && tb.focused && !tb.agentWindow)
+    || initTabs.find((tb) => tb.active && !tb.agentWindow)
+    || initTabs.find((tb) => tb.active && tb.focused)
+    || initTabs.find((tb) => tb.active)
+  const userWindowId = initUser ? initUser.windowId : null
   const activeUrl = async () => {
-    const list = await runFor('probe')('browser_tabs', { action: 'list' })
-    const line = list.split('\n').find((l) => l.startsWith('*'))
-    return line || ''
+    const tabs = await call('tabs')
+    const winTabs = userWindowId != null ? tabs.filter((tb) => tb.windowId === userWindowId) : tabs
+    const act = winTabs.find((tb) => tb.active)
+    return JSON.stringify({
+      windowId: userWindowId,
+      activeId: act ? act.id : null,
+      activeUrl: act ? act.url : '',
+      tabIds: winTabs.map((tb) => tb.id),
+    })
   }
   const opened = []
 

@@ -50,10 +50,18 @@ async function collectMarks(call, tabId) {
   const refs = [...new Set(rows.map(row => row.ref))].filter(n => n < 10000).slice(0, 80)
   if (!refs.length) return { marks: [], viewportWidth: 0, legend: '', more: 0, count: 0 }
   const r = await call('eval', { tabId, expression: MARK_BOXES_JS(refs), userGesture: false }, 15000)
-  const marks = (r.value && Array.isArray(r.value.marks) ? r.value.marks : []).map(mark => ({
-    ...mark,
-    role: byRef.get(Number(mark.ref))?.role || 'clickable',
-  }))
+  const marks = (r.value && Array.isArray(r.value.marks) ? r.value.marks : [])
+    .filter(mark => mark && Number.isInteger(Number(mark.ref)) && byRef.has(Number(mark.ref)) &&
+      Number.isFinite(Number(mark.x)) && Number.isFinite(Number(mark.y)) && Number(mark.width) > 1 && Number(mark.height) > 1)
+    .slice(0, 80)
+    .map(mark => ({
+      ref: Number(mark.ref),
+      x: Number(mark.x),
+      y: Number(mark.y),
+      width: Number(mark.width),
+      height: Number(mark.height),
+      role: byRef.get(Number(mark.ref))?.role || 'clickable',
+    }))
   const lines = rows.slice(0, 40).map(row => row.line)
   return {
     marks,
