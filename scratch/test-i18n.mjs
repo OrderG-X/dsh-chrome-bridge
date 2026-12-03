@@ -81,6 +81,12 @@ check(`DICTS / LOCALES 覆盖 zh、en、ru（默认 ${DEFAULT_LOCALE}）`,
 // ⑤ 各模块引用的键都在字典里；字典里的键也都被引用
 const sources = SOURCES.map((f) => [path.basename(f), fs.readFileSync(f, 'utf8')])
 const used = new Set(sources.flatMap(([, src]) => [...src.matchAll(/\b(?:t|tt)\(\s*'([^']+)'/g)].map((m) => m[1])))
+const cardCalls = [...sources[0][1].matchAll(/present\('([a-z]+)', 'browser_([a-z]+)'\)/g)]
+const cardKeys = new Set(cardCalls.map(([, key]) => 'card.' + key))
+used.delete('card.') // The title prefix is combined with each card key at runtime.
+for (const key of cardKeys) used.add(key)
+check('14 个工具都声明了对应的本地化卡片标题',
+  cardCalls.length === 14 && cardKeys.size === 14 && cardCalls.every(([, key, tool]) => key === tool))
 const unknown = [...used].filter((k) => !(k in DICTS.zh))
 check(`${sources.length} 个模块用到的键都在字典里`, unknown.length === 0, unknown.join(', '))
 const unusedKeys = zhKeys.filter((k) => !used.has(k))
@@ -96,7 +102,7 @@ const cjkErrors = sources.flatMap(([name, src]) => [...src.matchAll(/new Error\(
   .map((m) => `${name}: ${m[1]}`))
   .filter((tail) => CJK.test(tail))
 check('没有写死中文的 new Error', cjkErrors.length === 0, cjkErrors.slice(0, 5).join('\n    '))
-check('description 都从 t() 取（12 个工具 × 参数）',
+check('description 都从 t() 取（14 个工具 × 参数）',
   (indexSource.match(/description: t\(/g) || []).length >= 70,
   `实际 ${(indexSource.match(/description: t\(/g) || []).length} 处`)
 

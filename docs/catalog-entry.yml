@@ -5,5 +5,5 @@ name: OrderG-X/dsh-chrome-bridge#plugin
 category: browser
 tarball: https://github.com/OrderG-X/dsh-chrome-bridge/releases/latest/download/dsh-chrome-bridge.tgz
 description:
-  en: "Controls the Chrome you are already logged into, over native messaging and chrome.debugger instead of a listening port. Ships 11 browser_* tools and a cb CLI, dispatches real CDP input events, and draws an on-page cursor that also appears in screenshots."
-  zh: "操作你已经登录的 Chrome：走 native messaging 与 chrome.debugger，不开监听端口。提供 11 个 browser_* 原生工具和一个 cb 命令行，发送真实 CDP 输入事件，并绘制会出现在截图里的页内光标。"
+  en: "Controls the Chrome you are already logged into, over native messaging and chrome.debugger instead of a listening port. Ships 14 browser_* tools — including browser_handoff for login / captcha / 2FA steps, batch form fill, click-driven downloads and network-idle waits — plus a cb CLI with doctor diagnostics. Dispatches real CDP input events, draws an on-page cursor that appears in screenshots, and stops on Alt+Shift+X or Chrome's Cancel bar."
+  zh: "操作你已经登录的 Chrome：走 native messaging 与 chrome.debugger，不开监听端口。提供 14 个 browser_* 原生工具（含登录 / 验证码 / 两步验证时交还用户的 browser_handoff、批量填表、点击触发的下载、等网络空闲），以及带 doctor 体检的 cb 命令行；发送真实 CDP 输入事件，绘制会出现在截图里的页内光标，按 Alt+Shift+X 或点 Chrome 的「取消」即停。"

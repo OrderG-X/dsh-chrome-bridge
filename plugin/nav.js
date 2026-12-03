@@ -81,3 +81,29 @@ export async function waitUntil(call, tabId, { selector, text, url, gone = false
     tt('err.waitTimeout', { ms: `${timeoutMs}ms`, what, state: gone ? tt('res.wait.still') : tt('res.wait.notYet') }),
   )
 }
+
+/** 新扩展操作在旧版上直接返回“未知操作”。保留其他错误。 */
+export async function requireExtensionOp(call, op, args, timeoutMs, upgrade = () => tt('err.extension116')) {
+  try {
+    return await call(op, args, timeoutMs)
+  } catch (error) {
+    if (/(?:未知操作|unknown (?:operation|op))\s*[:：]?\s/i.test(error.message)) {
+      throw new Error(upgrade(), { cause: error })
+    }
+    throw error
+  }
+}
+
+export async function waitForExtension(call, tabId, { responseUrl, newTab, url, timeoutMs, since }) {
+  if (newTab) {
+    const r = await requireExtensionOp(call, 'waitNewTab', {
+      openerTabId: tabId, urlFilter: url || undefined, timeoutMs, since,
+    }, timeoutMs + 15_000)
+    return tt('res.wait.newTab', { tab: r.tabId, url: r.url })
+  }
+  const match = responseUrl ? { urlFilter: responseUrl, since } : { idleMs: 500 }
+  const r = await requireExtensionOp(call, 'networkIdle', { tabId, ...match, timeoutMs }, timeoutMs + 15_000)
+  return r.matched
+    ? tt('res.wait.response', { method: r.method, status: r.status, url: r.url })
+    : tt('res.wait.networkIdle', { ms: r.waitedMs })
+}

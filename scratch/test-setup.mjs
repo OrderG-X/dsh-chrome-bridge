@@ -12,12 +12,15 @@
  * 跑法：node scratch/test-setup.mjs      （不碰真实 HOME，也不碰真实 Chrome 目录）
  */
 
+import assert from 'node:assert/strict'
+import childProcess from 'node:child_process'
+import { syncBuiltinESMExports } from 'node:module'
 import fs from 'node:fs'
 import os from 'node:os'
 import net from 'node:net'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
-import { ensureInstalled, extensionId, installHint, installState, paths, STORE_EXT_IDS, STORE_URL, unixLauncher } from '../plugin/setup.js'
+import { ensureInstalled, extensionId, installHint, installState, paths, STORE_EXT_IDS, STORE_URL, unixLauncher, uninstall, vendorDir, assistInstall, REG_KEYS } from '../plugin/setup.js'
 
 const FIXED_EXT_ID = 'mhlkjkblmdleplggfengldbdmkabloce'
 let failures = 0
@@ -62,7 +65,14 @@ try {
   check('allowed_origins 放行商店 ID', reg.allowed_origins.includes(`chrome-extension://${STORE_ID}/`), JSON.stringify(reg.allowed_origins))
   check('没装商店版时 store=null', state.store === null)
   fs.mkdirSync(path.join(p.chromeDir, 'Profile 2/Extensions', STORE_ID, '1.10.0_0'), { recursive: true })
-  const storeState = installState(home)
+  check('短时间内复用商店检测结果', installState(home).store === null)
+  const now = Date.now
+  let storeState
+  try {
+    Date.now = () => now() + 30_001
+    storeState = installState(home)
+  } finally { Date.now = now }
+
   check('认出商店版', storeState.store?.id === STORE_ID && storeState.store.version === '1.10.0', JSON.stringify(storeState.store))
   const storeHint = installHint(home)
   check('商店版报错不再让人加载已解压', !storeHint.includes('加载已解压的扩展程序') && !storeHint.includes(p.extDir), storeHint)
@@ -101,6 +111,34 @@ if (process.platform !== 'win32') {
     try { execFileSync(p.launcher, [], { env: { HOME: home2, PATH: '/usr/bin:/bin' }, stdio: 'ignore' }) } catch (e) { code = e.status }
     const errFile = path.join(p.hostDir, 'launch-error.txt')
     check('找不到 node：退出码 1、原因写进 launch-error.txt', code === 1 && fs.readFileSync(errFile, 'utf8').includes('找不到可用的 node'), code)
+    const installFakeNode = (name) => {
+      const file = path.join(home2, name)
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, '#!/bin/sh\nprintf "%s" "$0"\n', { mode: 0o755 })
+      return file
+    }
+    const launch = () => execFileSync(p.launcher, [], { env: { HOME: home2, PATH: '/usr/bin:/bin' }, encoding: 'utf8' })
+    const older = installFakeNode('.nvm/versions/node/v8.17.0/bin/node')
+    const newer = installFakeNode('.nvm/versions/node/v22.2.0/bin/node')
+    check('nvm 按版本号选择 v22', launch() === newer)
+    const alias = path.join(home2, '.nvm/alias')
+    fs.mkdirSync(path.join(alias, 'lts'), { recursive: true })
+    fs.writeFileSync(path.join(alias, 'default'), '8')
+    check('nvm 优先使用 default 版本前缀', launch() === older)
+    fs.writeFileSync(path.join(alias, 'default'), 'lts/*')
+    fs.writeFileSync(path.join(alias, 'lts/*'), 'lts/test')
+    fs.writeFileSync(path.join(alias, 'lts/test'), 'v8.17')
+    check('nvm 解析 lts/* 别名', launch() === older)
+    fs.rmSync(path.join(home2, '.nvm'), { recursive: true })
+    for (const base of ['.local/share/fnm', 'Library/Application Support/fnm']) {
+      const version = installFakeNode(base + '/node-versions/v22.2.0/installation/bin/node')
+      check('fnm 在 versions 找到 node', launch() === version)
+      const selected = installFakeNode(base + '/aliases/default/bin/node')
+      check('fnm 优先使用 default', launch() === selected)
+      fs.rmSync(path.join(home2, base), { recursive: true })
+    }
+    // 成功启动会清理错误，再次触发找不到 node。
+    try { launch() } catch {}
     const hint = installHint(home2)
     check('报错文案读出拉不起来的原因', hint.includes('找不到可用的 node') && hint.includes('重启 DSH'), hint)
     // 能拉起来时把旧的原因删掉（不真起宿主：host.js 换成立刻退出的空脚本）
@@ -116,6 +154,91 @@ if (process.platform !== 'win32') {
     check('DSH 重写启动脚本时也删掉旧的失败原因', !fs.existsSync(errFile))
   } finally {
     fs.rmSync(home2, { recursive: true, force: true })
+  }
+}
+
+// 在临时 HOME 下分别生成两种 Unix 注册布局和 Windows 启动脚本。
+{
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')
+  const originalExec = childProcess.execFileSync
+  const prevLocal = process.env.LOCALAPPDATA
+  const fake = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-安装-'))
+  try {
+    for (const [osName, names] of Object.entries({
+      darwin: ['Google/Chrome Beta', 'Google/Chrome Canary', 'Google/Chrome Dev', 'Microsoft Edge',
+        'BraveSoftware/Brave-Browser', 'Arc/User Data', 'Chromium', 'Vivaldi'],
+      linux: ['google-chrome-beta', 'google-chrome-canary', 'google-chrome-unstable', 'microsoft-edge',
+        'BraveSoftware/Brave-Browser', 'arc', 'chromium', 'vivaldi'],
+    })) {
+      Object.defineProperty(process, 'platform', { value: osName })
+      const home = path.join(fake, osName)
+      const p = paths(home)
+      const root = path.join(home, osName === 'darwin' ? 'Library/Application Support' : '.config')
+      assert.ok(ensureInstalled({ home }).ok)
+      for (const name of names) {
+        assert.ok(!fs.existsSync(path.join(root, name)))
+        fs.mkdirSync(path.join(root, name), { recursive: true })
+      }
+      assert.ok(!fs.existsSync(p.skillFile))
+      fs.mkdirSync(path.dirname(p.skillFile), { recursive: true })
+      fs.writeFileSync(p.skillFile, '旧版本技能')
+      assert.ok(ensureInstalled({ home }).changed)
+      assert.equal(fs.readFileSync(p.skillFile, 'utf8'), fs.readFileSync(path.join(vendorDir(), 'skill/SKILL.md'), 'utf8'))
+      for (const name of names) assert.equal(fs.readFileSync(path.join(root, name, 'NativeMessagingHosts/com.dsh.bridge.json'), 'utf8'), fs.readFileSync(p.nmFile, 'utf8'))
+      fs.mkdirSync(path.join(root, names[3], 'Default/Extensions', STORE_EXT_IDS[0], '2.0_0'), { recursive: true })
+      assert.equal(installState(home).store.version, '2.0')
+      uninstall(home)
+      assert.ok(!installState(home).registered && !fs.existsSync(p.extDir))
+      for (const name of names) assert.ok(!fs.existsSync(path.join(root, name, 'NativeMessagingHosts/com.dsh.bridge.json')))
+      check(osName + ' 多浏览器安装、检测、技能同步与卸载', true)
+    }
+
+    Object.defineProperty(process, 'platform', { value: 'win32' })
+    const home = path.join(fake, 'windows')
+    process.env.LOCALAPPDATA = path.join(home, 'AppData/Local')
+    const registry = new Map()
+    let exports = 0
+    let clipboard
+    childProcess.execFileSync = (cmd, args, opts) => {
+      if (cmd === 'clip') { clipboard = opts.input; return }
+      if (cmd === 'tasklist') return ''
+      assert.equal(cmd, 'reg')
+      const [op, key] = args
+      if (op === 'add') registry.set(key, args[args.indexOf('/d') + 1])
+      if (op === 'delete') registry.delete(key)
+      if (op === 'export') {
+        exports++
+        if (!registry.has(key)) throw Error('missing key')
+        fs.writeFileSync(args[2], '@=' + JSON.stringify(registry.get(key)), 'utf16le')
+      }
+    }
+    syncBuiltinESMExports()
+    const p = paths(home)
+    assert.ok(ensureInstalled({ home }).ok)
+    const cmd = fs.readFileSync(p.cb + '.cmd', 'utf8')
+    for (const value of ['node-*.exe', '%ProgramFiles%', '%LOCALAPPDATA%', '%VOLTA_HOME%', '%NVM_SYMLINK%', 'where node.exe', '"%~dp0cb"']) assert.ok(cmd.includes(value), value)
+    assistInstall(home)
+    assert.deepEqual(clipboard, Buffer.concat([Buffer.from([255, 254]), Buffer.from(p.extDir, 'utf16le')]))
+    registry.set(REG_KEYS[0], 'C:\\wrong.json')
+    assert.equal(installState(home).registered, false)
+    const count = exports
+    assert.equal(installState(home).registered, false)
+    assert.equal(exports, count)
+    ensureInstalled({ home })
+    assert.equal(installState(home).registered, true)
+    uninstall(home)
+    assert.equal(registry.size, 0)
+    check('Windows 中文剪贴板、cb.cmd、注册表值、缓存与卸载', true)
+    const manifest = path.join(fake, 'manifest.json')
+    fs.writeFileSync(manifest, '{}')
+    assert.equal(extensionId(manifest), null)
+  } finally {
+    Object.defineProperty(process, 'platform', platform)
+    childProcess.execFileSync = originalExec
+    syncBuiltinESMExports()
+    if (prevLocal === undefined) delete process.env.LOCALAPPDATA
+    else process.env.LOCALAPPDATA = prevLocal
+    fs.rmSync(fake, { recursive: true, force: true })
   }
 }
 

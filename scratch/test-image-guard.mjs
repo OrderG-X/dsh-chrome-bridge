@@ -7,6 +7,7 @@
 
 import assert from 'node:assert'
 import { apply } from '../plugin/index.js'
+import { imagesToOffload } from '../plugin/image-guard.js'
 
 const image = (offloaded) => (offloaded ? { type: 'image', offloaded: true, attachment: 'x' } : { type: 'image', attachment: 'x' })
 const text = () => ({ type: 'text', text: 'hi' })
@@ -64,7 +65,7 @@ function hook(ctx, session) {
   return { result, nextCalled }
 }
 
-// ① 超限：65 > 64，多卸 8 张余量 → 从最老的事件开始卸 9 张，并返回 retry
+// ① 超限：65 > 64，多卸 8 张余量 → 优先从最老的工具结果卸 9 张，并返回 retry
 {
   const events = [
     { seq: 1, type: 'user/message', data: { role: 'user' }, content: [text(), image(false)] },                        // 1 张
@@ -82,8 +83,7 @@ function hook(ctx, session) {
   assert.strictEqual(session.appended.length, 1, '应记一条 image/offload')
   assert.strictEqual(session.appended[0].type, 'image/offload')
   assert.deepStrictEqual(session.appended[0].data.targets, [
-    { seq: 1, imageIndexes: [0] },
-    { seq: 2, imageIndexes: [0, 1, 2, 3, 4, 5, 6, 7] },
+    { seq: 2, imageIndexes: [0, 1, 2, 3, 4, 5, 6, 7, 8] },
   ])
 
   console.log('① 超限卸 9 张 ✓')
@@ -167,5 +167,11 @@ function hook(ctx, session) {
   }
   console.log('⑥ 不注册投影，交给内置插件 ✓')
 }
+
+for (const message of ['Too many images', 'We support at most 20 images.', 'The maximum of 8 images was exceeded.']) {
+  assert.strictEqual(imagesToOffload({ message }), 8)
+}
+assert.strictEqual(imagesToOffload({ message: 'Too many images in request: 72 > 64' }), 16)
+console.log('⑦ 多种上游错误格式 ✓')
 
 console.log('\n全部通过')

@@ -16,7 +16,9 @@
  * 不 import 任何外部包：profile 上下文里 `@deepseek-ai/*` 解析不可靠（踩过）。
  */
 
-const IMAGE_LIMIT_RE = /too many images in request[^0-9]*(\d+)\s*>\s*(\d+)/i
+const IMAGE_LIMIT_RE = /too many images|(?:at most|maximum(?: of)?|no more than)\s+\d+\s+images?\b/i
+const IMAGE_COUNTS_RE = /too many images[^0-9]*(\d+)\s*>\s*(\d+)/i
+const TOOL_RESULTS = new Set(['tool/result', 'tool_result'])
 /** 多卸几张，给这轮之后的截图留余量。 */
 const OFFLOAD_MARGIN = 8
 
@@ -25,20 +27,25 @@ const OFFLOAD_MARGIN = 8
 /** 这次失败要卸下几张图；不是图片超限就返回 0。 */
 export function imagesToOffload(failure) {
   const text = `${(failure && failure.message) || ''} ${(failure && failure.code) || ''}`
-  if (!/too many images/i.test(text)) return 0
-  const m = IMAGE_LIMIT_RE.exec(text)
+  if (!IMAGE_LIMIT_RE.test(text)) return 0
+  const m = IMAGE_COUNTS_RE.exec(text)
   if (!m) return OFFLOAD_MARGIN
   return Math.max(1, Number(m[1]) - Number(m[2])) + OFFLOAD_MARGIN
 }
 
-/** 按请求顺序挑出最老的 count 张还没卸下的图片，记一条 image/offload 决策。 */
+/** 优先工具结果，再按各自的时间顺序挑出 count 张还没卸下的图片，记一条 image/offload 决策。 */
 export function offloadOldestImages(session, count) {
   const targets = []
   let marked = 0
+  const toolResults = []
+  const userMessages = []
   for (const seq of session.surface.nodes) {
-    if (count <= 0) break
     const event = session.eventAt(seq)
-    if (!event || (event.type !== 'user/message' && event.type !== 'tool/result')) continue
+    if (TOOL_RESULTS.has(event?.type)) toolResults.push([seq, event])
+    else if (event?.type === 'user/message') userMessages.push([seq, event])
+  }
+  for (const [seq, event] of [...toolResults, ...userMessages]) {
+    if (count <= 0) break
     const message = session.deriveEventMessage(event)
     const imageIndexes = []
     let imageIndex = 0

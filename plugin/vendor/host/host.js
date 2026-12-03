@@ -11,6 +11,7 @@
  * 调试时可以手动跑：node host.js --standalone
  */
 
+import { fileURLToPath } from 'node:url'
 import net from 'node:net'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -30,6 +31,10 @@ const MAX_TIMEOUT_MS = 10 * 60_000
 const STANDALONE = process.argv.includes('--standalone') || process.stdin.isTTY
 const { O_WRONLY, O_CREAT, O_EXCL, O_TRUNC, O_NOFOLLOW } = fs.constants
 
+const hostFile = fileURLToPath(import.meta.url)
+const hostHash = () => crypto.createHash('sha256').update(fs.readFileSync(hostFile)).digest('hex').slice(0, 16)
+const HOST_HASH = hostHash()
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 const TOKEN = crypto.randomBytes(24).toString('hex')
 
 /** 没有就建（0700）；有的话必须是自己的真目录（不是软链接），权限多了就收回 0700 */
@@ -62,7 +67,13 @@ const BIND_PATH = WIN ? SOCK : path.join(path.dirname(SOCK), `.s${process.pid}`)
 
 // 日志：开一次、不跟软链接（O_NOFOLLOW），之后一直往这个 fd 写
 let logFd = null
-try { logFd = fs.openSync(LOG_FILE, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o600); fs.fchmodSync(logFd, 0o600) } catch {}
+try {
+  const old = fs.lstatSync(LOG_FILE, { throwIfNoEntry: false })
+  if (old && !old.isFile()) throw new Error('日志路径不是普通文件')
+  if (old?.size) fs.renameSync(LOG_FILE, LOG_FILE + '.1')
+  logFd = fs.openSync(LOG_FILE, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o600)
+  fs.fchmodSync(logFd, 0o600)
+} catch {}
 
 function log(...args) {
   const line = new Date().toISOString() + ' ' + args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ')
@@ -75,7 +86,14 @@ function writeToken() {
   try { fs.unlinkSync(tmp) } catch {}
   const fd = fs.openSync(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
   try { fs.writeSync(fd, TOKEN + '\n' + (WIN ? SOCK + '\n' : '')) } finally { fs.closeSync(fd) }
-  fs.renameSync(tmp, TOKEN_FILE)
+  try {
+    for (let retries = 0; ; retries++) {
+      try { fs.renameSync(tmp, TOKEN_FILE); break } catch (e) {
+        if (!WIN || retries >= 3 || !['EPERM', 'EBUSY'].includes(e.code)) throw e
+        pause(50)
+      }
+    }
+  } finally { fs.rmSync(tmp, { force: true }) }
 }
 
 // ── 与 Chrome 扩展的 native messaging 管道 ──────────────────────────────────
@@ -89,37 +107,78 @@ let listening = false
 
 function toExtension(obj) {
   const payload = Buffer.from(JSON.stringify(obj), 'utf8')
-  if (payload.length > 900 * 1024) throw new Error('发给扩展的消息过大（native messaging 单条上限）')
+  if (payload.length > 900 * 1024) throw new Error(`发给扩展的消息为 ${payload.length} 字节（${(payload.length / 1024).toFixed(1)} KB），超过 900 KB，请拆小参数或分段处理`)
   const head = Buffer.alloc(4)
   head.writeUInt32LE(payload.length, 0)
-  fs.writeSync(1, Buffer.concat([head, payload]))
+  const frame = Buffer.concat([head, payload])
+  const deadline = Date.now() + 1000
+  for (let offset = 0; offset < frame.length;) {
+    try {
+      const written = fs.writeSync(1, frame, offset, frame.length - offset)
+      if (!written) throw new Error('扩展管道关闭')
+      offset += written
+    } catch (e) {
+      if (['EAGAIN', 'EINTR', 'EWOULDBLOCK'].includes(e.code) && Date.now() < deadline) { pause(2); continue }
+      if (offset) { log('扩展管道写入中断', String(e)); shutdown(1) }
+      throw e
+    }
+  }
 }
 
-/** extension → host 的分片重组：id → string[] */
 const inbox = new Map()
+function failChunk(id, error) {
+  inbox.delete(id)
+  const pending = waiting.get(id)
+  if (!pending) return
+  clearTimeout(pending.timer)
+  waiting.delete(id)
+  reply(pending.sock, { id: pending.cid, ok: false, error })
+}
+
+setInterval(() => {
+  for (const [id, entry] of inbox) {
+    if (Date.now() - entry.at >= 30_000) failChunk(id, '扩展分片重组超时')
+  }
+}, 1000).unref()
 
 function onExtensionMessage(raw) {
   let msg
   try { msg = JSON.parse(raw) } catch (e) { log('扩展消息不是 JSON:', String(e)); return }
+  if (!msg || typeof msg !== 'object') return
   extReady = true
   lastExtMsg = Date.now()
 
   if (msg.chunk) {
-    const buf = inbox.get(msg.id) || []
-    buf[msg.chunk.seq] = msg.data
-    inbox.set(msg.id, buf)
-    if (buf.filter(Boolean).length >= msg.chunk.total) {
-      inbox.delete(msg.id)
-      try { onExtensionMessage(buf.join('')) } catch (e) { log('重组失败:', String(e)) }
+    const { id, data, chunk: { seq, total } } = msg
+    if (!waiting.has(id)) return
+    let entry = inbox.get(id)
+    if (!Number.isInteger(seq) || !Number.isInteger(total) || seq < 0 || seq >= total ||
+        total > 65536 || typeof data !== 'string' || (entry && entry.total !== total)) {
+      return failChunk(id, '扩展分片格式错误')
     }
-    return
+    if (!entry) {
+      if (inbox.size >= 64) return failChunk(id, '并发分片请求超过 64 个')
+      entry = { parts: new Map(), bytes: 0, at: Date.now(), total }
+      inbox.set(id, entry)
+    }
+    if (entry.parts.has(seq)) return
+    entry.bytes += Buffer.byteLength(data)
+    if (entry.bytes > 64 * 1024 * 1024) return failChunk(id, '扩展分片超过 64 MB')
+    entry.parts.set(seq, data)
+    if (entry.parts.size >= total) {
+      inbox.delete(id)
+      try {
+        msg = JSON.parse(Array.from({ length: total }, (_, i) => entry.parts.get(i)).join(''))
+        if (msg.id !== id || msg.chunk) throw new Error()
+      } catch { return failChunk(id, '扩展分片重组失败') }
+    } else return
   }
   if (msg.keepalive) return
   if (msg.hostPing) {
     // 扩展弹窗要看的：宿主活着没、socket 在不在听、最近一次被调用是什么时候
     try {
       toExtension({ hostPong: true, pid: process.pid, startedAt: STARTED_AT, node: process.version,
-        socket: SOCK, socketOk: listening && fs.existsSync(SOCK), served, lastClientAt, pending: waiting.size })
+        socket: SOCK, hostHash: HOST_HASH, socketOk: listening && (WIN || fs.existsSync(SOCK)), served, lastClientAt, pending: waiting.size })
     } catch (e) { log('回 hostPong 失败:', String(e)) }
     return
   }
@@ -127,6 +186,7 @@ function onExtensionMessage(raw) {
   const pending = waiting.get(msg.id)
   if (!pending) return
   waiting.delete(msg.id)
+  inbox.delete(msg.id)
   clearTimeout(pending.timer)
   reply(pending.sock, { id: pending.cid, ok: msg.ok !== false, result: msg.result, error: msg.error })
 }
@@ -177,17 +237,22 @@ function forwardToExtension(sock, req) {
   }
   // 客户端带了自己的超时（等元素、截图这类慢操作）就按它来，比它早一点点回话，免得客户端先放弃、只看到「超时」
   const asked = Number(req.timeoutMs)
-  const ms = asked > 0 ? Math.min(Math.max(asked - 1500, 1000), MAX_TIMEOUT_MS) : TIMEOUT_MS
+  let ms = TIMEOUT_MS
+  if (asked > 0) {
+    ms = asked <= 2500 ? Math.max(asked - 200, 200) : Math.min(asked - 1500, MAX_TIMEOUT_MS)
+  }
   const timer = setTimeout(() => {
     waiting.delete(id)
+    inbox.delete(id)
     reply(sock, { id: cid, ok: false, error: `扩展 ${ms}ms 没回（操作太慢，或者标签页已关闭；做没做成不确定）` })
   }, ms)
   waiting.set(id, { sock, timer, cid })
   try {
-    toExtension({ id, op: req.op, args: req.args || {}, ...(req.client ? { client: req.client } : {}) })
+    toExtension({ id, timeoutMs: ms, op: req.op, args: req.args || {}, ...(req.client ? { client: req.client } : {}) })
   } catch (e) {
     clearTimeout(timer)
     waiting.delete(id)
+    inbox.delete(id)
     reply(sock, { id: cid, ok: false, error: String(e && e.message || e) })
   }
 }
@@ -200,15 +265,16 @@ function handleLine(sock, line) {
     log('token 不匹配，拒绝')
     return reply(sock, { id: req.id, ok: false, error: 'token 不匹配' })
   }
+  sock.authenticated = true
   served++
   lastClientAt = Date.now()
   if (draining && req.op !== 'status') {
-    return reply(sock, { id: req.id, ok: false, error: '宿主正要重启（临时目录被系统清理了），这次操作没执行：过几秒再试' })
+    return reply(sock, { id: req.id, ok: false, error: '宿主正要重启，这次操作没执行：过几秒再试' })
   }
   if (req.op === 'status') {
     return reply(sock, {
       id: req.id, ok: true,
-      result: { pid: process.pid, extConnected: extReady, lastExtMsg,
+      result: { pid: process.pid, hostHash: HOST_HASH, extConnected: extReady, lastExtMsg,
                 socket: SOCK, standalone: STANDALONE, pending: waiting.size },
     })
   }
@@ -219,15 +285,36 @@ function startServer() {
   if (!WIN) { try { fs.unlinkSync(BIND_PATH) } catch {} }   // 同 pid 的上一个进程留下的
 
   const server = net.createServer((sock) => {
-    sock.setEncoding('utf8')
-    let acc = ''
-    sock.on('data', (d) => {
-      acc += d
-      let i
-      while ((i = acc.indexOf('\n')) >= 0) {
-        const line = acc.slice(0, i).trim()
-        acc = acc.slice(i + 1)
+    const authLimit = 64 * 1024
+    const lineLimit = 32 * 1024 * 1024
+    let buffer = Buffer.alloc(0)
+    let bytes = 0
+    sock.on('data', (data) => {
+      let start = 0
+      while (start < data.length) {
+        const end = data.indexOf(10, start)
+        const part = data.subarray(start, end < 0 ? data.length : end)
+        const size = bytes + part.length
+        if (size > lineLimit) return sock.destroy()
+        if (!sock.authenticated && size > authLimit) {
+          // cb 和插件把 token 放在第一个字段。先验证有界前缀，大请求也能沿用单行协议。
+          const prefix = Buffer.concat([buffer.subarray(0, bytes), part], authLimit).toString('utf8')
+          if (/^\s*\{\s*"token"\s*:\s*"([a-f0-9]+)"\s*[,}]/.exec(prefix)?.[1] !== TOKEN) return sock.destroy()
+          sock.authenticated = true
+        }
+        if (size > buffer.length) {
+          const next = Buffer.allocUnsafe(Math.min(lineLimit, Math.max(size, buffer.length * 2)))
+          buffer.copy(next, 0, 0, bytes)
+          buffer = next
+        }
+        part.copy(buffer, bytes)
+        bytes = size
+        if (end < 0) return
+        const line = buffer.toString('utf8', 0, size).trim()
         if (line) handleLine(sock, line)
+        bytes = 0
+        buffer = Buffer.alloc(0)
+        start = end + 1
       }
     })
     sock.on('error', () => {})
@@ -292,6 +379,11 @@ let pipeListFailed = false
 let sockGone = false
 function healFiles() {
   if (draining || sockGone) return
+  if (!STANDALONE) {
+    try {
+      if (hostHash() !== HOST_HASH) { log('宿主文件已升级，排空后退出'); return drainThenExit() }
+    } catch (e) { log('读取宿主文件失败:', String(e)) }
+  }
   if (!WIN && !fs.existsSync(SOCK)) {
     // 隔一秒再看一眼：别的宿主退出时会把 socket 挪开一瞬间（见 shutdown），别被这一下骗了
     sockGone = true
@@ -337,7 +429,7 @@ function drainThenExit() {
     if ((waiting.size || writing) && Date.now() < until) return setTimeout(tick, 200)
     for (const w of waiting.values()) {
       clearTimeout(w.timer)
-      reply(w.sock, { id: w.cid, ok: false, error: '宿主要重启（临时目录被系统清理了），这次操作做没做成不确定：先看看页面现在的样子，再决定要不要重做' })
+      reply(w.sock, { id: w.cid, ok: false, error: '宿主要重启，这次操作做没做成不确定：先看看页面现在的样子，再决定要不要重做' })
     }
     waiting.clear()
     const flushBy = Date.now() + 5000
@@ -357,7 +449,7 @@ function shutdown(code) {
   try {
     if (WIN) {
       // 命名管道随进程消失；token 文件还指着自己的管道就删掉，免得客户端连一个不存在的管道
-      if (fs.readFileSync(TOKEN_FILE, 'utf8').split('\n')[1] === SOCK) fs.unlinkSync(TOKEN_FILE)
+      if (fs.readFileSync(TOKEN_FILE, 'utf8').split('\n')[1]?.trim() === SOCK) fs.unlinkSync(TOKEN_FILE)
     } else {
       try { fs.unlinkSync(BIND_PATH) } catch {}   // 还没来得及改名就退了
       // 只删自己的 socket 文件：先原子挪到自己的临时名再看是谁的（先看再删的话，中间新宿主刚好换上来就会删错）。
@@ -380,6 +472,11 @@ function shutdown(code) {
   process.exit(code)
 }
 
+const socketLimit = process.platform === 'darwin' ? 103 : 107
+if (!WIN && [BIND_PATH, SOCK].some((p) => Buffer.byteLength(p) > socketLimit)) {
+  process.stderr.write(`Unix socket 路径超过 ${socketLimit} 字节，请缩短 DSH_BRIDGE_DIR 或 DSH_BRIDGE_SOCK\n`)
+  process.exit(1)
+}
 server = startServer()
 process.on('SIGTERM', () => shutdown(0))
 process.on('SIGINT', () => shutdown(0))

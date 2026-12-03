@@ -46,11 +46,20 @@ export async function panelState(call, sock) {
   }
   const ext = { version: ver.version, id: ver.id, store: STORE_EXT_IDS.includes(ver.id) }
   try {
-    return { ...base, connected: true, ext, ...(await call('panel', {}, 3000)) }
+    const st = (await call('panel', {}, 3000)) || {}
+    // 协作等待（handoff）和暂停原因（pauseReason）原样透传给设置卡；老扩展没有就给 null，设置卡静默不显示
+    return { ...base, connected: true, ext, ...st, handoff: handoffOf(st.handoff), pauseReason: typeof st.pauseReason === 'string' ? st.pauseReason : null }
   } catch (e) {
     // 老扩展（商店里还没更新的那版）没有 panel：能看状态，开关点不了
     return { ...base, connected: true, ext, outdated: true }
   }
+}
+
+/** 只留设置卡用得上的几样，别把扩展那边多出来的字段一股脑塞给网页 */
+function handoffOf(ho) {
+  if (!ho || typeof ho !== 'object') return null
+  const str = (v) => (v == null ? '' : String(v).slice(0, 500))
+  return { id: ho.id ?? null, tabId: ho.tabId ?? null, reason: str(ho.reason), title: str(ho.title), url: str(ho.url), at: Number(ho.at) || 0 }
 }
 
 /** 跨站请求一律拒：没带 Origin（同源 GET、curl）放行；带了就必须是 DSH 自己。 */

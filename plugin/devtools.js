@@ -24,8 +24,12 @@ const shortWhere = (w) => {
 export async function consoleLog(call, tabId, { level = 'all', filter, limit = 40 } = {}) {
   await call('attach', { tabId })
   await sleep(300) // 等 V8 补发完旧消息
-  const r = await call('console', { tabId, limit: 300 })
-  let items = r.items || []
+  const getItems = async () => (await call('console', { tabId, limit: 300 })).items || []
+  let items = await getItems()
+  if (!items.length) {
+    await sleep(500)
+    items = await getItems()
+  }
   if (LEVELS[level]) items = items.filter((c) => LEVELS[level].includes(c.level))
   if (filter) {
     const f = String(filter).toLowerCase()
@@ -42,11 +46,12 @@ export async function consoleLog(call, tabId, { level = 'all', filter, limit = 4
   const head = total > items.length
     ? tt('res.devtools.consoleHead', { shown: items.length, total })
     : tt('res.devtools.consoleCount', { n: items.length })
-  return `${head}\n${lines.join('\n')}`
+  return `${tt('res.pageUntrusted')}\n${head}\n${lines.join('\n')}`
 }
 
-export async function networkLog(call, tabId, { filter, reload = false, limit = 40 } = {}) {
-  const r = await call('network', { tabId, limit: 400, reload: !!reload, waitMs: 2500 }, 30000)
+export async function networkLog(call, tabId, { filter, reload = false, waitMs = 2500, limit = 40 } = {}) {
+  const wait = Number.isFinite(Number(waitMs)) ? Math.max(0, Math.min(120_000, Number(waitMs))) : 2500
+  const r = await call('network', { tabId, limit: 400, reload: !!reload, waitMs: wait }, reload ? Math.max(30_000, wait + 25_000) : 30_000)
   let items = r.items || []
   if (filter) {
     const f = String(filter).toLowerCase()
@@ -93,9 +98,9 @@ export async function responseBody(call, tabId, requestId, limit = 6000) {
   if (t.startsWith('{') || t.startsWith('[')) {
     try { text = JSON.stringify(JSON.parse(t), null, 2) } catch {}
   }
-  return text.length > limit
-    ? text.slice(0, limit) + tt('res.devtools.truncated', { n: text.length })
-    : text || tt('res.devtools.empty')
+  if (!text) return tt('res.devtools.empty')
+  const content = text.length > limit ? text.slice(0, limit) + tt('res.devtools.truncated', { n: text.length }) : text
+  return `${tt('res.pageUntrusted')}\n${content}`
 }
 
 export async function clearLogs(call, tabId) {

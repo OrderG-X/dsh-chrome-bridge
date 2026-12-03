@@ -112,22 +112,24 @@ cb tabs
 
 **想让 DSH 往网页里上传文件**：在 `chrome://extensions` 点开 DSH Bridge 的**详情**，打开**允许访问文件网址**（Chrome 默认关着，关着时上传会失败；扩展面板里也有一行「上传文件 · 去打开」）。打开后，DSH 点了网页上的上传按钮，系统的选文件窗口不会弹出来，文件直接由它塞进去。
 
-### 🧩 十二个原生工具
+### 🧩 十四个原生工具
 
 | 工具 | 干什么 |
 |---|---|
 | `browser_tabs` | 列 / 找 / 开 / 关 / 切标签页 |
-| `browser_read` | **给能点/能填的元素编号**（`snapshot`，**同源 iframe 里的也列出、也能按编号操作**）/ 读文字 / HTML / 属性 / 页面信息 |
-| `browser_click` | 按编号（`ref`）、选择器、文字或坐标点 |
+| `browser_read` | **给能点/能填的元素编号**（`snapshot`，**同源 iframe 里的也列出、也能按编号操作**；`scope=viewport` 只看当前屏，`diff=true` 只回变化，`query` 过滤，`limit` / `cursor` 翻页看长快照）/ 读文字 / **Markdown** / **表格** / HTML / 属性 / 页面信息 |
+| `browser_click` | 按编号（`ref`）、选择器、文字或坐标点；可选**左 / 右 / 中键**（`button`）和**双击**（`count`），还会报告**是什么挡住了目标**、以及 `window.open` 新开页的 `tabId` |
 | `browser_input` | 输入 / 按键 / 选下拉 / 传文件 / 悬停 / 滚动 |
+| `browser_fill` | **一次填一整张表**：`fields` 里每项是 `{ ref, value }`（复选框写 **`{ ref, action: "check", checked }`**，下拉加 `action: "select"`），可选 `submitRef` 填完直接点提交 |
 | `browser_nav` | 跳转网址、**后退 / 前进 / 刷新**，都等加载完 |
-| `browser_screenshot` | 截图，**以图片返回**（视口 / 整页 / 元素） |
+| `browser_screenshot` | 截图，**以图片返回**（视口 / 整页 / 元素）；**默认 JPEG**，压缩过、体积小 |
 | `browser_eval` | 页面里跑 JS |
-| `browser_wait` | 等元素、**等某段文字、等网址**出现，或等它消失（`gone`） |
+| `browser_wait` | 等元素、**文字、网址或某个请求的网址**（`responseUrl`）出现；可以**等网络空闲**（`network: "idle"`）、**等新标签页**（`newTab: true`），或等它消失（`gone`） |
 | `browser_dialog` | 放行 alert / confirm / prompt |
 | `browser_drag` | 拖拽：按编号、选择器、**可见文字**或坐标；HTML5 拖放和靠鼠标拖的组件（滑块、排序列表）都行 |
-| `browser_download` | **下载文件**（发票、报表、PDF……）：带着你在 Chrome 里的登录状态，存进「下载」文件夹或会话工作目录；同名不覆盖 |
+| `browser_download` | **下载文件**到「下载」文件夹或会话工作目录，保留已有同名文件。**`click: true`** 点击网页自己的导出按钮，可捕获符合条件的文件响应（上限 45 MB）或 `blob:` / `data:` 下载（上限 300 MB）。 |
 | `browser_devtools` | **控制台输出 + 未捕获的 JS 报错、网络请求（状态码、耗时）、某个请求的返回内容** |
+| `browser_handoff` | **把页面交回给你**：登录、验证码、两步验证、确认支付这类必须本人来的步骤，它会暂停，在页面上弹一条小浮条、面板里也提示，等你点 **「我已完成」** 才继续 |
 
 > 新装的 bundle 不会热加载，必须重启一次 app。
 > CLI 的 `dsh plugin add` 对 app 独占的 profile 会拒绝，那种情况走侧栏。
@@ -150,9 +152,12 @@ cb tabs
 
 - **点工具栏上的扩展图标**有个实时面板（跟着 Chrome 的语言显示中文、英文或俄文）：Chrome ↔ 本机程序 ↔ DSH 三段连没连上；**哪个 DSH 对话在动哪几个标签页**（一键切过去看、一键放开）；最近做了什么、哪步失败了为什么；**暂停开关**——关掉后 DSH 一律动不了浏览器，直到你再打开；还有「复制问题报告」方便报 bug。图标角标是正在控制的标签页数（`!` = 本机程序断了，`⏸` = 已暂停）。
 - **DSH 侧栏「插件」→「Chrome 浏览器控制」**也有一张设置卡：连没连上、扩展是本地版还是商店版、正在控制哪些标签页（一键全部放开）；可以在这里暂停、开关页内光标、选新页开在哪。没连上时会告诉你差哪一步，并能一键打开安装页。**恢复控制只能在 Chrome 的扩展面板里点** —— 模型也摸得到 DSH 这边，那一下必须是你本人。
+- **急停：`Alt+Shift+X`** 在任何页面一按，所有标签页立刻暂停；面板里还有一个醒目的红色「停止 DSH」按钮。点 Chrome 调试黄条上的**「取消」现在也是暂停**：agent 立刻放手、不会自己重连，这页一直不能碰，直到你在面板里手动打开。快捷键可在 `chrome://extensions/shortcuts` 改。
+- **它会给你让路。** 你在 agent 正在操作的页面里动键鼠，它会察觉、停掉自己的输入，并提示你交回控制。真需要本人来的步骤（登录、验证码、两步验证、确认支付）会调 `browser_handoff`：页面里一条小浮条、面板里一条提示，然后等你点 **「我已完成」**。
+- **每步操作都会回执。** `click` / `input` / `fill` / `nav` 末尾自动附一段紧凑的变化摘要：网址或标题变了、新开了标签页、弹了窗、有东西挡住目标、页面提示。
 - **新页开在单独的 Chrome 窗口里。** agent 新开的页放进同一个 Chrome 用户的另一个「干活窗口」，登录状态都在，但你自己的窗口不多标签页、焦点也不动；窗口在后台打开，之后的新页都进它。随时可以关掉它，下次开页会再开一个。想让新页像以前一样开在你当前窗口的后台，就在扩展面板或 DSH 设置卡里关掉「新页开在单独窗口」（或 `cb window off`）。
 - **agent 不会默认去动你正在看的那一页。** `browser_*` 工具不传 `tab` 时，只接着用这个会话自己打开或点名操作过的标签页；一个都没有就报错说明。要操作你当前这页，得明确传 `tab="active"`。
-- agent 碰过的标签页会**自动进一个蓝色标签组「DSH 正在操作」**（英文 Chrome 里叫 "DSH at work"；固定的、已经在你自己分组里的标签页不挪）；一放开就自动拆掉 —— 空闲 60 秒、`cb detach`、标签页被关、或者你点掉 Chrome 那条调试提示，都算放开。
+- agent 碰过的标签页会**自动进一个蓝色标签组「DSH 正在操作」**（英文 Chrome 里叫 "DSH at work"；固定的、已经在你自己分组里的标签页不挪）；一放开就自动拆掉 —— 空闲 60 秒、`cb detach`、标签页被关、或者你点掉 Chrome 那条调试提示（点掉即暂停），都算放开。
 - 标签上那只小鼠标（favicon + 工具栏图标）的意思是**这个页面里真的有一只鼠标**：agent 画出页内光标（点击、输入）时才亮，光标被收掉、页面导航、或松手就灭 —— 光读页面不会亮。
 - 页面里还有页内光标把每次点击、输入、拖拽、滚动画出来，而且会进截图 —— 你和模型看到的是同一张画面。嫌它碍眼可以在面板里关掉（真实操作照做，只是不画）。密码框只显示圆点。
 
@@ -161,9 +166,11 @@ cb tabs
 ```bash
 git clone https://github.com/OrderG-X/dsh-chrome-bridge.git
 cd dsh-chrome-bridge
-./install.sh        # 和插件自动安装的落盘位置一致，另外多一个管理命令
+./install.sh        # 仅限 macOS：和插件自动安装的落盘位置一致，另外多一个管理命令
 ./bridge status     # 仓库版本 / 已装版本 / 运行版本 + 连接状态
 ```
+
+`./install.sh` 仅限 macOS。Windows / Linux 不用它——直接在 DSH 里装插件，宿主和 native messaging 注册会自动完成。
 
 想要原生工具就把本地路径填进 DSH：**插件 → 添加插件** → `/本仓库绝对路径/plugin`（装的是 `link:`，`git pull` 一下就更新）。
 
@@ -172,11 +179,15 @@ cd dsh-chrome-bridge
 ### `cb` 命令行
 
 ```bash
-cb status / cb version / cb reload      # 健康检查 / 改完扩展热重载
+cb doctor / cb status / cb version / cb reload   # 一键排障体检（扩展 v1.16+ 还会报它自己的内部状态与最近错误）/ 改完扩展热重载
 
 cb tabs                                 # 列标签页（* = 当前活动）
 cb find 关键词                           # 按标题/URL 找
+cb open <网址> [--front]                # 新页开进干活窗口（后台）或前台
+cb close <tab> / cb attach|detach <tab>
+cb window [on|off]                      # 新页开在单独窗口（默认）还是当前窗口后台
 cb info   active                        # 标题/URL/视口/有没有弹窗挡着
+cb logs                                 # 最近的动作和报错
 
 cb text   active [选择器]                # 可见文字（抓内容首选）
 cb html   active [选择器]
@@ -184,6 +195,7 @@ cb attr   active <选择器> <属性名>
 cb wait-for active "<选择器>"            # 等元素出现且可见
 
 cb eval   active "<js>"                 # 页面里跑 JS
+cb eval   active --file page.js         # 从文件读 JS
 cb click-el   active "<选择器>"          # 真实鼠标事件
 cb click-text active "登录"
 cb click  active <x> <y>
@@ -195,6 +207,7 @@ cb dialog active accept                 # 放行 alert/confirm，否则页面会
 cb nav    active https://example.com
 cb shot   active --out /tmp/x.png       # --full 整页，--sel "<选择器>" 只截元素
 cb console active / cb network active --reload
+cb record active --ms 5000 --out /tmp/frames   # 录 screencast 帧（做演示 GIF 用）
 cb cursor active click 400 300          # 手动驱动光标
 cb cdp    active Page.reload '{}'       # 原始 CDP 逃生口
 ```
@@ -216,10 +229,12 @@ dsh-chrome-bridge uninstall
 说实话：**这个扩展能读和操作你所有已登录的页面。**
 
 - 桥是**纯本地**的。原生消息是私有管道；CLI socket 是 `0600` 且额外带 token。**自己不监听任何网络端口**（DSH 设置卡走的是 DSH 自带的本机网页服务，那条路由只收本机、拒跨站请求，也不能恢复控制）
+- **零远程代码。** 扩展代码随包内置，页内光标 `in-page-cursor.js` 通过 `chrome.scripting.executeScript({ files })` 以文件方式注入。`browser_eval` 在受控页面里运行 JavaScript，默认 `userGesture: false`。CDP 白名单排除 `Target.*`、`Browser.*`、`Storage.*` 和 `DOM.setFileInputFiles`。
+- **下载限制。** 公网页面通过 URL 下载时禁止访问 localhost 和内网地址。当前页面本身在 localhost 或内网时，允许同主机跨端口下载。插件不会向跨站 URL 转发 Chrome Cookie。跨 CORS 下载回退时，插件仅对同站 URL 调用 `Network.getCookies`，扩展 v1.16.0 还要求这些 URL 与当前受控标签页同主机。
 - 附加期间 Chrome 一直显示"…正在调试此浏览器"的提示条 —— 这条提示条正是重点，你随时看得见它在工作
 - 能以你的身份跑的程序本来就能读你的 Chrome 配置，这个不扩大边界。但它让这件事变得**很方便**，所以让 agent 无人值守地跑之前值得想一下
 - **装了 DSH 插件之后，模型操作你的浏览器不会再问你要批准。** 插件工具跑在 DSH 宿主进程里，**不走** `bash` 那套沙箱和批准流程 —— 这正是"原生"的意义，但也意味着一个无人看管的 agent 手里握着你的浏览器。想要那道闸门，就在侧栏把插件停用
-- 随时断开：点提示条上的**取消**，或 `cb detach <tab>`
+- 随时断开：**`Alt+Shift+X`**（急停）、面板里的红色「停止 DSH」、点提示条上的**取消**（暂停，回面板恢复），或 `cb detach <tab>`
 
 ## ⚠️ 已知限制
 

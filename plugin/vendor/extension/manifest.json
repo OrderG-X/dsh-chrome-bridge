@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "DSH Bridge",
-  "version": "1.15.0",
+  "version": "1.16.0",
   "description": "__MSG_extDescription__",
   "default_locale": "en",
   "minimum_chrome_version": "116",
@@ -36,5 +36,14 @@
   },
   "host_permissions": [
     "<all_urls>"
-  ]
+  ],
+  "commands": {
+    "emergency-stop": {
+      "suggested_key": {
+        "default": "Alt+Shift+X",
+        "mac": "Alt+Shift+X"
+      },
+      "description": "__MSG_cmdEmergencyStop__"
+    }
+  }
 }

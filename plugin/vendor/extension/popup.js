@@ -2,7 +2,8 @@
  * DSH Bridge 弹窗：连没连上、哪些会话在用、动了哪些标签页、最近做了什么。
  * 数据全在 background.js 里（buildState），这里每秒拉一次。
  * 状态卡和开关是固定骨架、只改文字和 class（整块重画会让呼吸灯、流动线、开关动画每秒从头播）；
- * 会话和动作列表内容变了才重画。
+ * 会话和动作列表分「结构」和「跳动的小字」两层：每秒都在变的倒计时、几秒前、次数、耗时只改那几个小节点，
+ * 结构真变了才重画 —— 不然「放开」「切过去」按钮会在按下和松开之间被换掉，点了没反应。
  */
 
 const $ = (id) => document.getElementById(id)
@@ -24,6 +25,8 @@ const ICON = {
   question: svg('<path d="M5.8 6a2.3 2.3 0 1 1 3.3 2c-.7.4-1.1.9-1.1 1.7"/><path d="M8 12.3v.1"/>', '0 0 16 16', 'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"'),
   globe: svg('<circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2c1.8 2 1.8 10 0 12M8 2c-1.8 2-1.8 10 0 12"/>', '0 0 16 16', 'fill="none" stroke="currentColor" stroke-width="1.3"'),
   cursor: svg('<path fill="currentColor" d="M5 3.4v15.4c0 .75.9 1.12 1.42.58l3.6-3.76 2.9 5.94c.24.48.82.68 1.3.45l1.9-.92c.48-.23.68-.8.45-1.28l-2.88-5.9 5.2-.18c.77-.03 1.13-.97.56-1.5L6.64 2.7C6.08 2.18 5 2.6 5 3.4z"/>', '0 0 24 24', ''),
+  stop: svg('<rect x="4" y="4" width="8" height="8" rx="1.8"/>', '0 0 16 16', 'fill="currentColor"'),
+  copy: svg('<rect x="5.5" y="5.5" width="8" height="8.5" rx="2"/><path d="M10.5 5.5V4a2 2 0 0 0-2-2H4.5a2 2 0 0 0-2 2v5a2 2 0 0 0 2 2h1"/>', '0 0 16 16', 'fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"'),
 }
 
 // ── 文字：按 Chrome 的界面语言选 中 / 英 / 俄（zh* → 中文，ru* → 俄文，其它 → 英文）──────────
@@ -66,11 +69,37 @@ const I18N = {
     dshUsed: '%a用过',
     dshLinked: '已连上',
     dshWait: '等它来用',
+    hostCrashed: '异常退出',
+    hostDenied: '没放行',
     offTitle: '还没连上 DSH',
     offSub: 'DSH 现在用不了浏览器',
-    offExplain: '先在 DSH 的「插件」页装上「Chrome 浏览器控制」，重启 DSH，再点右上角的 ↻（重新连接）。还不行，就在 DSH 里让它用一下浏览器，它会告诉你差哪一步。',
+    offStep1: '在 DSH 的「插件」页搜这个包名，装上',
+    offStep2: '重启 DSH',
+    offStep3: '点右上角的 ↻ 重新连接',
+    offMore: '还不行？在 DSH 里让它用一下浏览器，它会告诉你差哪一步。',
+    copyPkg: '复制包名',
+    pkgCopied: '包名已复制，去 DSH 的「插件」页粘贴搜索',
+    exitedSub: '本机程序异常退出了',
+    exitedExplain: '重启 DSH，再点右上角的 ↻。还不行就复制问题报告发给开发者。',
+    deniedSub: '本机程序没放行这个扩展',
+    deniedExplain: '多半是 DSH 里的插件旧了：在「插件」页把它更新到最新版，重启 DSH，再点右上角的 ↻。',
     pausedTitle: '已暂停',
     pausedSub: 'DSH 现在碰不了你的浏览器',
+    pausedCanceledSub: '你点了 Chrome 调试条上的「取消」，已自动暂停',
+    pausedShortcutSub: '你按了 %k，DSH 停下了',
+    pausedStopSub: '你点了「停止 DSH」',
+    pausedPanelSub: '在 DSH 设置页里关掉的',
+    pausedResume: '标签页都已放开。需要恢复时，打开下方「允许 DSH 控制浏览器」开关。',
+    stopDsh: '停止 DSH',
+    stopTip: '马上停下，放开所有标签页',
+    stoppedToast: '已停止：DSH 放开了所有标签页',
+    failedToast: '没成功：%e',
+    handoffTitle: '轮到你了',
+    handoffSub: 'DSH 停下来等你在页面里处理',
+    handoffAsk: 'DSH 需要你在页面里操作一下',
+    handoffDone: '我已完成，交回给 DSH',
+    handedBack: '已交回，DSH 接着干',
+    handoffExpired: '这次接手已经结束或换了一个，看看最新状态',
     onTitle: '已连接',
     onSub: '正在控制 %n 个标签页',
     idleSub: '待命中，没在控制标签页',
@@ -112,6 +141,7 @@ const I18N = {
     cursorOff: '光标藏起来了，DSH 照常干活',
     windowOn: 'DSH 新开的页会放进一个单独窗口',
     windowOff: 'DSH 新开的页会开在你当前窗口的后台',
+    settingFailed: '没改成，开关已退回原样：%e',
     agoNow: '刚刚',
     agoS: '%n 秒前', agoM: '%n 分钟前', agoH: '%n 小时前', agoD: '%n 天前',
     spanS: '%n 秒', spanM: '%n 分钟', spanH: '%n 小时',
@@ -119,6 +149,7 @@ const I18N = {
       browser_tabs: '标签页', browser_read: '读页面', browser_click: '点击', browser_input: '输入',
       browser_nav: '跳转', browser_screenshot: '截图', browser_eval: '运行脚本', browser_wait: '等待',
       browser_dialog: '弹窗', browser_drag: '拖拽', browser_devtools: '开发者工具', browser_download: '下载',
+      browser_fill: '填表', browser_handoff: '请你接手',
     },
     op: {
       tabs: '列标签页', open: '开标签页', close: '关标签页', activate: '切标签页', text: '读文字', html: '读网页源码',
@@ -128,6 +159,7 @@ const I18N = {
       cursor: '光标', attach: '开始控制', detach: '放开', screencast: '录屏', userRelease: '你放开了',
       'cdp:Input.dispatchMouseEvent': '鼠标', 'cdp:Page.captureScreenshot': '截图', 'cdp:Page.reload': '刷新',
       'cdp:Page.navigateToHistoryEntry': '后退/前进', 'cdp:Network.getResponseBody': '看返回内容',
+      clickAndDownload: '点击下载', handoff: '请你接手', networkIdle: '等网络空闲', waitNewTab: '等新标签页', diagnostics: '问题报告',
     },
   },
   en: {
@@ -157,11 +189,37 @@ const I18N = {
     dshUsed: 'Used %a',
     dshLinked: 'Linked',
     dshWait: 'Waiting',
+    hostCrashed: 'Crashed',
+    hostDenied: 'Blocked',
     offTitle: 'Not connected to DSH',
     offSub: 'DSH can\'t use the browser right now',
-    offExplain: 'Add "Chrome Bridge" on the Plugins page in DSH, restart DSH, then click ↻ (Reconnect) at the top right. Still stuck? Ask DSH to use the browser and it will tell you which step is missing.',
+    offStep1: 'In DSH, search Plugins for this package and install it',
+    offStep2: 'Restart DSH',
+    offStep3: 'Click ↻ (Reconnect) at the top right',
+    offMore: 'Still stuck? Ask DSH to use the browser and it will tell you which step is missing.',
+    copyPkg: 'Copy name',
+    pkgCopied: 'Package name copied; paste it into the DSH Plugins search',
+    exitedSub: 'The local helper quit unexpectedly',
+    exitedExplain: 'Restart DSH, then click ↻ at the top right. Still failing? Copy the report and send it to the developer.',
+    deniedSub: 'The local helper doesn\'t allow this extension',
+    deniedExplain: 'The DSH plugin is probably out of date: update it on the Plugins page, restart DSH, then click ↻ at the top right.',
     pausedTitle: 'Paused',
     pausedSub: 'DSH can\'t touch your browser right now',
+    pausedCanceledSub: 'You clicked Cancel on Chrome\'s debugging bar, so control paused',
+    pausedShortcutSub: 'You pressed %k; DSH stopped',
+    pausedStopSub: 'You clicked "Stop DSH"',
+    pausedPanelSub: 'Turned off from the DSH settings page',
+    pausedResume: 'All tabs were released. To resume, turn on "Let DSH control the browser" below.',
+    stopDsh: 'Stop DSH',
+    stopTip: 'Stop now and release every tab',
+    stoppedToast: 'Stopped: DSH released every tab',
+    failedToast: 'That didn\'t work: %e',
+    handoffTitle: 'Your turn',
+    handoffSub: 'DSH is waiting for you to finish on the page',
+    handoffAsk: 'DSH needs you to do something on the page',
+    handoffDone: 'Done, hand back to DSH',
+    handedBack: 'Handed back; DSH carries on',
+    handoffExpired: 'That handover already ended or was replaced; check the latest status',
     onTitle: 'Connected',
     onSub: (v) => `Controlling ${v.n} ${plural.en(v.n, ['tab', 'tabs'])}`,
     idleSub: 'Standing by, no tabs under control',
@@ -203,6 +261,7 @@ const I18N = {
     cursorOff: 'Cursor hidden; DSH keeps working',
     windowOn: 'New pages from DSH go into a separate window',
     windowOff: 'New pages from DSH open as background tabs here',
+    settingFailed: 'Not changed; the switch went back: %e',
     agoNow: 'just now',
     agoS: '%ns ago', agoM: '%n min ago', agoH: '%n h ago', agoD: '%n d ago',
     spanS: '%ns', spanM: '%n min', spanH: '%n h',
@@ -210,6 +269,7 @@ const I18N = {
       browser_tabs: 'Tabs', browser_read: 'Read page', browser_click: 'Click', browser_input: 'Type',
       browser_nav: 'Navigate', browser_screenshot: 'Screenshot', browser_eval: 'Run script', browser_wait: 'Wait',
       browser_dialog: 'Dialog', browser_drag: 'Drag', browser_devtools: 'DevTools', browser_download: 'Download',
+      browser_fill: 'Fill form', browser_handoff: 'Hand over to you',
     },
     op: {
       tabs: 'List tabs', open: 'Open tab', close: 'Close tab', activate: 'Switch tab', text: 'Read text', html: 'Read HTML',
@@ -219,6 +279,7 @@ const I18N = {
       cursor: 'Cursor', attach: 'Take control', detach: 'Release', screencast: 'Record', userRelease: 'You released it',
       'cdp:Input.dispatchMouseEvent': 'Mouse', 'cdp:Page.captureScreenshot': 'Screenshot', 'cdp:Page.reload': 'Reload',
       'cdp:Page.navigateToHistoryEntry': 'Back/forward', 'cdp:Network.getResponseBody': 'Response body',
+      clickAndDownload: 'Click & download', handoff: 'Hand over to you', networkIdle: 'Wait for network idle', waitNewTab: 'Wait for new tab', diagnostics: 'Diagnostics',
     },
   },
   ru: {
@@ -248,11 +309,37 @@ const I18N = {
     dshUsed: '%a',
     dshLinked: 'На связи',
     dshWait: 'Ожидание',
+    hostCrashed: 'Сбой',
+    hostDenied: 'Запрещено',
     offTitle: 'Нет связи с DSH',
     offSub: 'Сейчас DSH не может работать с браузером',
-    offExplain: 'Добавьте «Chrome Bridge» на странице «Плагины» в DSH, перезапустите DSH и нажмите ↻ («Переподключить») справа вверху. Не помогло — попросите DSH открыть браузер, и он скажет, чего не хватает.',
+    offStep1: 'В DSH найдите этот пакет на странице «Плагины» и установите',
+    offStep2: 'Перезапустите DSH',
+    offStep3: 'Нажмите ↻ («Переподключить») справа вверху',
+    offMore: 'Не помогло? Попросите DSH открыть браузер — он скажет, чего не хватает.',
+    copyPkg: 'Скопировать',
+    pkgCopied: 'Имя пакета скопировано — вставьте его в поиск на странице «Плагины» в DSH',
+    exitedSub: 'Помощник неожиданно завершился',
+    exitedExplain: 'Перезапустите DSH и нажмите ↻ справа вверху. Не помогло — скопируйте отчёт и отправьте разработчику.',
+    deniedSub: 'Помощник не допускает это расширение',
+    deniedExplain: 'Скорее всего, плагин в DSH устарел: обновите его на странице «Плагины», перезапустите DSH и нажмите ↻ справа вверху.',
     pausedTitle: 'Пауза',
     pausedSub: 'Сейчас DSH не может трогать ваш браузер',
+    pausedCanceledSub: 'Вы нажали «Отмена» на панели отладки Chrome — включена пауза',
+    pausedShortcutSub: 'Вы нажали %k — DSH остановлен',
+    pausedStopSub: 'Вы нажали «Остановить DSH»',
+    pausedPanelSub: 'Выключено на странице настроек DSH',
+    pausedResume: 'Все вкладки отпущены. Чтобы продолжить, включите «Разрешить управлять браузером» ниже.',
+    stopDsh: 'Остановить DSH',
+    stopTip: 'Сразу остановить и отпустить все вкладки',
+    stoppedToast: 'Остановлено: DSH отпустил все вкладки',
+    failedToast: 'Не получилось: %e',
+    handoffTitle: 'Ваш ход',
+    handoffSub: 'DSH ждёт, пока вы закончите на странице',
+    handoffAsk: 'DSH нужно, чтобы вы что-то сделали на странице',
+    handoffDone: 'Готово, вернуть DSH',
+    handedBack: 'Передано обратно, DSH продолжает',
+    handoffExpired: 'Эта передача уже завершена или заменена — проверьте текущее состояние',
     onTitle: 'Подключено',
     onSub: 'Вкладок под управлением: %n',
     idleSub: 'Ожидание, вкладок под управлением нет',
@@ -294,6 +381,7 @@ const I18N = {
     cursorOff: 'Курсор скрыт, DSH продолжает работу',
     windowOn: 'Новые страницы DSH откроются в отдельном окне',
     windowOff: 'Новые страницы DSH откроются фоном в текущем окне',
+    settingFailed: 'Не изменено, переключатель вернулся: %e',
     agoNow: 'только что',
     agoS: '%n сек. назад', agoM: '%n мин. назад', agoH: '%n ч. назад', agoD: '%n дн. назад',
     spanS: '%n сек.', spanM: '%n мин.', spanH: '%n ч.',
@@ -301,6 +389,7 @@ const I18N = {
       browser_tabs: 'Вкладки', browser_read: 'Чтение', browser_click: 'Клик', browser_input: 'Ввод',
       browser_nav: 'Переход', browser_screenshot: 'Скриншот', browser_eval: 'Скрипт', browser_wait: 'Ожидание',
       browser_dialog: 'Диалог', browser_drag: 'Перетаскивание', browser_devtools: 'DevTools', browser_download: 'Загрузка',
+      browser_fill: 'Заполнение формы', browser_handoff: 'Передача вам',
     },
     op: {
       tabs: 'Список вкладок', open: 'Открыть вкладку', close: 'Закрыть вкладку', activate: 'Переключить вкладку', text: 'Текст', html: 'HTML',
@@ -310,6 +399,7 @@ const I18N = {
       cursor: 'Курсор', attach: 'Начало управления', detach: 'Отпустить', screencast: 'Запись', userRelease: 'Вы отпустили',
       'cdp:Input.dispatchMouseEvent': 'Мышь', 'cdp:Page.captureScreenshot': 'Скриншот', 'cdp:Page.reload': 'Обновить',
       'cdp:Page.navigateToHistoryEntry': 'Назад/вперёд', 'cdp:Network.getResponseBody': 'Ответ сервера',
+      clickAndDownload: 'Клик и загрузка', handoff: 'Передача вам', networkIdle: 'Ожидание сети', waitNewTab: 'Ожидание вкладки', diagnostics: 'Диагностика',
     },
   },
 }
@@ -385,18 +475,107 @@ function setClass(el, cls) {
   if (el.className !== cls) el.className = cls
 }
 
+/*
+ * 列表 = 结构 + 跳动的小字。结构（标题、图标、按钮）拼成 html；倒计时、几秒前、次数、耗时这类每秒在变的，
+ * html 里只留带 data-tick-tab / data-tick-sess / data-tick-act 的空壳，值放进 ticks。
+ * 结构没变就只改这些壳的文字和 class：按钮节点一直是同一个，按下到松开之间不会被换掉，点击不丢。
+ */
+const TICK_SEL = '[data-tick-tab],[data-tick-sess],[data-tick-act]'
+const tickKey = (n) => (n.dataset.tickTab != null ? `tab:${n.dataset.tickTab}`
+  : n.dataset.tickSess != null ? `sess:${n.dataset.tickSess}` : `act:${n.dataset.tickAct}`)
+const setTick = (ticks, key, text, cls = '') => ticks.set(key, { text, cls })
+
+function renderList(el, html, ticks) {
+  if (el.__html !== html) {
+    el.__html = html
+    el.innerHTML = html
+    el.__ticks = [...el.querySelectorAll(TICK_SEL)]
+  }
+  for (const n of el.__ticks || []) {
+    const v = ticks.get(tickKey(n))
+    if (!v) continue
+    setText(n, v.text)
+    setClass(n, v.cls)
+  }
+}
+
 // ── 状态卡 ──────────────────────────────────────────────────────────────────
+
+const PKG = 'dsh-chrome-bridge'
+
+/** 包名 + 一键复制：去 DSH「插件」页一粘就搜到 */
+const pkgChip = () => `<span class="pkg"><code>${PKG}</code><button class="chip" type="button" data-act="copyPkg">${ICON.copy}<span>${esc(T('copyPkg'))}</span></button></span>`
+
+/** 没连上：按原因说人话、给下一步（老扩展没有 disconnectReason，当「没装好」处理） */
+function offView(st) {
+  const why = st.disconnectError ? ` title="${esc(st.disconnectError)}"` : ''
+  if (st.disconnectReason === 'hostExited') {
+    return {
+      sub: T('exitedSub'), node: T('hostCrashed'),
+      extra: `<div class="explain"${why}><p>${esc(T('exitedExplain'))}</p>
+        <button class="chip" type="button" data-act="diagnostics">${ICON.copy}<span>${esc(T('copyReport'))}</span></button></div>`,
+    }
+  }
+  if (st.disconnectReason === 'forbidden') {
+    return {
+      sub: T('deniedSub'), node: T('hostDenied'),
+      extra: `<div class="explain"${why}><p>${esc(T('deniedExplain'))}</p>${pkgChip()}</div>`,
+    }
+  }
+  return {
+    sub: T('offSub'), node: T('hostOff'),
+    extra: `<div class="explain"${why}><ol class="steps">
+      <li><span>${esc(T('offStep1'))}</span>${pkgChip()}</li>
+      <li>${esc(T('offStep2'))}</li>
+      <li>${esc(T('offStep3'))}</li>
+    </ol><p>${esc(T('offMore'))}</p></div>`,
+  }
+}
+
+/** 暂停了：说清是怎么停的；不是在弹窗里自己拨的开关，就再提一句怎么恢复 */
+function pausedView(st) {
+  let sub
+  switch (st.pauseReason) {
+    case 'canceled_by_user': sub = T('pausedCanceledSub'); break
+    case 'shortcut': sub = st.shortcut ? T('pausedShortcutSub', { k: st.shortcut }) : T('pausedStopSub'); break
+    case 'popup-stop': sub = T('pausedStopSub'); break
+    case 'panel': sub = T('pausedPanelSub'); break
+    default: sub = T('pausedSub')
+  }
+  const hint = ['canceled_by_user', 'shortcut', 'popup-stop', 'panel'].includes(st.pauseReason)
+  return { sub, extra: hint ? `<p class="explain">${esc(T('pausedResume'))}</p>` : '' }
+}
+
+// 协作：DSH 停下来等人在页面里做一步（登录、验证码……），做完点按钮交回。
+// 按钮上带这次交接的 id：#stExtra 按整段 html 比对（setHTML），id 一换就重画，同一标签页连着两次交接也不会复用旧按钮
+function handoffCard(ho) {
+  const where = ho.title || host(ho.url || '')
+  const hid = esc(ho.id ?? '')
+  return `<div class="handoff">
+    <p class="ho-why">${esc(ho.reason || T('handoffAsk'))}</p>
+    ${where ? `<p class="ho-where" title="${esc(ho.url || '')}">${esc(where)}</p>` : ''}
+    <div class="ho-acts">
+      ${ho.tabId != null ? `<button class="chip" type="button" data-act="focus" data-tab="${esc(ho.tabId)}">${ICON.open}<span>${esc(T('showTab'))}</span></button>` : ''}
+      <button class="cta go" type="button" data-act="handoffDone" data-handoff-id="${hid}">${ICON.check}<span>${esc(T('handoffDone'))}</span></button>
+    </div>
+  </div>`
+}
+
+/** 正在控制标签页时的大红按钮：一点就停、全放开；快捷键标在右边 */
+const stopCta = (st) => `<button class="cta stop" type="button" data-act="emergencyStop" title="${esc(T('stopTip'))}">
+  ${ICON.stop}<span>${esc(T('stopDsh'))}</span>${st.shortcut ? `<kbd>${esc(st.shortcut)}</kbd>` : ''}</button>`
 
 function renderStatus(st) {
   const h = st.host
+  const off = st.connected ? null : offView(st)
   const dshRecent = h && h.lastClientAt && st.now - h.lastClientAt < 10 * 60e3
   const lastDsh = st.sessions.find((s) => s.kind === 'dsh')
 
-  const hostSub = !st.connected ? T('hostOff') : h ? (h.socketOk ? T('hostOk') : T('hostNotReady')) : T('hostLinked')
+  const hostSub = off ? off.node : h ? (h.socketOk ? T('hostOk') : T('hostNotReady')) : T('hostLinked')
   const hostTip = h && h.socketOk && h.startedAt ? T('hostUp', { t: span(st.now - h.startedAt) }) : hostSub
-  const hostCls = !st.connected || (h && !h.socketOk) ? 'off' : 'on'
-  const dshSub = !st.connected ? '—' : lastDsh ? T('dshUsed', { a: ago(lastDsh.last, st.now) }) : dshRecent ? T('dshLinked') : T('dshWait')
-  const dshCls = !st.connected ? 'idle' : lastDsh || dshRecent ? 'on' : 'idle'
+  const hostCls = off || (h && !h.socketOk) ? 'off' : 'on'
+  const dshSub = off ? '—' : lastDsh ? T('dshUsed', { a: ago(lastDsh.last, st.now) }) : dshRecent ? T('dshLinked') : T('dshWait')
+  const dshCls = off ? 'idle' : lastDsh || dshRecent ? 'on' : 'idle'
 
   const node = (id, cls, sub, tip = sub) => {
     const el = $(id)
@@ -406,25 +585,29 @@ function renderStatus(st) {
     small.title = tip
   }
   node('nExt', 'on', T('extReady'), `DSH Bridge v${st.version}`)
-  node('nHost', hostCls, hostSub, hostTip)
+  node('nHost', hostCls, hostSub, off && st.disconnectError ? st.disconnectError : hostTip)
   node('nDsh', dshCls, dshSub)
   setClass($('w1'), `wire ${st.connected ? 'on' : 'off'}`)
   setClass($('w2'), `wire ${hostCls === 'on' && dshCls === 'on' ? 'on' : ''}`)
 
   let mood, icon, title, sub, extra = ''
-  if (!st.connected) {
-    mood = 'bad'; icon = 'bang'; title = T('offTitle'); sub = T('offSub')
-    extra = `<p class="explain">${esc(T('offExplain'))}</p>`
+  if (off) {
+    mood = 'bad'; icon = 'bang'; title = T('offTitle'); sub = off.sub; extra = off.extra
   } else if (st.paused) {
-    mood = 'warn'; icon = 'pause'; title = T('pausedTitle'); sub = T('pausedSub')
+    const p = pausedView(st)
+    mood = 'warn'; icon = 'pause'; title = T('pausedTitle'); sub = p.sub; extra = p.extra
+  } else if (st.handoff) {
+    mood = 'ask'; icon = 'person'; title = T('handoffTitle'); sub = T('handoffSub'); extra = handoffCard(st.handoff)
   } else {
     const n = st.attachedCount
     mood = 'ok'; icon = 'check'; title = T('onTitle'); sub = n ? T('onSub', { n }) : T('idleSub')
+    extra = n ? stopCta(st) : ''
   }
   setClass($('status'), `card hero ${mood}`)
   setHTML($('orb'), ICON[icon])
   setText($('stTitle'), title)
   setText($('stSub'), sub)
+  $('stSub').title = off && st.disconnectError ? String(st.disconnectError) : ''
   setHTML($('stExtra'), extra)
 }
 
@@ -441,15 +624,16 @@ function renderSettings(st) {
 
 // ── 会话 ────────────────────────────────────────────────────────────────────
 
+/** 标签页那行的状态小字（含「N 秒后自动放开」倒计时）：只进 ticks，不进结构 */
 function tabState(t, st) {
-  if (t.dialog) return `<span class="state warn">${esc(T('tabDialog'))}</span>`
-  if (!t.attached) return `<span class="state gone">${esc(T('tabReleased'))}</span>`
-  if (t.busy || st.now - t.lastUsed < 2500) return `<span class="state busy">${esc(T('tabBusy'))}</span>`
+  if (t.dialog) return { text: T('tabDialog'), cls: 'state warn' }
+  if (!t.attached) return { text: T('tabReleased'), cls: 'state gone' }
+  if (t.busy || st.now - t.lastUsed < 2500) return { text: T('tabBusy'), cls: 'state busy' }
   const left = Math.max(0, st.idleMs - (st.now - t.lastUsed))
-  return `<span class="state idle">${esc(left >= 1000 ? T('tabIdle', { t: span(Math.ceil(left / 1000) * 1000) }) : T('tabIdleNow'))}</span>`
+  return { text: left >= 1000 ? T('tabIdle', { t: span(Math.ceil(left / 1000) * 1000) }) : T('tabIdleNow'), cls: 'state idle' }
 }
 
-/** 加载失败过的 favicon：每秒重画时别再试一次（不然会一闪一闪） */
+/** 加载失败过的 favicon：重画时别再试一次（不然会一闪一闪） */
 const badFav = new Set()
 
 function favicon(t) {
@@ -458,13 +642,13 @@ function favicon(t) {
   return `<span class="fav-tile">${inner}</span>`
 }
 
-function tabRow(t, st) {
+function tabRow(t) {
   const where = host(t.url)
   return `<div class="row tab ${t.attached ? '' : 'released'}">
     ${favicon(t)}
     <span class="row-main">
       <span class="row-title" title="${esc(t.title)}">${esc(t.title || t.url || T('untitled'))}</span>
-      <span class="row-sub">${esc(where)}${where ? ' · ' : ''}${tabState(t, st)}</span>
+      <span class="row-sub">${esc(where)}${where ? ' · ' : ''}<span data-tick-tab="${t.id}"></span></span>
     </span>
     <span class="acts">
       <button class="icon-btn" type="button" data-act="focus" data-tab="${t.id}" title="${esc(T('showTab'))}" aria-label="${esc(T('showTab'))}">${ICON.open}</button>
@@ -482,8 +666,14 @@ function who(s) {
   }
 }
 
-const opsText = (s) => `${esc(T('ops', { n: s.ops }))}${s.errors ? ` · <span class="err">${esc(T('fails', { n: s.errors }))}</span>` : ''}`
-const meta = (s, st) => s.kind === 'other' ? esc(T('unknownMeta')) : `${esc(ago(s.last, st.now))} · ${opsText(s)}`
+/** 会话的「几秒前 · N 次操作」「· N 次失败」：只进 ticks */
+function sessTicks(ticks, s, st) {
+  const k = s.key
+  setTick(ticks, `sess:${k}`, `${ago(s.last, st.now)} · ${T('ops', { n: s.ops })}`)
+  setTick(ticks, `sess:${k}!ops`, T('ops', { n: s.ops }))
+  setTick(ticks, `sess:${k}!err`, s.errors ? ` · ${T('fails', { n: s.errors })}` : '', 'err')
+  setTick(ticks, `sess:${k}!ago`, ago(s.last, st.now), 'ago')
+}
 
 /** 半小时没动静、手上也没标签页的会话不占地方 */
 const STALE_MS = 30 * 60e3
@@ -494,13 +684,18 @@ function renderSessions(st) {
     list.unshift({ key: 'orphans', kind: 'other', session: null, pid: null, last: 0, ops: 0, errors: 0, tabs: st.orphans })
   }
   setText($('sessCount'), String(list.length))
+  const ticks = new Map()
   if (!list.length) {
-    setHTML($('sessions'), `<div class="card empty">
+    renderList($('sessions'), `<div class="card empty">
       <span class="tile blue">${ICON.cursor}</span>
       <b>${esc(T('emptyTitle'))}</b>
       <span>${esc(T('emptySub'))}</span>
-    </div>`)
+    </div>`, ticks)
     return
+  }
+  for (const s of list) {
+    sessTicks(ticks, s, st)
+    for (const t of s.tabs) ticks.set(`tab:${t.id}`, tabState(t, st))
   }
   // 手上有标签页的会话各占一张卡；只是最近来过、手上空着的，挤进同一张卡里一行一个
   const busy = list.filter((s) => s.tabs.length)
@@ -508,26 +703,29 @@ function renderSessions(st) {
   const cards = busy.map((s) => {
     const live = s.tabs.filter((t) => t.attached).length
     const w = who(s)
+    const k = esc(s.key)
+    const meta = s.kind === 'other' ? esc(T('unknownMeta')) : `<span data-tick-sess="${k}"></span><span data-tick-sess="${k}!err"></span>`
     return `<div class="card list sess">
       <div class="row sess-head">
         ${w.tile}
-        <span class="row-main"><span class="row-title">${w.name}</span><span class="row-sub">${meta(s, st)}</span></span>
+        <span class="row-main"><span class="row-title">${w.name}</span><span class="row-sub">${meta}</span></span>
         <span class="cap ${live ? 'on' : ''}">${esc(T('tabsN', { n: live }))}</span>
       </div>
-      ${s.tabs.map((t) => tabRow(t, st)).join('')}
+      ${s.tabs.map(tabRow).join('')}
     </div>`
   })
   if (idle.length) {
     cards.push(`<div class="card list sess">${idle.map((s) => {
       const w = who(s)
+      const k = esc(s.key)
       return `<div class="row">
         ${w.tile}
-        <span class="row-main"><span class="row-title">${w.name}</span><span class="row-sub">${opsText(s)} · ${esc(T('noTabs'))}</span></span>
-        <span class="ago">${esc(ago(s.last, st.now))}</span>
+        <span class="row-main"><span class="row-title">${w.name}</span><span class="row-sub"><span data-tick-sess="${k}!ops"></span><span data-tick-sess="${k}!err"></span> · ${esc(T('noTabs'))}</span></span>
+        <span data-tick-sess="${k}!ago"></span>
       </div>`
     }).join('')}</div>`)
   }
-  setHTML($('sessions'), cards.join(''))
+  renderList($('sessions'), cards.join(''), ticks)
 }
 
 // ── 最近动作 ────────────────────────────────────────────────────────────────
@@ -539,23 +737,25 @@ function renderActivity(st) {
   const items = showAllActivity ? all : all.slice(0, 6)
   $('moreAct').hidden = all.length <= 6
   setText($('moreAct'), showAllActivity ? T('collapse') : T('showAll', { n: all.length }))
+  const ticks = new Map()
   if (!all.length) {
-    setHTML($('activity'), `<li class="row act-empty">${esc(T('noActivity'))}</li>`)
+    renderList($('activity'), `<li class="row act-empty">${esc(T('noActivity'))}</li>`, ticks)
     return
   }
-  setHTML($('activity'), items.map((a) => {
+  // 同一次调用会合并成一行、耗时一直在涨：耗时只进 ticks
+  items.forEach((a, i) => setTick(ticks, `act:${i}`, a.key === 'user' ? '' : a.ms >= 1000 ? `${(a.ms / 1000).toFixed(1)}s` : `${a.ms}ms`, 'ms'))
+  renderList($('activity'), items.map((a, i) => {
     const label = a.tool ? D.tool[a.tool] || a.tool : D.op[a.op] || a.op
     const user = a.key === 'user'
-    const ms = a.ms >= 1000 ? `${(a.ms / 1000).toFixed(1)}s` : `${a.ms}ms`
     const sub = [a.title, clock(a.at)].filter(Boolean).map(esc).join(' · ')
     return `<li class="row act ${a.ok ? '' : 'fail'} ${user ? 'user' : ''}" title="${esc([a.hint, a.title, a.error].filter(Boolean).join('\n'))}">
       <span class="mk">${user ? ICON.person : a.ok ? ICON.check : ICON.x}</span>
       <span class="main"><b>${esc(label)}</b> <span class="hint">${esc(a.hint || '')}</span></span>
-      <span class="ms">${user ? '' : ms}</span>
+      <span data-tick-act="${i}"></span>
       <span class="sub">${sub}</span>
       ${a.ok ? '' : `<span class="why">${esc(a.error || T('failed'))}</span>`}
     </li>`
-  }).join(''))
+  }).join(''), ticks)
 }
 
 // ── 主循环 ──────────────────────────────────────────────────────────────────
@@ -572,7 +772,6 @@ function render(st) {
     return
   }
   last = st
-  $('stSub').title = ''
   setText($('ver'), `v${st.version}`)
   renderStatus(st)
   renderSettings(st)
@@ -634,6 +833,38 @@ document.addEventListener('click', async (ev) => {
       render(await ask('releaseAll'))
       toast(T('releasedAll'))
       break
+    case 'emergencyStop': {
+      btn.disabled = true
+      try {
+        let r = await ask('emergencyStop')
+        // 老后台没有 emergencyStop：退回「暂停」（暂停本身也会全部放开）
+        if (!r || r.error) r = await ask('pause', { on: true })
+        render(r)
+        toast(r && !r.error ? T('stoppedToast') : T('failedToast', { e: (r && r.error) || '?' }))
+      } finally {
+        btn.disabled = false
+      }
+      break
+    }
+    case 'handoffDone': {
+      // 只认按钮自己带的 id（画按钮时那次交接），不读 last：轮询刚换了新交接也不会把旧按钮算到新交接头上
+      const id = btn.dataset.handoffId || undefined
+      btn.disabled = true
+      const r = await ask('handoffDone', { id })
+      if (!r || r.error) {
+        btn.disabled = false
+        toast(T('failedToast', { e: (r && r.error) || '?' }))
+        tick()
+        break
+      }
+      render(r)
+      // 后台说没对上（交接已结束或换了新的）：别报成功
+      toast(r.handoffConfirmed !== false ? T('handedBack') : T('handoffExpired'))
+      break
+    }
+    case 'copyPkg':
+      copy(PKG, T('pkgCopied'))
+      break
     case 'fileAccess':
       // 扩展详情页：「允许访问文件网址」就在里面。切换后 Chrome 会重载扩展，这个弹窗也会跟着关掉
       chrome.tabs.create({ url: `chrome://extensions/?id=${chrome.runtime.id}` })
@@ -647,20 +878,29 @@ document.addEventListener('click', async (ev) => {
   }
 })
 
+/** 开关的「后台确认过的」状态：从上一次拿到的 state 里读；还没拿到过就当是点之前的样子 */
+const SWITCHES = {
+  pause: { confirmed: (st) => !st.paused, msg: (on) => ({ on: !on }), ok: (on) => (on ? T('resumedToast') : T('pausedToast')) },
+  cursor: { confirmed: (st) => st.showCursor !== false, msg: (on) => ({ on }), ok: (on) => (on ? T('cursorOn') : T('cursorOff')) },
+  window: { confirmed: (st) => st.ownWindow !== false, msg: (on) => ({ on }), ok: (on) => (on ? T('windowOn') : T('windowOff')) },
+}
+
 document.addEventListener('change', async (ev) => {
   const input = ev.target.closest('input[data-act]')
   if (!input) return
-  if (input.dataset.act === 'pause') {
-    const pause = !input.checked
-    render(await ask('pause', { on: pause }))
-    toast(pause ? T('pausedToast') : T('resumedToast'))
-  } else if (input.dataset.act === 'cursor') {
-    render(await ask('cursor', { on: input.checked }))
-    toast(input.checked ? T('cursorOn') : T('cursorOff'))
-  } else if (input.dataset.act === 'window') {
-    render(await ask('window', { on: input.checked }))
-    toast(input.checked ? T('windowOn') : T('windowOff'))
+  const act = input.dataset.act
+  const sw = SWITCHES[act]
+  if (!sw) return
+  const on = input.checked
+  const res = await ask(act, sw.msg(on))
+  if (!res || res.error) {
+    // 没改成：开关退回后台确认过的状态，不报成功；也不拿这个错误去画「扩展没响应」
+    input.checked = last ? sw.confirmed(last) : !on
+    toast(T('settingFailed', { e: (res && res.error) || '?' }))
+    return
   }
+  render(res)
+  toast(sw.ok(on))
 })
 
 // 列表里 favicon 加载失败就换成小地球（CSP 不让写 onerror，只能在这里接）

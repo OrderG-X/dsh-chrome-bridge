@@ -21,8 +21,9 @@
   </header>
 
   <!-- 文字都在 popup.js 的 I18N 里按 Chrome 的界面语言换；这里的中文只是兜底。
-       状态卡：骨架固定，只改文字和 class —— 每秒整块重画会让呼吸灯、流动线的动画一直从头播 -->
-  <section id="status" class="card hero loading" aria-live="polite">
+       状态卡：骨架固定，只改文字和 class —— 每秒整块重画会让呼吸灯、流动线的动画一直从头播。
+       不挂 aria-live：状态每秒刷新，挂了读屏会一直播；要念的提示走底部的 #toast（role="status"） -->
+  <section id="status" class="card hero loading">
     <div class="hero-row">
       <span class="orb" id="orb"></span>
       <div class="hero-title"><span id="stTitle" data-i18n="checking">正在检查…</span><small id="stSub"></small></div>

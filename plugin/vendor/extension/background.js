@@ -6,7 +6,7 @@
  *
  * 关键点：
  *   - 不用点 Connect，装一次永久可用（service worker 自愈 + alarms 保活）
- *   - 所有点击/输入都走 CDP Input.* → 真实事件（有 userGesture，弹窗不被拦）
+ *   - eval 默认不授予用户激活，页内光标只注入扩展自带的脚本
  *   - 大结果自动分片（native messaging 单条消息有上限）
  */
 
@@ -22,9 +22,9 @@ let retryMs = RECONNECT_MS
 
 /** 已 attach CDP 的 tabId */
 const attached = new Set()
-/** 正在等待 loadEventFired 的 tabId → resolve */
+/** 正在等待 loadEventFired 的 tabId → Set<entry> */
 const loadWaiters = new Map()
-/** 分片接收缓冲：id → string[] */
+/** 分片接收缓冲：id → { parts, received, bytes, at } */
 const inbox = new Map()
 /** SW 日志环（CLI 可读，免得去 chrome://extensions 开控制台） */
 const LOG = []
@@ -53,6 +53,7 @@ const CHOOSER_WAIT_MS = 100
 /** 网络请求环形缓冲（Network 域在 attach 时就 enable 了） */
 const NET = []
 const netPending = new Map()
+const netChanged = new Map()
 const NET_MAX = 400
 
 function log(...args) {
@@ -66,6 +67,44 @@ function log(...args) {
 
 // ── 与原生宿主的连接 ────────────────────────────────────────────────────────
 
+let disconnectReason = null
+let disconnectError = null
+let inboxSweep
+const MAX_INBOX_BYTES = 64 * 1024 * 1024
+
+function sweepInbox() {
+  clearTimeout(inboxSweep)
+  const now = Date.now()
+  for (const [id, entry] of inbox) if (now - entry.at >= 30000) inbox.delete(id)
+  if (inbox.size) {
+    const oldest = Math.min(...[...inbox.values()].map(e => e.at))
+    inboxSweep = setTimeout(sweepInbox, oldest + 30000 - now)
+  }
+}
+
+function receiveChunk({ id, chunk: { seq, total }, data }) {
+  sweepInbox()
+  if (!Number.isInteger(total) || total < 1 || total > 65536 ||
+      !Number.isInteger(seq) || seq < 0 || seq >= total || typeof data !== 'string') return
+  let entry = inbox.get(id)
+  if (!entry && inbox.size >= 64) return
+  if (!entry) entry = { parts: new Array(total), received: 0, bytes: 0, at: Date.now() }
+  if (entry.parts.length !== total || entry.parts[seq] !== undefined) return
+  const bytes = new TextEncoder().encode(data).byteLength
+  if ([...inbox.values()].reduce((sum, e) => sum + e.bytes, bytes) > MAX_INBOX_BYTES) {
+    inbox.delete(id)
+    return
+  }
+  entry.parts[seq] = data
+  entry.received++
+  entry.bytes += bytes
+  if (entry.received === total) {
+    inbox.delete(id)
+    try { handle(JSON.parse(entry.parts.join(''))) } catch (e) { log('重组失败:', String(e)) }
+  } else inbox.set(id, entry)
+  sweepInbox()
+}
+
 function connect() {
   if (port || connecting) return
   connecting = true
@@ -78,16 +117,13 @@ function connect() {
   }
   connecting = false
 
+  const source = port
   port.onMessage.addListener((msg) => {
+    if (port !== source) return
+    disconnectReason = disconnectError = null
     retryMs = RECONNECT_MS   // 宿主回过话才算真连上（connectNative 本身总是「成功」），退避清零
     if (msg && msg.id && msg.chunk) {
-      const buf = inbox.get(msg.id) || []
-      buf[msg.chunk.seq] = msg.data
-      inbox.set(msg.id, buf)
-      if (buf.filter(Boolean).length >= msg.chunk.total) {
-        inbox.delete(msg.id)
-        try { handle(JSON.parse(buf.join(''))) } catch (e) { log('重组失败:', String(e)) }
-      }
+      receiveChunk(msg)
       return
     }
     handle(msg)
@@ -95,13 +131,18 @@ function connect() {
 
   port.onDisconnect.addListener(() => {
     const err = chrome.runtime.lastError
+    if (port !== source) return
+    disconnectError = err?.message || ''
+    disconnectReason = /not found|not registered/i.test(disconnectError) ? 'hostNotFound'
+      : /forbidden|not allowed/i.test(disconnectError) ? 'forbidden'
+      : /exited|closed|terminated/i.test(disconnectError) ? 'hostExited' : 'other'
+    inbox.clear()
+    sweepInbox()
     if (err) log('原生宿主断开:', err.message)
     port = null
     hostInfo = null
-    for (const id of [...attached]) {
-      chrome.debugger.detach({ tabId: id }).catch(() => {})
-    }
-    attached.clear()
+    activeHandoff?.resolve({ done: false, aborted: true })
+    releaseAllTabs().catch(e => log(String(e)))
     updateBadge()
     setTimeout(connect, retryMs)
     retryMs = Math.min(retryMs * 2, RECONNECT_MAX_MS)
@@ -116,7 +157,7 @@ function connect() {
 }
 
 function post(msg) {
-  if (!port) return false
+  if (!port) { log('postMessage 失败: 宿主已断开'); return false }
   try {
     const s = JSON.stringify(msg)
     if (s.length <= CHUNK_CHARS) {
@@ -154,21 +195,75 @@ function friendly(e) {
   return e instanceof Error ? e : new Error(m)
 }
 
+const TAKEOVER_OPS = new Set(['click', 'clickEl', 'clickText', 'type', 'key', 'select', 'hover', 'scroll', 'clickAndDownload'])
+const HANDOFF_LOCKED = new Set([...TAKEOVER_OPS, 'upload', 'focus', 'nav', 'eval', 'cdp', 'dialog'])
+const agentInputUntil = new Map()
+const userTakeover = new Map()
+const QUEUED = new Set([...TAKEOVER_OPS, 'focus', 'upload', 'nav', 'cursor'])
+const OPEN_TRACKED = new Set(['click', 'clickEl', 'clickText', 'key', 'nav'])
+const tabQueues = new Map()
+const tabSessions = new Map()
+function enqueue(id, run) {
+  const previous = tabQueues.get(id) || Promise.resolve()
+  const next = previous.then(run, run)
+  tabQueues.set(id, next)
+  return next.finally(() => { if (tabQueues.get(id) === next) tabQueues.delete(id) })
+}
+
+async function trackOpened(id, run) {
+  const created = []
+  const listener = t => { if (t.openerTabId === id) created.push(t) }
+  chrome.tabs.onCreated.addListener(listener)
+  try {
+    const result = await run()
+    await sleep(80)
+    if (created.length) result.openedTabs = await Promise.all(created.map(async t => {
+      const tab = await chrome.tabs.get(t.id).catch(() => t)
+      return { id: t.id, url: tab.url || tab.pendingUrl || '', title: tab.title || '' }
+    }))
+    return result
+  } finally { chrome.tabs.onCreated.removeListener(listener) }
+}
+
 async function handle(msg) {
   if (!msg) return
   if (msg.hostPong) { hostInfo = { ...msg, at: Date.now() }; return }
   if (!msg.op) return
-  const { id, op, args = {}, client } = msg
+  const { id, op, client } = msg
+  const args = { ...msg.args }
+  const hostBudget = Number.isFinite(msg.timeoutMs) ? Math.max(1000, msg.timeoutMs - 1500) : undefined
+  const requested = Number.isFinite(args.timeoutMs) ? args.timeoutMs : undefined
+  delete args.timeoutMs
+  if (op === 'nav') args.timeoutMs = Math.min(requested ?? 30000, hostBudget ?? 30000)
+  else if (hostBudget !== undefined || requested !== undefined)
+    args.timeoutMs = Math.max(1000, Math.min(600000, requested ?? Infinity, hostBudget ?? Infinity))
   const t0 = Date.now()
   try {
     const fn = OPS[op]
-    if (!fn) throw new Error(`未知操作: ${op}`)
-    await prefsReady   // worker 刚起来时先把「暂停」读出来，别让这段空档漏过去
-    if (!OWN_PAGE_OK.has(op) && (await touchesOwnPage(op, args))) {
-      throw new Error('扩展页面（chrome-extension://，包括 DSH Bridge 自己的弹窗页）不能被自动化操作')
+    if (!Object.hasOwn(OPS, op)) throw new Error(`未知操作: ${op}`)
+    await startupReady
+    const tabId = Number(args.tabId)
+    const rawInput = op === 'cdp' && typeof args.method === 'string' && args.method.startsWith('Input.')
+    const checkHandoff = () => {
+      if (args.tabId != null && activeHandoff?.tabId === tabId &&
+          (HANDOFF_LOCKED.has(op) || (op === 'network' && args.reload)))
+        throw new Error('正在等待用户完成交接，请等用户点「我已完成」后再继续操作')
     }
-    if (paused && !PAUSE_ALLOWED.has(op)) throw new Error(PAUSED_MSG)
-    const result = await fn(args)
+    checkHandoff()
+    const run = async () => {
+      if (!OWN_PAGE_OK.has(op) && await touchesOwnPage(op, args)) throw new Error('扩展页面（chrome-extension://）不能被自动化操作')
+      if (paused && !PAUSE_ALLOWED.has(op)) throw new Error(PAUSED_MSG)
+      checkHandoff()
+      if (args.force === true) userTakeover.delete(tabId)
+      if (TAKEOVER_OPS.has(op) || rawInput) {
+        const user = userTakeover.get(tabId)
+        if (user && Date.now() - user.at <= 12000) throw new Error(`USER_ACTIVE ${user.type}`)
+      }
+      if (args.timeoutMs !== undefined) args.timeoutMs = timeLeft(t0 + args.timeoutMs)
+      if (Number.isInteger(tabId)) tabSessions.set(tabId, clientKey(client))
+      return OPEN_TRACKED.has(op) ? trackOpened(tabId, () => fn(args)) : fn(args)
+    }
+    const result = await (QUEUED.has(op) || rawInput ? enqueue(tabId, run) : run())
     post({ id, ok: true, result })
     track(client, op, args, result, null, Date.now() - t0)
   } catch (e) {
@@ -185,7 +280,9 @@ async function handle(msg) {
 let hostInfo = null
 /** 用户在弹窗里按了暂停：除了这几个，其它操作一律拒绝 */
 let paused = false
-const PAUSE_ALLOWED = new Set(['version', 'reload', 'ping', 'logs', 'detach', 'panel'])
+let pauseReason = null
+let activeHandoff = null
+const PAUSE_ALLOWED = new Set(['version', 'reload', 'ping', 'logs', 'diagnostics', 'detach', 'panel'])
 const PAUSED_MSG = '用户在 DSH Bridge 弹窗里暂停了浏览器控制——请用户点开扩展图标、打开「允许 DSH 控制」后再试'
 
 /** 碰到扩展页面也允许的：只是松手 / 关掉，不往里注入、不发输入 */
@@ -220,18 +317,19 @@ async function touchesOwnPage(op, args) {
 let showCursor = true
 /** 用户关了「在单独窗口里干活」：新开的页回到用户当前窗口（后台标签页，不抢焦点） */
 let ownWindow = true
-const prefsReady = chrome.storage.local.get(['paused', 'showCursor', 'ownWindow']).then((v) => {
+const prefsReady = chrome.storage.local.get(['paused', 'pauseReason', 'showCursor', 'ownWindow']).then((v) => {
   paused = !!(v && v.paused)
+  pauseReason = paused ? v.pauseReason || null : null
   showCursor = !(v && v.showCursor === false)
   ownWindow = !(v && v.ownWindow === false)
   updateBadge()
 }).catch(() => {})
 
 /** 受控标签页里，扩展自己的页面（弹窗被当成网页打开时）不算数 */
-const controlledCount = () => [...attached].filter((id) => !ownTabs.has(id)).length
+const controlledCount = () => attached.size
 
 /** 不算「动作」的内部操作（版本检查、焦点模拟、光标跟随……） */
-const QUIET_OPS = new Set(['version', 'reload', 'ping', 'logs', 'panel'])
+const QUIET_OPS = new Set(['version', 'reload', 'ping', 'logs', 'diagnostics', 'panel'])
 const QUIET_CDP = new Set(['Emulation.setFocusEmulationEnabled', 'Page.getNavigationHistory'])
 
 /** 会话 key → { key, kind, session, pid, first, last, ops, errors, tabs:Set } */
@@ -246,16 +344,9 @@ function clientKey(c) {
   return c.session ? `${kind}:${c.session}` : `${kind}:pid${c.pid || '?'}`
 }
 
-/** 通过 open 打开的扩展自己的页面（弹窗页）：对它们的操作不记账 */
-const ownTabs = new Set()
-
 function track(client, op, args, result, error, ms) {
   if (QUIET_OPS.has(op)) return
-  if (op === 'open' && String(args.url || '').startsWith(`chrome-extension://${chrome.runtime.id}/`)) {
-    if (result && result.tabId != null) ownTabs.add(Number(result.tabId))
-    return
-  }
-  if (args.tabId != null && ownTabs.has(Number(args.tabId))) return
+  if (op === 'open' && isExtUrl(args.url)) return
   // CDP 的原始报错是一段 JSON（{"code":-32000,"message":"…"}），弹窗里只留 message
   if (error && error.trim().startsWith('{')) {
     try { error = JSON.parse(error).message || error } catch {}
@@ -302,7 +393,7 @@ function updateBadge() {
     const n = controlledCount()
     let text = n ? String(n) : ''
     let color = '#4D6BFE'
-    if (paused) { text = '⏸'; color = '#B7791F' } else if (!port) { text = '!'; color = '#E5484D' }
+    if (paused) { text = '⏸'; color = '#B7791F' } else if (activeHandoff) { text = '✋'; color = '#B7791F' } else if (!port) { text = '!'; color = '#E5484D' }
     chrome.action.setBadgeText({ text })
     chrome.action.setBadgeBackgroundColor({ color })
     if (chrome.action.setBadgeTextColor) chrome.action.setBadgeTextColor({ color: '#FFFFFF' })
@@ -319,13 +410,11 @@ async function detachIdle() {
   const now = Date.now()
   for (const tabId of [...attached]) {
     if (now - (lastUsed.get(tabId) || 0) < DETACH_IDLE_MS) continue
+    if (activeHandoff?.tabId === tabId || now - choosers.get(tabId)?.at < CHOOSER_TTL_MS || tabQueues.has(tabId)) continue
     if (inflight.has(tabId)) continue          // 有 CDP 调用在飞（长 evaluate、截图…）
     if (loadWaiters.has(tabId)) continue       // 正在等页面加载完成
 
-    try { await chrome.debugger.detach({ tabId }) } catch {}
-    attached.delete(tabId)
-    lastUsed.delete(tabId)
-    await unmarkTab(tabId)
+    await OPS.detach({ tabId })
   }
 }
 
@@ -341,6 +430,11 @@ const UI_LANG = (() => {
   return l.startsWith('zh') ? 'zh' : l.startsWith('ru') ? 'ru' : 'en'
 })()
 const GROUP_TITLES = { zh: 'DSH 正在操作', en: 'DSH at work', ru: 'DSH работает' }
+const labels = {
+  zh: { click: '点击', type: '输入', hover: '悬停', up: '向上滚动', down: '向下滚动', handoff: '请接管此页面', done: '已完成' },
+  en: { click: 'Click', type: 'Type', hover: 'Hover', up: 'Scroll up', down: 'Scroll down', handoff: 'Your turn', done: 'Done' },
+  ru: { click: 'Нажатие', type: 'Ввод', hover: 'Наведение', up: 'Прокрутка вверх', down: 'Прокрутка вниз', handoff: 'Управление передано вам', done: 'Готово' },
+}[UI_LANG]
 const GROUP_TITLE = GROUP_TITLES[UI_LANG]
 const OUR_GROUP_TITLES = new Set([...Object.values(GROUP_TITLES), 'DSH agent 正在操作'])
 const CURSOR_TAB_TITLE = {
@@ -404,7 +498,7 @@ async function markTab(tabId) {
   tabEpoch.set(id, (tabEpoch.get(id) || 0) + 1)
   updateBadge()
   // 分组 = "这个标签页正在被操作"；标签上的小鼠标只跟页内光标走（markCursor）
-  await ensureGroup(id)
+  await ensureGroup(id, tabSessions.get(id))
 }
 
 /**
@@ -412,27 +506,49 @@ async function markTab(tabId) {
  * 优先复用：内存里记的组 id → 按标题找本窗口现成的组 → 都没有才新建。
  * 用户自己固定的、已经在用户自己分组里的标签页不动：分组会取消固定、把它挪出原来的组，松手时也还原不回去。
  */
-async function ensureGroup(tabId) {
+const groupColors = ['blue', 'cyan', 'purple', 'green', 'orange', 'pink']
+const sessionColors = new Map()
+const groupQueues = new Map()
+const ownedGroupIds = new Set()
+const groupsReady = chrome.storage?.session?.get('ownedGroupIds').then(v => {
+  for (const id of v.ownedGroupIds || []) ownedGroupIds.add(id)
+}).catch(() => {})
+
+async function ensureGroup(tabId, sessionKey = 'cli') {
+  await groupsReady
+  if (!sessionColors.has(sessionKey)) sessionColors.set(sessionKey, sessionKey === 'cli' ? 'blue' : groupColors[sessionColors.size % groupColors.length])
+  const color = sessionColors.get(sessionKey)
   const id = Number(tabId)
   if (groupedTabs.has(id)) return
-  let tab = null
-  try { tab = await chrome.tabs.get(id) } catch {}
+  const tab = await chrome.tabs.get(id).catch(() => null)
   if (!tab || tab.pinned) return
   const wid = tab.windowId
+  const previous = groupQueues.get(wid) || Promise.resolve()
+  const apply = () => groupInWindow(id, wid, sessionKey, color)
+  const current = previous.then(apply, apply)
+  groupQueues.set(wid, current)
+  try { await current }
+  finally { if (groupQueues.get(wid) === current) groupQueues.delete(wid) }
+}
+
+async function groupInWindow(id, wid, sessionKey, color) {
+  const tab = await chrome.tabs.get(id).catch(() => null)
+  if (!tab || tab.pinned || tab.windowId !== wid) return
+  const key = wid + '/' + sessionKey
   if (tab.groupId >= 0) {
     let g = null
     try { g = await chrome.tabGroups.get(tab.groupId) } catch {}
-    if (!g || !OUR_GROUP_TITLES.has(g.title)) return   // 用户自己的组
+    if (!g || (!OUR_GROUP_TITLES.has(g.title) && !ownedGroupIds.has(g.id))) return   // 用户自己的组
     groupedTabs.set(id, tab.groupId)            // 本来就在我们的组里（worker 重启过之类）
-    ourGroup.set(wid, tab.groupId)
+    ourGroup.set(key, tab.groupId)
     return
   }
   const candidates = []
-  if (ourGroup.has(wid)) candidates.push(ourGroup.get(wid))
+  if (ourGroup.has(key)) candidates.push(ourGroup.get(key))
   try {
     // 只找本窗口的：按标题跨窗口复用，会把标签页拽到别的窗口去
     for (const g of await chrome.tabGroups.query({ windowId: wid })) {
-      if (OUR_GROUP_TITLES.has(g.title) && !candidates.includes(g.id)) candidates.push(g.id)
+      if ((ownedGroupIds.has(g.id) || OUR_GROUP_TITLES.has(g.title)) && (g.color || 'blue') === color && !candidates.includes(g.id)) candidates.push(g.id)
     }
   } catch {}
   for (const gid of candidates) {
@@ -440,17 +556,19 @@ async function ensureGroup(tabId) {
       if ((await chrome.tabGroups.get(gid)).windowId !== wid) continue   // 记着的组被拖去了别的窗口
       await chrome.tabs.group({ tabIds: [id], groupId: gid })
       groupedTabs.set(id, gid)
-      ourGroup.set(wid, gid)
-      await chrome.tabGroups.update(gid, { title: GROUP_TITLE, color: 'blue' })
+      ourGroup.set(key, gid)
+      await chrome.tabGroups.update(gid, { title: GROUP_TITLE, color })
       return
     } catch {}
   }
   try {
     // 新建的组一定要指明在它自己的窗口：不写的话 Chrome 建在「当前窗口」，会把别的窗口里的标签页（比如干活窗口里的）拽过来
     const gid = await chrome.tabs.group({ tabIds: [id], createProperties: { windowId: wid } })
+    ownedGroupIds.add(gid)
+    await chrome.storage?.session?.set({ ownedGroupIds: [...ownedGroupIds] }).catch(e => log(String(e)))
     groupedTabs.set(id, gid)
-    ourGroup.set(wid, gid)
-    await chrome.tabGroups.update(gid, { title: GROUP_TITLE, color: 'blue' })
+    ourGroup.set(key, gid)
+    await chrome.tabGroups.update(gid, { title: GROUP_TITLE, color })
   } catch (e) {
     console.log('[dsh-bridge] 分组失败（不影响干活）:', String(e && e.message || e))
   }
@@ -482,19 +600,23 @@ async function unmarkTab(tabId) {
  */
 async function reconcileGroups() {
   try {
-    const groups = (await chrome.tabGroups.query({})).filter((g) => OUR_GROUP_TITLES.has(g.title))
-    if (!groups.length) return
-    let attachedIds = new Set()
-    try {
-      const targets = await chrome.debugger.getTargets()
-      attachedIds = new Set(targets.filter(t => t.attached && t.tabId != null).map(t => t.tabId))
-    } catch {}
+    await groupsReady
+    const targets = await chrome.debugger.getTargets()
+    const attachedIds = new Set(targets.filter(t => t.attached && t.tabId != null && !isExtUrl(t.url)).map(t => t.tabId))
+    for (const id of attachedIds) {
+      try { await chrome.debugger.sendCommand?.({ tabId: id }, 'Page.getLayoutMetrics', {}) }
+      catch { attachedIds.delete(id); continue }
+      attached.add(id)
+      lastUsed.set(id, Date.now())
+      await installInputListener(id)
+    }
+    updateBadge()
+    const groups = (await chrome.tabGroups.query({})).filter(g => ownedGroupIds.has(g.id) || OUR_GROUP_TITLES.has(g.title))
     for (const g of groups) {
       const tabs = await chrome.tabs.query({ groupId: g.id })
       for (const t of tabs) {
         if (attachedIds.has(t.id)) {
           groupedTabs.set(t.id, g.id)
-          if (t.windowId != null) ourGroup.set(t.windowId, g.id)
         } else if (!attached.has(t.id)) {   // 重新确认一次：启动瞬间并发进来的 op 别被误拆
           groupedTabs.set(t.id, g.id)       // 先认领，unmarkTab 才会真的去拆
           await unmarkTab(t.id)
@@ -597,25 +719,45 @@ async function openInAgentWindowNow(url) {
   return rememberAgentTab(w.tabs[0])
 }
 
+const ensureInflight = new Map()
 async function ensure(tabId) {
-  if (paused) throw new Error(PAUSED_MSG)   // 暂停中不再接管任何标签页（进行中的操作也不会重新 attach）
-  lastUsed.set(Number(tabId), Date.now())
-  if (!attached.has(tabId)) {
-    try {
-      await chrome.debugger.attach({ tabId: Number(tabId) }, CDP_VERSION)
-    } catch (e) {
-      if (!String(e && e.message || e).includes('Already attached')) throw e
-    }
-    attached.add(Number(tabId))
-    // Runtime.enable 会把接上之前的 console 和 JS 报错补发一遍（V8 自己存着），Log.enable 同理补发浏览器日志
-    for (const d of ['Page', 'DOM', 'Runtime', 'Network', 'Log']) {
-      try { await chrome.debugger.sendCommand({ tabId: Number(tabId) }, d + '.enable', {}) } catch {}
-    }
-    // 后台标签页 / 被挡住的窗口里页面是 hidden，不开焦点模拟的话 CDP 鼠标键盘事件会被直接丢掉
-    try { await chrome.debugger.sendCommand({ tabId: Number(tabId) }, 'Emulation.setFocusEmulationEnabled', { enabled: true }) } catch {}
-    await markTab(tabId)
+  const id = Number(tabId)
+  if (paused) throw new Error(PAUSED_MSG)
+  lastUsed.set(id, Date.now())
+  if (ensureInflight.has(id)) return ensureInflight.get(id)
+  if (attached.has(id)) return id
+  const check = () => {
+    if (paused || ensureInflight.get(id) !== job) throw new Error(paused ? PAUSED_MSG : '调试器已断开')
   }
-  return Number(tabId)
+  const job = Promise.resolve().then(async () => {
+    check()
+    try { await chrome.debugger.attach({ tabId: id }, CDP_VERSION) }
+    catch (e) { if (!String(e.message || e).includes('Already attached')) throw e }
+    try {
+      for (const d of ['Page', 'DOM', 'Runtime', 'Network', 'Log']) {
+        check()
+        await chrome.debugger.sendCommand({ tabId: id }, d + '.enable', {})
+      }
+      check()
+      await chrome.debugger.sendCommand({ tabId: id }, 'Emulation.setFocusEmulationEnabled', { enabled: true })
+      check()
+      attached.add(id)
+      await installInputListener(id)
+      check()
+      await markTab(id)
+      check()
+      return id
+    } catch (e) {
+      if (ensureInflight.get(id) === job || (!ensureInflight.has(id) && !attached.has(id))) {
+        attached.delete(id)
+        await chrome.debugger.detach({ tabId: id }).catch(() => {})
+        if (!attached.has(id)) await unmarkTab(id)
+      }
+      throw e
+    }
+  }).finally(() => { if (ensureInflight.get(id) === job) ensureInflight.delete(id) })
+  ensureInflight.set(id, job)
+  return job
 }
 
 /**
@@ -668,7 +810,7 @@ async function chooserFor(tabId, token) {
   return { id: c.id, mode: c.mode }
 }
 
-/** 等 Page.fileChooserOpened 的：tabId → resolve */
+/** 等 Page.fileChooserOpened 的：tabId → Set<entry> */
 const chooserWaiters = new Map()
 
 /**
@@ -818,16 +960,22 @@ async function send(tabId, method, params, timeoutMs = CDP_TIMEOUT_MS[method] ||
   if (paused) throw new Error(PAUSED_MSG)
   // 必修：以前只有 evaluate 之前才 ensure，key/hover/scroll/dialog 这些直接 send 的 op
   // 在空闲松手后永远失败。统一在这里 ensure：既能自动重连，也顺带刷新 lastUsed。
-  await ensure(id)
+  const deadline = Date.now() + timeoutMs
+  await within(ensure(id), timeoutMs, '等待调试器超时')
+  timeoutMs = timeLeft(deadline)
+  if (paused) throw new Error(PAUSED_MSG)
   inflight.set(id, (inflight.get(id) || 0) + 1)
-  const p = chrome.debugger.sendCommand({ tabId: id }, method, params || {})
+  let timer
   try {
+    if (method.startsWith('Input.')) beginAgentInput(id)
+    const p = chrome.debugger.sendCommand({ tabId: id }, method, params || {})
     // 兜底：任何 CDP 命令都不该把 op 挂死（历史上 mouseWheel 就不回包）
     return await Promise.race([
       p,
-      new Promise((_, rej) => setTimeout(() => rej(new Error(`CDP ${method} ${Math.round(timeoutMs / 1000)} 秒没回应`)), timeoutMs)),
+      new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`CDP ${method} ${Math.round(timeoutMs / 1000)} 秒没回应`)), timeoutMs) }),
     ])
   } finally {
+    clearTimeout(timer)
     const n = (inflight.get(id) || 1) - 1
     if (n <= 0) inflight.delete(id); else inflight.set(id, n)
   }
@@ -842,13 +990,16 @@ async function sendNoReply(tabId, method, params, graceMs = 1500) {
   const id = Number(tabId)
   if (paused) throw new Error(PAUSED_MSG)
   await ensure(id)
+  if (paused) throw new Error(PAUSED_MSG)
   inflight.set(id, (inflight.get(id) || 0) + 1)
+  let timer
   try {
     await Promise.race([
       chrome.debugger.sendCommand({ tabId: id }, method, params || {}).catch(() => {}),
-      new Promise((res) => setTimeout(res, graceMs)),
+      new Promise((res) => { timer = setTimeout(res, graceMs) }),
     ])
   } finally {
+    clearTimeout(timer)
     const n = (inflight.get(id) || 1) - 1
     if (n <= 0) inflight.delete(id); else inflight.set(id, n)
   }
@@ -856,16 +1007,17 @@ async function sendNoReply(tabId, method, params, graceMs = 1500) {
 
 /** 等页面加载的标签页关掉了 / 调试器断开了：立刻让 nav 失败，别白等到超时、还报「已到」 */
 function failLoadWaiter(tabId, why) {
-  const w = loadWaiters.get(tabId)
-  if (!w) return
-  loadWaiters.delete(tabId)
-  clearTimeout(w.timer)
-  w.reject(new Error(why))
+  for (const entry of loadWaiters.get(tabId) || []) entry.finish(new Error(why))
 }
 
 chrome.debugger.onDetach.addListener((src, reason) => {
   if (src && src.tabId != null) {
     failLoadWaiter(src.tabId, reason === 'target_closed' ? '标签页在加载中被关掉了' : '等页面加载时调试器被断开了（多半是点掉了 Chrome 的调试提示条）')
+    ensureInflight.delete(src.tabId)
+    if (activeDownload?.tabId === src.tabId) activeDownload.interrupt()
+    clearPending(src.tabId)
+    dialogs.delete(src.tabId)
+    if (reason === 'canceled_by_user') prefsReady.then(() => setPaused(true, 'canceled_by_user')).catch(e => log(String(e)))
     attached.delete(src.tabId)
     lastUsed.delete(src.tabId)
     chooserArmed.delete(src.tabId)   // 拦截跟着调试会话没了；拦下的那个框（choosers）不用删，节点 id 换会话照样认
@@ -875,10 +1027,10 @@ chrome.debugger.onDetach.addListener((src, reason) => {
 
 chrome.debugger.onEvent.addListener((src, method, params) => {
   if (method === 'Page.loadEventFired') {
+    refreshControls(src.tabId)
     cursorReady.delete(src.tabId)
     markCursor(src.tabId, false).catch(() => {})   // 导航后页内光标没了，标签上的小鼠标跟着灭
-    const w = loadWaiters.get(src.tabId)
-    if (w) { loadWaiters.delete(src.tabId); clearTimeout(w.timer); w.resolve() }
+    for (const entry of loadWaiters.get(src.tabId) || []) entry.finish(true)
   }
   if (method === 'Page.javascriptDialogOpening') {
     dialogs.set(src.tabId, { type: params.type, message: params.message, at: Date.now() })
@@ -900,6 +1052,8 @@ chrome.debugger.onEvent.addListener((src, method, params) => {
     const w = chooserWaiters.get(src.tabId)
     if (w) w()
   }
+  if (method === 'Page.frameNavigated' && params.frame?.parentId && attached.has(src.tabId))
+    void installInputListener(src.tabId)
   if (method === 'Page.frameNavigated' && params.frame && !params.frame.parentId) {
     dropChooser(src.tabId)   // 换页了，原来那个文件框也没了
     chooserSkip.delete(src.tabId)
@@ -910,23 +1064,30 @@ chrome.debugger.onEvent.addListener((src, method, params) => {
       const oldest = netPending.keys().next().value
       netPending.delete(oldest)
     }
-    netPending.set(params.requestId, {
+    if (!['WebSocket', 'EventSource'].includes(params.type)) netChanged.set(src.tabId, Date.now())
+    netPending.set(src.tabId + '/' + params.requestId, {
       id: params.requestId, tabId: src.tabId, method: params.request.method, url: params.request.url,
-      type: params.type, at: Date.now(),
+      type: params.type, at: Date.now(), remoteIP: params.redirectResponse?.remoteIPAddress || '',
     })
   }
   if (method === 'Network.responseReceived') {
-    const p = netPending.get(params.requestId)
-    if (p) { p.status = params.response.status; p.mime = params.response.mimeType }
+    const p = netPending.get(src.tabId + '/' + params.requestId)
+    if (p) {
+      p.status = params.response.status
+      p.mime = params.response.mimeType
+      p.type = params.type || p.type
+      if (params.response?.remoteIPAddress) p.remoteIP = params.response.remoteIPAddress
+    }
   }
   if (method === 'Network.loadingFinished' || method === 'Network.loadingFailed') {
-    const p = netPending.get(params.requestId)
+    const p = netPending.get(src.tabId + '/' + params.requestId)
     if (p) {
       p.ms = Date.now() - p.at
       if (method === 'Network.loadingFailed') p.failed = params.errorText
       NET.push(p)
       if (NET.length > NET_MAX) NET.shift()
-      netPending.delete(params.requestId)
+      netPending.delete(src.tabId + '/' + params.requestId)
+      if (!['WebSocket', 'EventSource'].includes(p.type)) netChanged.set(src.tabId, Date.now())
     }
   }
   if (method === 'Runtime.consoleAPICalled') {
@@ -957,6 +1118,13 @@ chrome.debugger.onEvent.addListener((src, method, params) => {
 })
 
 /** console 参数 → 一段字。对象/数组用 V8 带的预览拼成 {a: 1, b: "x"}，不然只看得到 "Object"。 */
+function clearPending(tabId) {
+  userTakeover.delete(tabId)
+  agentInputUntil.delete(tabId)
+  for (const [key, req] of netPending) if (req.tabId === tabId) netPending.delete(key)
+  netChanged.delete(tabId)
+}
+
 function fmtArg(a) {
   if (a.value !== undefined) return typeof a.value === 'string' ? a.value : JSON.stringify(a.value)
   if (a.unserializableValue) return a.unserializableValue
@@ -1013,16 +1181,15 @@ function pushConsole(item) {
 
 /**
  * 注入表达式并取值（有异常就抛，别把 undefined 当成功）。
- * userGesture 只给要它的（模型自己的 eval）：读页面、找元素、画光标都不带，不白送页面一次「用户激活」。
+ * userGesture 仅在调用方显式要求时启用：读页面、找元素、画光标都不带，不白送页面一次「用户激活」。
  */
-async function evaluate(tabId, expression, userGesture = false) {
-  await ensure(tabId)
+async function evaluate(tabId, expression, userGesture = false, timeoutMs) {
   const r = await send(tabId, 'Runtime.evaluate', {
     expression,
     returnByValue: true,
     awaitPromise: true,
     userGesture: !!userGesture,
-  })
+  }, timeoutMs)
   if (r.exceptionDetails) {
     const d = r.exceptionDetails
     throw new Error((d.exception && (d.exception.description || d.exception.value)) || d.text || '页面 JS 抛异常')
@@ -1040,6 +1207,19 @@ const __dsh_visible = (el) => {
   if (st.visibility === 'hidden' || st.display === 'none' || Number(st.opacity) === 0) return false;
   return true;
 };
+const __dsh_cover = (el, x, y) => {
+  const hit = document.elementFromPoint(x, y);
+  const inside = (node, ancestor) => {
+    while (node) {
+      if (ancestor.contains(node)) return true;
+      node = node.getRootNode().host;
+    }
+    return false;
+  };
+  if (!hit || inside(hit, el) || inside(el, hit)) return {};
+  return { occluded: { tag: hit.tagName.toLowerCase(), text: __dsh_norm(hit.innerText).slice(0, 80),
+    id: hit.id, className: hit.getAttribute('class') || '' } };
+};
 const __dsh_point = (el) => {
   el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
   return new Promise((res) => {
@@ -1048,10 +1228,10 @@ const __dsh_point = (el) => {
       if (done) return;
       done = true;
       const r = el.getBoundingClientRect();
-      res({ x: r.left + r.width / 2, y: r.top + r.height / 2,
+      res({ ...__dsh_cover(el, r.left + r.width / 2, r.top + r.height / 2), x: r.left + r.width / 2, y: r.top + r.height / 2,
             tag: el.tagName.toLowerCase(),
             // 输入框没 innerText，退到 aria-label / placeholder；密码框的 value 绝不拿出来（会上名牌、进工具结果）
-            text: __dsh_norm(el.innerText || (el.type === 'password' ? '' : el.value) || el.getAttribute('aria-label') ||
+            text: __dsh_norm(el.innerText || (['button', 'submit', 'reset'].includes(el.type) ? el.value : '') || el.getAttribute('aria-label') ||
               el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || '').slice(0, 80) });
     };
     // 后台标签页里 Chrome 会暂停 requestAnimationFrame —— 只等 rAF 的话这个 Promise
@@ -1063,8 +1243,8 @@ const __dsh_point = (el) => {
 };
 `
 
-async function pointOf(tabId, finderJs) {
-  const pt = await evaluate(tabId, `(async () => { ${POINT_HELPER} ${finderJs} })()`)
+async function pointOf(tabId, finderJs, deadline) {
+  const pt = await evaluate(tabId, `(async () => { ${POINT_HELPER} ${finderJs} })()`, false, deadline && timeLeft(deadline))
   if (!pt) throw new Error('没找到目标元素（可能不可见或文字不匹配）')
   return pt
 }
@@ -1074,11 +1254,11 @@ const cursorReady = new Set()
 const cursorPos = new Map()
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-async function injectCursor(tabId, script) {
-  if (!script || !showCursor) return false
+async function injectCursor(tabId) {
+  if (paused || !showCursor) return false
   const id = Number(tabId)
   if (!cursorReady.has(id)) {
-    await evaluate(tabId, script)
+    await chrome.scripting.executeScript({ target: { tabId: id }, world: 'MAIN', files: ['in-page-cursor.js'] })
     const p = cursorPos.get(id)
     if (p) await evaluate(tabId, `window.__dshCursor.pos() || window.__dshCursor.place(${p.x}, ${p.y})`).catch(() => {})
     cursorReady.add(id)
@@ -1090,31 +1270,31 @@ async function injectCursor(tabId, script) {
 
 /**
  * 调页内光标。cursorReady 可能已经过期（页面刚跳走、loadEventFired 还没到；或者页面里还是旧版光标），
- * 所以表达式里先探一下 v3 光标在不在，不在就重注一次再来。光标装不上返回 undefined。
+ * 所以表达式里先探一下 v4 以上光标在不在，不在就重注一次再来。光标装不上返回 undefined。
  */
-async function cursorDo(tabId, script, expr) {
+async function cursorDo(tabId, expr, deadline) {
   const id = Number(tabId)
   const NONE = '__dsh_no_cursor__'
-  const probe = `((window.__dshCursor && window.__dshCursor.version >= 3) ? (${expr}) : ${JSON.stringify(NONE)})`
-  if (!cursorReady.has(id) && !(await injectCursor(tabId, script))) return undefined
-  let r = await evaluate(tabId, probe)
+  const probe = `((window.__dshCursor && window.__dshCursor.version >= 4) ? (${expr}) : ${JSON.stringify(NONE)})`
+  if (!cursorReady.has(id) && !(await injectCursor(tabId))) return undefined
+  let r = await evaluate(tabId, probe, false, deadline && timeLeft(deadline))
   if (r === NONE) {
     cursorReady.delete(id)
-    if (!(await injectCursor(tabId, script))) return undefined
-    r = await evaluate(tabId, probe)
+    if (!(await injectCursor(tabId))) return undefined
+    r = await evaluate(tabId, probe, false, deadline && timeLeft(deadline))
   }
   return r === NONE ? undefined : r
 }
 
 /** 光标滑到 (x, y)，可顺带亮出名牌文字。返回滑行时长 ms；光标装不上返回 null（不影响真实操作）。 */
-async function cursorMove(tabId, script, x, y, opts = {}) {
+async function cursorMove(tabId, x, y, opts = {}) {
   const px = Math.round(Number(x))
   const py = Math.round(Number(y))
   const mo = { straight: !!opts.straight }
   if (opts.duration != null) mo.duration = Math.max(0, Math.round(Number(opts.duration)))
   const say = opts.label ? `c.label(${JSON.stringify(String(opts.label).slice(0, 80))});` : ''
   try {
-    const d = await cursorDo(tabId, script, `(() => { const c = window.__dshCursor; ${say} return c.move(${px}, ${py}, ${JSON.stringify(mo)}) })()`)
+    const d = await cursorDo(tabId, `(() => { const c = window.__dshCursor; ${say} return c.move(${px}, ${py}, ${JSON.stringify(mo)}) })()`, opts.deadline)
     if (d === undefined) return null
     cursorPos.set(Number(tabId), { x: px, y: py })
     return Number(d) || 0
@@ -1122,9 +1302,9 @@ async function cursorMove(tabId, script, x, y, opts = {}) {
 }
 
 /** 光标的其它表情（click / down / up / label / scroll）：只在光标已经在页面里时做，出错不管 */
-async function cursorFx(tabId, expr) {
+async function cursorFx(tabId, expr, deadline) {
   if (!cursorReady.has(Number(tabId))) return undefined
-  try { return await cursorDo(tabId, '', expr) } catch { return undefined }
+  try { return await cursorDo(tabId, expr, deadline) } catch { return undefined }
 }
 
 /** 等光标飞到位：人眼先看到"要点这儿"，再发真实事件 */
@@ -1151,27 +1331,99 @@ async function markCursor(tabId, on) {
   await setTabFavicon(id, on)
 }
 
+async function installInputListener(tabId) {
+  try {
+    await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, world: 'ISOLATED', injectImmediately: true, func: () => {
+      if (globalThis.__dshInputInstalled) return
+      globalThis.__dshInputInstalled = true
+      let last = -Infinity
+      const onInput = ev => {
+        if (ev.isTrusted !== true || performance.now() - last < 200) return
+        last = performance.now()
+        chrome.runtime.sendMessage({ bridgeEvent: 'userInput', type: ev.type }).catch(() => {})
+      }
+      for (const type of ['pointerdown', 'keydown']) window.addEventListener(type, onInput, { capture: true, passive: true })
+    } })
+  } catch (e) { log('无法监听页内输入:', String(e)) }
+}
+
+async function mountHandoff({ tabId, id, reason }) {
+  try {
+    await chrome.scripting.executeScript({ target: { tabId }, world: 'ISOLATED', injectImmediately: true,
+      args: [{ id, reason, title: labels.handoff, doneLabel: labels.done }],
+      func: ({ id, reason, title, doneLabel }) => {
+        const prev = globalThis.__dshHandoff
+        if (prev?.id === id && prev.host.isConnected) return
+        prev?.host.remove()
+        const host = document.createElement('div')
+        host.id = 'dsh-handoff'
+        host.setAttribute('popover', 'manual')
+        host.style.cssText = 'position:fixed;inset:12px 0 auto;margin:0 auto;width:max-content;max-width:94vw;padding:0;border:0;background:transparent;pointer-events:none;z-index:2147483647;color-scheme:light dark'
+        const root = host.attachShadow({ mode: 'closed' })
+        const bar = document.createElement('div')
+        bar.style.cssText = 'pointer-events:auto;display:flex;align-items:center;gap:12px;padding:12px 16px;border:1px solid GrayText;border-radius:12px;background:Canvas;color:CanvasText;font:14px/1.4 system-ui'
+        const label = document.createElement('span')
+        label.textContent = reason ? title + ' · ' + reason : title
+        const button = document.createElement('button')
+        button.textContent = doneLabel
+        button.addEventListener('click', ev => {
+          if (!ev.isTrusted) return
+          ev.stopPropagation()
+          host.remove()
+          chrome.runtime.sendMessage({ bridgeEvent: 'handoffDone', id }).catch(() => {})
+        })
+        bar.append(label, button)
+        root.append(bar)
+        document.documentElement.append(host)
+        globalThis.__dshHandoff = { id, host }
+        host.showPopover?.()
+      },
+    })
+  } catch (e) { log('页内交接提示不可用:', String(e)) }
+}
+
+function refreshControls(tabId) {
+  if (attached.has(tabId)) void installInputListener(tabId)
+  if (activeHandoff?.tabId === tabId && !activeHandoff.settled) void mountHandoff(activeHandoff)
+}
+
+function beginAgentInput(tabId, ms = 1500) { agentInputUntil.set(Number(tabId), Date.now() + ms) }
+function endAgentInput(tabId, graceMs = 150) {
+  if (attached.has(Number(tabId))) agentInputUntil.set(Number(tabId), Date.now() + graceMs)
+  else agentInputUntil.delete(Number(tabId))
+}
+async function agentInput(tabId, action) {
+  beginAgentInput(tabId)
+  try { return await action() }
+  finally { endAgentInput(tabId) }
+}
+
 async function clickPoint(tabId, x, y, opts = {}) {
   const n = Number(opts.clickCount || 1)
   const button = opts.button || 'left'
+  const budget = () => opts.deadline && timeLeft(opts.deadline)
   const base = { x: Math.round(x), y: Math.round(y), button, clickCount: n }
 
   // 先让光标飞过去，人眼看得见，再发真实点击
-  if (opts.cursor && opts.cursor.script) {
-    const d = await cursorMove(tabId, opts.cursor.script, base.x, base.y, { label: opts.cursor.label })
+  if (opts.cursor && showCursor) {
+    const d = await cursorMove(tabId, base.x, base.y, { label: opts.cursor.label, deadline: opts.deadline })
     if (d !== null) {
-      await settle(d)
-      await cursorFx(tabId, `(window.__dshCursor.click(${base.x}, ${base.y}, ${n}), 1)`)
+      await (opts.deadline ? within(settle(d), budget(), '等待光标超时') : settle(d))
+      await cursorFx(tabId, `(window.__dshCursor.click(${base.x}, ${base.y}, ${n}), 1)`, opts.deadline)
     }
   }
 
-  await send(tabId, 'Input.dispatchMouseEvent', { ...base, type: 'mouseMoved', buttons: 0 })
-  await new Promise(r => setTimeout(r, 12))
-  return withChooser(tabId, opts.chooser, async () => {
-    await send(tabId, 'Input.dispatchMouseEvent', { ...base, type: 'mousePressed', buttons: 1 })
-    await new Promise(r => setTimeout(r, 24))
-    await send(tabId, 'Input.dispatchMouseEvent', { ...base, type: 'mouseReleased', buttons: 0 })
-    return { x: base.x, y: base.y, button }
+  return agentInput(tabId, async () => {
+    if (typeof opts.check === 'function') opts.check()
+    await send(tabId, 'Input.dispatchMouseEvent', { ...base, type: 'mouseMoved', buttons: 0 }, budget())
+    await new Promise(r => setTimeout(r, 12))
+    return withChooser(tabId, opts.chooser, async () => {
+      if (typeof opts.check === 'function') opts.check()
+      await send(tabId, 'Input.dispatchMouseEvent', { ...base, type: 'mousePressed', buttons: ({ left: 1, right: 2, middle: 4, back: 8, forward: 16 })[button] || 1 }, budget())
+      await new Promise(r => setTimeout(r, 24))
+      await send(tabId, 'Input.dispatchMouseEvent', { ...base, type: 'mouseReleased', buttons: 0 }, opts.deadline ? Math.max(1, opts.deadline - Date.now()) : undefined)
+      return { x: base.x, y: base.y, button }
+    })
   })
 }
 
@@ -1210,18 +1462,428 @@ async function pressKey(tabId, spec) {
   }
   const suppressText = modifiers !== 0 || !text
   const base = { key, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode, modifiers }
-  await send(tabId, 'Input.dispatchKeyEvent', {
-    ...base, type: suppressText ? 'rawKeyDown' : 'keyDown',
-    ...(suppressText ? {} : { text, unmodifiedText: text }),
+  return agentInput(tabId, async () => {
+    await send(tabId, 'Input.dispatchKeyEvent', {
+      ...base, type: suppressText ? 'rawKeyDown' : 'keyDown',
+      ...(suppressText ? {} : { text, unmodifiedText: text }),
+    })
+    await new Promise(r => setTimeout(r, 12))
+    await send(tabId, 'Input.dispatchKeyEvent', { ...base, type: 'keyUp' })
+    return { key: spec, modifiers }
   })
-  await new Promise(r => setTimeout(r, 12))
-  await send(tabId, 'Input.dispatchKeyEvent', { ...base, type: 'keyUp' })
-  return { key: spec, modifiers }
 }
 
 // ── 操作表 ──────────────────────────────────────────────────────────────────
 
+const CDP_METHODS = new Set([
+  'Page.captureScreenshot', 'Page.getLayoutMetrics', 'Page.getNavigationHistory', 'Page.navigateToHistoryEntry',
+  'Page.reload', 'Page.navigate', 'Page.getFrameTree', 'Page.handleJavaScriptDialog', 'Page.setInterceptFileChooserDialog',
+  'Page.startScreencast', 'Page.stopScreencast', 'Page.screencastFrameAck', 'Page.bringToFront', 'Page.printToPDF',
+  'Runtime.evaluate', 'Runtime.callFunctionOn', 'Runtime.releaseObjectGroup', 'Runtime.getProperties',
+  'Network.getResponseBody', 'Network.getCookies',
+])
+function checkCdp(method, params) {
+  const domain = /^(Input|Emulation|DOM|Accessibility|CSS|Overlay|Log)\.[A-Za-z]+$/
+  if (typeof method !== 'string' || method === 'DOM.setFileInputFiles' || (!domain.test(method) && !CDP_METHODS.has(method)))
+    throw new Error(`CDP 方法不在允许列表内: ${method}`)
+  if (method === 'Network.getCookies' && (!Array.isArray(params?.urls) || !params.urls.length ||
+    !params.urls.every(url => { try { return ['http:', 'https:'].includes(new URL(url).protocol) && typeof url === 'string' } catch { return false } })))
+    throw new Error('Network.getCookies 需要明确指定 http/https urls')
+}
+
+// URL canonicalizes IPv4 aliases and bracketed IPv6 literals before this check.
+function localHostname(hostname) {
+  let host = String(hostname || '').trim().toLowerCase().replace(/\.$/, '')
+  if (!host) return true
+  if (host.includes(':') && !host.startsWith('[')) host = `[${host}]`
+  if (host.startsWith('[')) {
+    const inner = host.slice(1, -1)
+    const mapped4 = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(inner)
+    if (mapped4) return localHostname(mapped4[1])
+    const mappedHex = /^::ffff:([0-9a-f]+):([0-9a-f]+)$/.exec(inner)
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16), lo = parseInt(mappedHex[2], 16)
+      return localHostname(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`)
+    }
+    return !/^[23][0-9a-f]{3}:/.test(inner) || /^(2002:|2001:0*:)/.test(inner)
+  }
+  if (host === '168.63.129.16') return true
+  if (!host.includes('.') || /(?:^|\.)(?:localhost|local|internal|lan|home\.arpa|nip\.io|sslip\.io|xip\.io|localtest\.me|lvh\.me|vcap\.me)$/.test(host)) return true
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(host)) return false
+  const [a, b] = host.split('.').map(Number)
+  return a === 0 || a === 10 || a === 127 || a >= 224 || (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127)
+}
+
+function checkPath(path, allowHidden = false) {
+  if (typeof path !== 'string' || path.includes('\0') || path.split(/[\\/]/).some(s => allowHidden ? s === '.' || s === '..' : s.startsWith('.')) ||
+      !(/^(?:\/|[a-z]:[\\/]|\\\\[^\\])/i.test(path))) throw new Error('路径无效：需要绝对路径，禁止不安全路径段和空字节')
+}
+
+function timeLeft(deadline) {
+  const remaining = deadline - Date.now()
+  if (remaining <= 0) throw new Error('操作超时')
+  return remaining
+}
+
+let activeDownload = null
+async function within(promise, ms, message) {
+  let timer
+  try {
+    return await Promise.race([promise, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(message)), Math.max(0, ms))
+    })])
+  } finally { clearTimeout(timer) }
+}
+
 const OPS = {
+  async diagnostics() {
+    const state = await buildState()
+    const { version, connected, paused, pauseReason, disconnectReason, attachedCount, showCursor, ownWindow, sessions } = state
+    return { text: await diagnostics(state), id: chrome.runtime.id, version, connected, paused, pauseReason,
+      disconnectReason, attachedCount, showCursor, ownWindow, sessions, recentErrors: ACTIVITY.filter(a => !a.ok).slice(-10), logs: LOG.slice(-30) }
+  },
+
+  async waitNewTab({ openerTabId, urlFilter, since, timeoutMs = 15000 }) {
+    const at = Date.now()
+    const after = since ?? at - 15000
+    let finish
+    const result = new Promise(resolve => { finish = resolve })
+    const matches = t => t && t.at >= after && t.url && (!urlFilter || t.url.includes(urlFilter)) &&
+      (openerTabId == null || t.openerTabId === Number(openerTabId))
+    const candidates = new Map()
+    const inspect = t => {
+      if (matches(t)) finish({ tabId: t.id, title: t.title, url: t.url, waitedMs: Date.now() - at })
+    }
+    const created = t => {
+      if (openerTabId != null && t.openerTabId !== Number(openerTabId)) return
+      candidates.set(t.id, t.openerTabId)
+      inspect(recentTabs.get(t.id))
+    }
+    const updated = (id, changes, tab) => {
+      if (candidates.has(id)) inspect({ ...tab, openerTabId: candidates.get(id), url: tab.pendingUrl || tab.url, at: Date.now() })
+      else inspect(recentTabs.get(id))
+    }
+    chrome.tabs.onCreated.addListener(created)
+    chrome.tabs.onUpdated.addListener(updated)
+    try {
+      // Subscribe before the async liveness checks so a new tab cannot fall in the gap.
+      for (const t of [...recentTabs.values()].reverse()) {
+        if (t.at >= at - 30000 && matches(t))
+          chrome.tabs.get(t.id).then(() => inspect(recentTabs.get(t.id)), () => {})
+      }
+      return await within(result, timeoutMs, '等待新标签页超时')
+    } finally {
+      chrome.tabs.onCreated.removeListener(created)
+      chrome.tabs.onUpdated.removeListener(updated)
+    }
+  },
+
+  async networkIdle({ tabId, idleMs = 500, timeoutMs = 15000, urlFilter, since }) {
+    const at = Date.now()
+    const id = await within(ensure(tabId), timeoutMs, '等待网络超时')
+    while (Date.now() - at < timeoutMs) {
+      if (paused || !attached.has(id)) throw new Error('等待网络时浏览器控制中止')
+      const waitedMs = Date.now() - at
+      if (urlFilter) {
+        const hit = NET.find(r => r.tabId === id && r.at >= (since ?? at - 30000) && r.url.includes(urlFilter))
+        if (hit) return { matched: true, url: hit.url, status: hit.status, method: hit.method, waitedMs }
+      } else {
+        const busy = [...netPending.values()].some(r => r.tabId === id && r.type !== 'WebSocket' && r.type !== 'EventSource')
+        if (!busy && Date.now() - Math.max(at, netChanged.get(id) || 0) >= idleMs) return { idle: true, waitedMs }
+      }
+      await sleep(Math.min(100, timeoutMs - waitedMs))
+    }
+    throw new Error('等待网络超时')
+  },
+
+  async handoff({ tabId, reason = '', timeoutMs = 300000, focus = true }) {
+    const at = Date.now()
+    while (activeHandoff) {
+      const old = activeHandoff
+      old.resolve({ done: false, aborted: true })
+      await old.cleaned
+    }
+    if (paused) throw new Error(PAUSED_MSG)
+    const id = crypto.randomUUID()
+    tabId = Number(tabId)
+    let resolve, cleanup, timer, settled = false
+    const result = new Promise(r => {
+      resolve = value => {
+        if (settled) return false
+        settled = true
+        r(value)
+        return true
+      }
+    })
+    const cleaned = new Promise(r => { cleanup = r })
+    activeHandoff = { id, tabId, at, reason, resolve, cleaned, get settled() { return settled } }
+    updateBadge()
+    timer = setTimeout(() => resolve({ done: false, timedOut: true }), Math.max(0, at + timeoutMs - Date.now()))
+    try {
+      if (focus !== false) await OPS.activate({ tabId })
+      if (!settled) await mountHandoff(activeHandoff)
+      const outcome = await result
+      const t = outcome.done && await chrome.tabs.get(tabId).catch(() => null)
+      return { ...outcome, waitedMs: Date.now() - at, ...(outcome.done && { title: t?.title || '', url: t?.url || '' }) }
+    } catch (e) {
+      if (!settled) throw e
+      return { ...(await result), waitedMs: Date.now() - at }
+    } finally {
+      settled = true
+      clearTimeout(timer)
+      userTakeover.delete(tabId)
+      try {
+        await chrome.scripting.executeScript({ target: { tabId }, world: 'ISOLATED', injectImmediately: true, args: [id], func: id => {
+          if (globalThis.__dshHandoff?.id === id) {
+            globalThis.__dshHandoff.host.remove()
+            delete globalThis.__dshHandoff
+          }
+        } })
+      } catch {}
+      activeHandoff = null
+      updateBadge()
+      cleanup()
+    }
+  },
+
+  async clickAndDownload({ tabId, selector, x, y, downloadDir, timeoutMs = 60000 }) {
+    if (downloadDir !== undefined && downloadDir !== null) checkPath(downloadDir, true)
+    if (!selector && ![x, y].every(Number.isFinite)) throw new Error('下载需要 selector 或坐标')
+    const deadline = Date.now() + timeoutMs
+    const id = Number(tabId)
+    await within(ensure(id), timeLeft(deadline), '等待调试器超时')
+    while (activeDownload) await within(activeDownload.cleaned, timeLeft(deadline), '等待下载超时')
+    if (paused) throw new Error(PAUSED_MSG)
+    let cleanup, interrupt, aborted = false
+    const cleaned = new Promise(r => { cleanup = r })
+    const interrupted = new Promise(r => { interrupt = () => { aborted = true; r() } })
+    const check = () => {
+      if (aborted || paused) throw new Error('下载已中止')
+      return timeLeft(deadline)
+    }
+    const dlId = crypto.randomUUID()
+    const MAX_FETCH_BYTES = 45 * 1024 * 1024
+    const headerVal = (headers, name) => {
+      const target = name.toLowerCase()
+      const hit = (headers || []).find((h) => String(h.name || '').toLowerCase() === target)
+      return hit ? String(hit.value || '') : ''
+    }
+    const isFileMime = (ct) => /^(application\/(pdf|zip|octet-stream|gzip|x-gzip|x-tar|msword|vnd\.|x-excel|x-msdownload)|text\/csv|audio\/|video\/|image\/)/i.test(String(ct || '').split(';')[0].trim())
+
+    let fetchArmed = false
+    let pageHost
+    let pageUrl = ''
+    let keepPageData = false
+    let watchingClick = false
+    let settled = false
+    let resolveCapture, rejectCapture
+    const captured = new Promise((res, rej) => { resolveCapture = res; rejectCapture = rej })
+    captured.catch(() => {}) // A paused response may reject before the click command returns.
+    const failCapture = (err) => { if (!settled) { settled = true; rejectCapture(err) } }
+
+    const continueReq = (requestId) =>
+      chrome.debugger.sendCommand({ tabId: id }, 'Fetch.continueResponse', { requestId }).catch(() => {})
+
+    const listener = (src, method, event) => {
+      if (src.tabId !== id || method !== 'Fetch.requestPaused') return
+      const reqId = event.requestId
+      if (!watchingClick || settled) { continueReq(reqId); return }
+      const status = Number(event.responseStatusCode || 0)
+      const disp = headerVal(event.responseHeaders, 'content-disposition')
+      const ctype = headerVal(event.responseHeaders, 'content-type')
+      const clen = Number(headerVal(event.responseHeaders, 'content-length') || 0)
+      const isAttachment = /^\s*attachment\b/i.test(disp)
+      const isDoc = !event.resourceType || event.resourceType === 'Document'
+      const want = status >= 200 && status < 300 && isDoc && (isAttachment || isFileMime(ctype))
+      if (!want) { continueReq(reqId); return }
+      let url
+      try { url = new URL(event.request?.url) } catch {}
+      const remoteIP = (event.networkId && netPending.get(id + '/' + event.networkId)?.remoteIP) || ''
+      const privateRemote = remoteIP && localHostname(remoteIP) && (!pageHost || !localHostname(pageHost))
+      if (!url || url.username || url.password || !['http:', 'https:'].includes(url.protocol) ||
+          (localHostname(url.hostname) && url.hostname !== pageHost) || privateRemote) {
+        continueReq(reqId)
+        failCapture(new Error('不允许抓取此来源的下载'))
+        return
+      }
+      if (clen > MAX_FETCH_BYTES) {
+        chrome.debugger.sendCommand({ tabId: id }, 'Fetch.failRequest', { requestId: reqId, errorReason: 'Aborted' }).catch(() => {})
+        failCapture(new Error('文件超过点击直抓上限（45MB）'))
+        return
+      }
+      settled = true
+      ;(async () => {
+        try {
+          const res = await chrome.debugger.sendCommand({ tabId: id }, 'Fetch.getResponseBody', { requestId: reqId })
+          const body = String((res && res.body) || '')
+          const base64Encoded = !!(res && res.base64Encoded)
+          const totalBytes = base64Encoded ? Math.floor(body.length * 3 / 4) - (body.endsWith('==') ? 2 : body.endsWith('=') ? 1 : 0)
+            : new TextEncoder().encode(body).byteLength
+          if (totalBytes > MAX_FETCH_BYTES) throw new Error('文件超过点击直抓上限（45MB）')
+          resolveCapture({
+            source: 'fetch',
+            url: (event.request && event.request.url) || '',
+            pageUrl,
+            remoteIP,
+            type: ctype,
+            disposition: disp,
+            suggestedFilename: '',
+            body,
+            base64Encoded,
+            totalBytes,
+          })
+        } catch (e) {
+          rejectCapture(e)
+        } finally {
+          chrome.debugger.sendCommand({ tabId: id }, 'Fetch.failRequest', { requestId: reqId, errorReason: 'Aborted' }).catch(() => {})
+        }
+      })()
+    }
+
+    const HOOK_JS = `(() => {
+      if (window.__dshClickDlCleanup) try { window.__dshClickDlCleanup(true); } catch {}
+      const id = ${JSON.stringify(dlId)};
+      const state = { id, status: 'idle', url: '', filename: '', type: '', size: 0, error: '' };
+      window.__dshClickDl = state;
+      const origClick = HTMLAnchorElement.prototype.click;
+      const origDispatch = EventTarget.prototype.dispatchEvent;
+      const origRevoke = URL.revokeObjectURL;
+      const deferred = [];
+      const captureUrl = (url, filename) => {
+        if (state.status !== 'idle') return false;
+        state.status = 'loading';
+        state.url = url;
+        state.filename = filename || '';
+        (async () => {
+          try {
+            state.ctl = new AbortController();
+            const r = await fetch(url, { signal: state.ctl.signal });
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            const ab = await r.arrayBuffer();
+            if (state.ctl.signal.aborted) return;
+            const buf = new Uint8Array(ab);
+            (window.__dshDl || (window.__dshDl = Object.create(null)))[id] = {
+              buf, size: buf.byteLength, type: r.headers.get('content-type') || '', ctl: { abort() {} },
+            };
+            state.type = r.headers.get('content-type') || '';
+            state.size = buf.byteLength;
+            state.status = 'done';
+          } catch (e) {
+            state.error = String((e && e.message) || e);
+            state.status = 'error';
+          } finally {
+            for (const u of deferred.splice(0)) try { origRevoke.call(URL, u); } catch {}
+          }
+        })();
+        return true;
+      };
+      URL.revokeObjectURL = function (u) {
+        if (state.status === 'loading' && u === state.url) { deferred.push(u); return; }
+        return origRevoke.call(this, u);
+      };
+      HTMLAnchorElement.prototype.click = function () {
+        const href = String(this.getAttribute('href') || this.href || '');
+        if (/^(blob|data):/i.test(href) && captureUrl(href, this.getAttribute('download') || '')) return;
+        return origClick.apply(this, arguments);
+      };
+      EventTarget.prototype.dispatchEvent = function (ev) {
+        if (this instanceof HTMLAnchorElement && ev && ev.type === 'click' &&
+            /^(blob|data):/i.test(this.href) && captureUrl(this.href, this.download)) return false;
+        return origDispatch.apply(this, arguments);
+      };
+      const onClick = (ev) => {
+        const a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
+        if (!a) return;
+        const href = String(a.getAttribute('href') || a.href || '');
+        if (/^(blob|data):/i.test(href) && captureUrl(href, a.getAttribute('download') || '')) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+      };
+      document.addEventListener('click', onClick, true);
+      window.__dshClickDlCleanup = (dropData) => {
+        state.ctl?.abort();
+        if (dropData && window.__dshDl) delete window.__dshDl[id];
+        delete window.__dshClickDl;
+        EventTarget.prototype.dispatchEvent = origDispatch;
+        HTMLAnchorElement.prototype.click = origClick;
+        URL.revokeObjectURL = origRevoke;
+        document.removeEventListener('click', onClick, true);
+        for (const u of deferred.splice(0)) try { origRevoke.call(URL, u); } catch {}
+        delete window.__dshClickDlCleanup;
+      };
+      return true;
+    })()`
+
+    let pageHooked = false
+    activeDownload = { tabId: id, cleaned, interrupt }
+    try {
+      chrome.debugger.onEvent.addListener(listener)
+      const page = new URL((await within(chrome.tabs.get(id), check(), '读取下载来源超时')).url)
+      pageUrl = page.href
+      pageHost = ['http:', 'https:'].includes(page.protocol) ? page.hostname : null
+      await send(id, 'Fetch.enable', { patterns: [{ requestStage: 'Response' }] }, check())
+      fetchArmed = true
+      try { await evaluate(id, HOOK_JS, false, Math.min(5000, check())); pageHooked = true } catch {}
+      check()
+      watchingClick = true
+      if (selector) await OPS.clickEl({ tabId: id, selector }, { deadline, check })
+      else await clickPoint(id, x, y, { deadline, check })
+
+      let downloadStarted = false
+      const pollPage = (async () => {
+        if (!pageHooked) return new Promise(() => {})
+        const startLimit = Date.now() + Math.min(15000, check())
+        while (!settled && !aborted && !paused) {
+          let st = null
+          try { st = await evaluate(id, 'window.__dshClickDl || null', false, Math.min(3000, check())) } catch { return new Promise(() => {}) }
+          if (st && st.id === dlId) {
+            if (st.status === 'loading') downloadStarted = true
+            if (st.status === 'done') {
+              return { source: 'page', dlId, url: st.url, type: st.type, suggestedFilename: st.filename, size: st.size }
+            }
+            if (st.status === 'error') throw new Error(st.error || '页面导出读取失败')
+          }
+          if (!downloadStarted && Date.now() >= startLimit) throw new Error('等待下载开始超时')
+          await sleep(120)
+        }
+        return new Promise(() => {})
+      })()
+
+      const startGuard = new Promise((_, rej) => {
+        const ms = Math.min(15000, check())
+        const t = setTimeout(() => { if (!settled && !downloadStarted) rej(new Error('等待下载开始超时')) }, ms)
+        captured.then(() => clearTimeout(t), () => clearTimeout(t))
+        pollPage.then(() => clearTimeout(t), () => clearTimeout(t))
+        interrupted.then(() => clearTimeout(t))
+      })
+
+      const result = await within(
+        Promise.race([captured, pollPage, startGuard, interrupted.then(() => { throw new Error('下载已中止') })]),
+        Math.min(timeoutMs, check()),
+        '等待下载完成超时',
+      )
+      check()
+      keepPageData = result.source === 'page'
+      return result
+    } finally {
+      settled = true
+      chrome.debugger.onEvent.removeListener(listener)
+      try {
+        if (fetchArmed) await within(chrome.debugger.sendCommand({ tabId: id }, 'Fetch.disable', {}), 2000, '关闭拦截超时')
+      } catch {}
+      try {
+        await within(chrome.scripting.executeScript({ target: { tabId: id }, world: 'MAIN', injectImmediately: true,
+          args: [dlId, !keepPageData], func: (id, dropData) => {
+            if (window.__dshClickDl?.id === id) window.__dshClickDlCleanup?.(dropData)
+          } }), 1500, '清理下载超时')
+      } catch {}
+      activeDownload = null
+      cleanup()
+    }
+  },
+
   async ping() {
     return { pong: true, at: Date.now(), attached: [...attached] }
   },
@@ -1238,7 +1900,7 @@ const OPS = {
   async panel({ action = 'state', on } = {}) {
     if (action === 'pause') {
       if (!on) throw new Error('恢复控制只能在 Chrome 工具栏的 DSH Bridge 面板里打开')
-      await setPaused(true, 'DSH 设置页')
+      await setPaused(true, 'panel')
     } else if (action === 'cursor') {
       await setShowCursor(!!on, 'DSH 设置页')
     } else if (action === 'window') {
@@ -1251,7 +1913,7 @@ const OPS = {
     const st = await buildState()
     return {
       version: st.version, id: chrome.runtime.id, paused: st.paused, showCursor: st.showCursor,
-      ownWindow: st.ownWindow, attachedCount: st.attachedCount,
+      ownWindow: st.ownWindow, attachedCount: st.attachedCount, pauseReason: st.pauseReason, handoff: st.handoff,
       sessions: st.sessions.filter((x) => x.tabs.some((t) => t.attached)).length,
       tabs: [...st.sessions.flatMap((x) => x.tabs), ...st.orphans]
         .filter((t) => t.attached).slice(0, 8).map((t) => ({ title: t.title, url: t.url })),
@@ -1289,7 +1951,7 @@ const OPS = {
     // 不传 tab 接着操作它也会报「没指定标签页」
     return tabs
       .map(t => ({ t, url: t.url || t.pendingUrl || '' }))
-      .filter(({ url }) => url && !url.startsWith('chrome-extension://'))
+      .filter(({ t, url }) => url && !isExtUrl(url) && !isExtUrl(t.pendingUrl))
       .map(({ t, url }) => ({
         id: t.id, windowId: t.windowId, active: t.active, pinned: t.pinned,
         focused: t.windowId === focusedWin, agentWindow: agentWins.has(t.windowId),
@@ -1305,6 +1967,13 @@ const OPS = {
   },
 
   async detach({ tabId }) {
+    if (activeDownload?.tabId === Number(tabId)) {
+      activeDownload.interrupt()
+      await activeDownload.cleaned
+    }
+    ensureInflight.delete(Number(tabId))
+    clearPending(Number(tabId))
+    dialogs.delete(Number(tabId))
     failLoadWaiter(Number(tabId), '等页面加载时被松手了')   // 自己 detach 不会触发 onDetach，这里补上
     try { await chrome.debugger.detach({ tabId: Number(tabId) }) } catch {}
     attached.delete(Number(tabId))
@@ -1338,48 +2007,63 @@ const OPS = {
     return { closed: Number(tabId) }
   },
 
-  async eval({ tabId, expression, userGesture = true }) {
-    return { value: await evaluate(tabId, expression, userGesture !== false) }
+  async eval({ tabId, expression, userGesture = false, timeoutMs }) {
+    return { value: await evaluate(tabId, expression, userGesture === true, timeoutMs) }
   },
 
-  async cdp({ tabId, method, params }) {
-    await ensure(tabId)
+  async cdp({ tabId, method, params, timeoutMs }) {
+    checkCdp(method, params)
+    if (method === 'Network.getCookies') {
+      const current = new URL((await chrome.tabs.get(Number(tabId))).url)
+      if (!['http:', 'https:'].includes(current.protocol) || params.urls.some(url => new URL(url).hostname !== current.hostname))
+        throw new Error('Network.getCookies urls 必须与当前页同主机')
+    }
     if (method === 'Page.navigateToHistoryEntry') {
       // 后退 / 前进到历史里的扩展页面也算「导航到扩展页面」
-      const h = await send(tabId, 'Page.getNavigationHistory')
+      const h = await send(tabId, 'Page.getNavigationHistory', {}, timeoutMs)
       const e = (h.entries || []).find((x) => x.id === (params || {}).entryId)
       if (e && isExtUrl(e.url)) throw new Error('扩展页面（chrome-extension://）不能被自动化操作')
     }
-    return { result: await send(tabId, method, params || {}) }
+    const run = () => send(tabId, method, params || {}, timeoutMs)
+    return { result: method.startsWith('Input.') ? await agentInput(tabId, run) : await run() }
   },
 
   async nav({ tabId, url, wait = true, timeoutMs = 30000 }) {
-    const id = await ensure(tabId)
+    const deadline = Date.now() + timeoutMs
+    const id = await within(ensure(tabId), timeoutMs, '等待调试器超时')
+    const waitMs = timeLeft(deadline)
     // 加载完 → loaded=true；超时 → loaded=false（照样返回，调用方提示「还没加载完」）；
     // 标签页关了 / 调试器断了 → failLoadWaiter 直接让它失败
-    let entry = null
-    const p = wait ? new Promise((resolve, reject) => {
-      entry = { resolve: () => resolve(true), reject, timer: null }
-      entry.timer = setTimeout(() => { if (loadWaiters.get(id) === entry) loadWaiters.delete(id); resolve(false) }, timeoutMs)
-      loadWaiters.set(id, entry)
-    }) : null
-    let r
+    let entry
+    const loadedEvent = wait && new Promise(resolve => {
+      const entries = loadWaiters.get(id) || new Set()
+      entry = { finish(value) {
+        if (!entries.has(entry)) return
+        clearTimeout(entry.timer)
+        entries.delete(entry)
+        if (!entries.size) loadWaiters.delete(id)
+        resolve(value)
+      } }
+      entries.add(entry)
+      loadWaiters.set(id, entries)
+      entry.timer = setTimeout(() => entry.finish(false), waitMs)
+    })
+    let r, loaded = null
     try {
-      r = await send(id, 'Page.navigate', { url })
-    } catch (e) {
-      if (entry) { clearTimeout(entry.timer); if (loadWaiters.get(id) === entry) loadWaiters.delete(id) }
-      throw e
-    }
-    const loaded = p ? await p : null
+      r = await send(id, 'Page.navigate', { url }, timeLeft(deadline))
+      if (r.errorText) throw new Error(r.errorText)
+      if (wait) loaded = await loadedEvent
+      if (loaded instanceof Error) throw loaded
+    } finally { if (entry && loadWaiters.get(id)?.has(entry)) entry.finish(false) }
     const t = await chrome.tabs.get(id).catch(() => null)
     return { url: (t && t.url) || url, title: t && t.title, frameId: r.frameId, waited: !!wait, loaded }
   },
 
-  async click({ tabId, x, y, clickCount, button, script, chooser }) {
-    return clickPoint(tabId, x, y, { clickCount, button, chooser, cursor: { script, label: `点击 (${Math.round(x)}, ${Math.round(y)})` } })
+  async click({ tabId, x, y, clickCount, button, chooser }) {
+    return clickPoint(tabId, x, y, { clickCount, button, chooser, cursor: { label: `${labels.click} (${Math.round(x)}, ${Math.round(y)})` } })
   },
 
-  async clickEl({ tabId, selector, script, chooser }) {
+  async clickEl({ tabId, selector, chooser, clickCount, button }, { deadline, check } = {}) {
     const pt = await pointOf(tabId, `
       const el = document.querySelector(${JSON.stringify(selector)});
       if (!el) return null;
@@ -1391,17 +2075,17 @@ const OPS = {
       }
       if (!__dsh_visible(target) && !target.getBoundingClientRect().width) return null;
       return __dsh_point(target);
-    `)
-    const hit = await clickPoint(tabId, pt.x, pt.y, { chooser, cursor: { script, label: `点击 ${pt.text || pt.tag}` } })
-    return { ...hit, target: pt }
+    `, deadline)
+    const hit = await clickPoint(tabId, pt.x, pt.y, { deadline, check, clickCount, button, chooser, cursor: { label: `${labels.click} ${pt.text || pt.tag}` } })
+    return { ...hit, target: pt, ...(pt.occluded && { occluded: pt.occluded }) }
   },
 
-  async clickText({ tabId, text, exact = true, index = 0, script, chooser }) {
+  async clickText({ tabId, text, exact = true, index = 0, chooser, clickCount, button }) {
     const pt = await pointOf(tabId, `
       const want = __dsh_norm(${JSON.stringify(text)});
       const SEL = 'a,button,input,textarea,select,label,summary,[role=button],[role=link],[role=tab],[role=menuitem],[onclick],[contenteditable=true],li,td,th,h1,h2,h3,h4,span,div,p';
       const all = [...document.querySelectorAll(SEL)].filter(__dsh_visible);
-      const label = (el) => __dsh_norm(el.innerText || (el.type === 'password' ? '' : el.value) || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '');
+      const label = (el) => __dsh_norm(el.innerText || (['button', 'submit', 'reset'].includes(el.type) ? el.value : '') || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '');
       let hit = all.filter((el) => label(el) === want);
       if (!hit.length && ${exact ? 'false' : 'true'}) hit = all.filter((el) => label(el).includes(want));
       if (!hit.length) return null;
@@ -1427,23 +2111,25 @@ const OPS = {
       const tr = textRect(el, want);
       if (tr) {
         const pr = el.getBoundingClientRect();
-        return { x: Math.round(tr.x + tr.width / 2), y: Math.round(tr.y + tr.height / 2),
+        return { ...__dsh_cover(el, Math.round(tr.x + tr.width / 2), Math.round(tr.y + tr.height / 2)), x: Math.round(tr.x + tr.width / 2), y: Math.round(tr.y + tr.height / 2),
                  text: (el.innerText || '').trim().slice(0, 60), tag: el.tagName.toLowerCase(),
                  rect: [Math.round(pr.x), Math.round(pr.y), Math.round(pr.width), Math.round(pr.height)],
                  textRect: [Math.round(tr.x), Math.round(tr.y), Math.round(tr.width), Math.round(tr.height)] };
       }
       return __dsh_point(el);
     `)
-    const hit = await clickPoint(tabId, pt.x, pt.y, { chooser, cursor: { script, label: `点击 ${pt.text || pt.tag}` } })
-    return { ...hit, target: pt }
+    const hit = await clickPoint(tabId, pt.x, pt.y, { clickCount, button, chooser, cursor: { label: `${labels.click} ${pt.text || pt.tag}` } })
+    return { ...hit, target: pt, ...(pt.occluded && { occluded: pt.occluded }) }
   },
 
-  async type({ tabId, text, selector, script }) {
-    if (selector) await OPS.clickEl({ tabId, selector, script })
+  async type({ tabId, text, selector }) {
+    if (selector) await OPS.clickEl({ tabId, selector })
     await ensure(tabId)
     // 名牌写上在输什么。只有确认焦点落在普通（非密码）输入框里才亮原文：焦点在 shadow DOM / 同源 iframe 里
     // 就往里找真正的焦点元素；找不到（跨域 iframe、关闭的 shadow root……）或者是密码样式的框，一律打码
-    const shown = JSON.stringify(text.length > 24 ? text.slice(0, 24) + '…' : text)
+    const sensitive = /^\d{4,}$/.test(text) || /(?:\d\s*){6}|(?:bearer\s+|sk[-_]|gh[pousr]_|eyJ|AKIA)[\w./+=-]{6,}/i.test(text) ||
+      (text.match(/[\w+/-]{24,}/g) || []).some(word => /[a-z]/i.test(word) && /\d/.test(word))
+    const shown = sensitive ? 'null' : JSON.stringify(text.length > 24 ? text.slice(0, 24) + '…' : text)
     await cursorFx(tabId, `(() => {
       let a = document.activeElement;
       for (let i = 0; a && i < 32; i++) {
@@ -1454,12 +2140,14 @@ const OPS = {
       let plain = false;
       try {
         const sec = (a.ownerDocument.defaultView || window).getComputedStyle(a).webkitTextSecurity || 'none';
-        plain = ((a.tagName === 'INPUT' && a.type !== 'password') || a.tagName === 'TEXTAREA' || a.isContentEditable) && sec === 'none';
+        plain = ((a.tagName === 'INPUT' && a.type !== 'password') || a.tagName === 'TEXTAREA' || a.isContentEditable) && sec === 'none' &&
+          a.type !== 'tel' && !/one-time-code|current-password|new-password|cc-number|cc-csc/i.test(a.autocomplete || '') &&
+          a.inputMode !== 'numeric' && !/code|verif|2fa|mfa|pin|otp|cvv|cvc|card|secret|token|pwd|pass|api[_-]?key/i.test([a.name, a.id].join(' '));
       } catch {}
-      window.__dshCursor.label(plain ? '输入「' + ${shown} + '」' : '输入 ••••••');
+      window.__dshCursor.label(${JSON.stringify(labels.type + ' ')} + (plain && ${!sensitive} ? ${shown} : '••••••'));
       return 1;
     })()`)
-    await send(tabId, 'Input.insertText', { text })
+    await agentInput(tabId, () => send(tabId, 'Input.insertText', { text }))
     return { typed: text.length, selector: selector || null }
   },
 
@@ -1517,32 +2205,32 @@ const OPS = {
     })()`
     let last = null
     while (Date.now() < deadline) {
-      last = await evaluate(tabId, js)
+      last = await evaluate(tabId, js, false, Math.max(1, deadline - Date.now()))
       if (last && (!visible || last.visible)) return { ...last, waitedMs: Number(timeoutMs) - (deadline - Date.now()) }
-      await new Promise(r => setTimeout(r, 250))
+      await sleep(Math.min(250, Math.max(0, deadline - Date.now())))
     }
     throw new Error(`等了 ${timeoutMs}ms 还没等到 ${selector}${last ? '（元素在，但不可见）' : ''}`)
   },
 
   // ── 输入类 ───────────────────────────────────────────────────────────────
 
-  async hover({ tabId, x, y, selector, script }) {
+  async hover({ tabId, x, y, selector }) {
     let px = Number(x) || 0, py = Number(y) || 0, target = null
     if (selector) {
       const pt = await pointOf(tabId, `const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return null; return __dsh_point(el);`)
       px = pt.x; py = pt.y; target = pt
     }
-    if (script) {
-      const d = await cursorMove(tabId, script, px, py, { label: `悬停 ${target ? target.text || target.tag : `(${Math.round(px)}, ${Math.round(py)})`}` })
+    if (showCursor) {
+      const d = await cursorMove(tabId, px, py, { label: `${labels.hover} ${target ? target.text || target.tag : `(${Math.round(px)}, ${Math.round(py)})`}` })
       if (d !== null) await settle(d)
     }
-    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: Math.round(px), y: Math.round(py), buttons: 0 })
+    await agentInput(tabId, () => send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: Math.round(px), y: Math.round(py), buttons: 0 }))
     return { x: Math.round(px), y: Math.round(py), target }
   },
 
   async scroll({ tabId, x = 200, y = 200, deltaY = 600, deltaX = 0 }) {
     const before = await evaluate(tabId, 'Math.round(window.scrollY)')
-    await cursorFx(tabId, `(window.__dshCursor.label(${JSON.stringify(deltaY < 0 ? '向上滚动' : '向下滚动')}, 1400), window.__dshCursor.scroll(${deltaY < 0 ? -1 : 1}), 1)`)
+    await cursorFx(tabId, `(window.__dshCursor.label(${JSON.stringify(deltaY < 0 ? labels.up : labels.down)}, 1400), window.__dshCursor.scroll(${deltaY < 0 ? -1 : 1}), 1)`)
     await sendNoReply(tabId, 'Input.dispatchMouseEvent', {
       type: 'mouseWheel', x: Math.round(x), y: Math.round(y),
       deltaX: Math.round(deltaX), deltaY: Math.round(deltaY),
@@ -1585,13 +2273,7 @@ const OPS = {
     const list = Array.isArray(files) ? files : [files]
     // 兜底（插件那边已按 realpath 卡过目录）：只收绝对路径，任何一段以 . 开头（隐藏目录 / 文件、..）都不收。
     // 绝对路径：/ 开头（Mac / Linux），或盘符 C:\ 和 \\server\share（Windows；以前只认 /，Windows 上一律被拒）
-    for (const f of list) {
-      const s = String(f)
-      const abs = s.startsWith('/') || /^[A-Za-z]:[\\/]/.test(s) || /^\\\\[^\\]/.test(s)
-      if (!abs || s.split(/[\\/]/).some((seg) => seg.startsWith('.'))) {
-        throw new Error(`不能上传这个路径（要绝对路径，且不能在隐藏目录里 / 是隐藏文件）：${s}`)
-      }
-    }
+    for (const path of list) checkPath(path)
     await ensure(tabId)
     if ((await fileAccess()) === false) throw fileAccessError()
     const put = async (params) => {
@@ -1653,7 +2335,7 @@ const OPS = {
   /** 被 alert/confirm 挡住时用这个放行，否则页面会一直卡住 */
   async dialog({ tabId, action, text }) {
     const accept = action !== 'dismiss'
-    await send(tabId, 'Page.handleJavaScriptDialog', { accept, ...(text ? { promptText: text } : {}) })
+    await send(tabId, 'Page.handleJavaScriptDialog', { accept, ...(text !== undefined ? { promptText: String(text) } : {}) })
     dialogs.delete(Number(tabId))
     return { action: accept ? 'accept' : 'dismiss' }
   },
@@ -1668,8 +2350,8 @@ const OPS = {
     })
   },
 
-  async shot({ tabId, format = 'png', quality, full = false, selector }) {
-    await ensure(tabId)
+  async shot({ tabId, format = 'png', quality, full = false, selector, timeoutMs }) {
+    const deadline = timeoutMs && Date.now() + timeoutMs
     const params = { format, captureBeyondViewport: !!full }
     if (format === 'jpeg' && quality) params.quality = quality
     let clip = null
@@ -1685,18 +2367,18 @@ const OPS = {
             if (done) return;
             done = true;
             const r = el.getBoundingClientRect();
-            res({ x: r.left, y: r.top, width: r.width, height: r.height });
+            res({ ...__dsh_cover(el, r.left + r.width / 2, r.top + r.height / 2), x: r.left, y: r.top, width: r.width, height: r.height });
           };
           requestAnimationFrame(() => requestAnimationFrame(finish));
           setTimeout(finish, 120);
         });
-      })()`)
+      })()`, false, timeoutMs)
       if (!rect) throw new Error(`没找到元素: ${selector}`)
       clip = { x: rect.x, y: rect.y, width: rect.width, height: rect.height, scale: 1 }
       params.clip = clip
       params.captureBeyondViewport = false
     }
-    const r = await send(tabId, 'Page.captureScreenshot', params)
+    const r = await send(tabId, 'Page.captureScreenshot', params, deadline && timeLeft(deadline))
     const t = await chrome.tabs.get(Number(tabId)).catch(() => null)
     return { data: r.data, format, url: t && t.url, title: t && t.title, full: !!full, clip }
   },
@@ -1756,8 +2438,8 @@ const OPS = {
     return { count: frames.length, frames }
   },
 
-  /** 页内光标：调用方把脚本内容传进来（每次都带也没事，注入过就不再执行），这里负责注入 + 调用 */
-  async cursor({ tabId, script, action, x, y, duration, straight, text }) {
+  /** 页内光标只加载包内资源。script 字段仅兼容旧协议。 */
+  async cursor({ tabId, action, x, y, duration, straight, text }) {
     const id = Number(tabId)
     if (action === 'hide' || action === 'clear') {
       try { await evaluate(tabId, 'window.__dshCursor && window.__dshCursor.hide()') }
@@ -1765,19 +2447,19 @@ const OPS = {
       return { action }
     }
     if (!showCursor) return { action, skipped: '用户在弹窗里关了页内光标', duration: 0 }
-    const missing = () => new Error('光标脚本没装上（第一次调用要带 script）')
+    const missing = () => new Error('页内光标未能加载')
     if (action === 'move' || action === 'click') {
-      const d = await cursorMove(tabId, script, x, y, { duration, straight, label: text })
+      const d = await cursorMove(tabId, x, y, { duration, straight, label: text })
       if (d === null) throw missing()
       if (action === 'click') {
         await settle(d)
-        await cursorDo(tabId, script, `(window.__dshCursor.click(${Math.round(x)}, ${Math.round(y)}), 1)`)
+        await cursorDo(tabId, `(window.__dshCursor.click(${Math.round(x)}, ${Math.round(y)}), 1)`)
       }
       return { action, x, y, duration: d }
     }
     const fx = { down: 'down()', up: 'up()', label: `label(${JSON.stringify(String(text || ''))})` }[action]
     if (!fx) throw new Error(`不认识的光标动作: ${action}（move/click/down/up/label/hide/clear）`)
-    if ((await cursorDo(tabId, script, `(window.__dshCursor.${fx}, 1)`)) === undefined) throw missing()
+    if ((await cursorDo(tabId, `(window.__dshCursor.${fx}, 1)`)) === undefined) throw missing()
     return { action }
   },
 }
@@ -1789,10 +2471,11 @@ async function buildState() {
   const now = Date.now()
   const tabInfo = new Map()
   for (const t of await chrome.tabs.query({})) tabInfo.set(t.id, t)
-  const self = `chrome-extension://${chrome.runtime.id}/`
+  let shortcut = 'Alt+Shift+X'
+  try { shortcut = (await chrome.commands.getAll()).find(c => c.name === 'emergency-stop')?.shortcut ?? shortcut } catch {}
   const tabView = (id) => {
     const t = tabInfo.get(id)
-    if (!t || (t.url || '').startsWith(self)) return null   // 弹窗页自己不算
+    if (!t || isExtUrl(t.url) || isExtUrl(t.pendingUrl)) return null   // 弹窗页自己不算
     return {
       // 我们给受控标签页换上的小鼠标图标不是网站自己的，别拿来当它的图标
       id, title: t.title || '', url: t.url || '', favIconUrl: t.favIconUrl === CURSOR_FAVICON ? '' : t.favIconUrl || '',
@@ -1818,6 +2501,10 @@ async function buildState() {
     version: chrome.runtime.getManifest().version,
     connected: !!port,
     paused,
+    disconnectReason, disconnectError, pauseReason, shortcut,
+    handoff: activeHandoff ? { id: activeHandoff.id, tabId: activeHandoff.tabId, at: activeHandoff.at,
+      reason: activeHandoff.reason, title: tabInfo.get(activeHandoff.tabId)?.title || '',
+      url: tabInfo.get(activeHandoff.tabId)?.url || '' } : null,
     host: hostInfo,
     idleMs: DETACH_IDLE_MS,
     attachedCount: controlledCount(),
@@ -1838,8 +2525,8 @@ async function releaseTab(tabId) {
   if (ACTIVITY.length > ACTIVITY_MAX) ACTIVITY.shift()
 }
 
-async function diagnostics() {
-  const st = await buildState()
+async function diagnostics(state) {
+  const st = state || await buildState()
   const h = st.host
   const lines = [
     `DSH Bridge ${st.version}（${chrome.runtime.id}）`,
@@ -1861,15 +2548,18 @@ async function diagnostics() {
 // ── 用户开关（弹窗和 DSH 设置页共用）────────────────────────────────────────
 
 async function releaseAllTabs() {
-  for (const id of [...attached]) await releaseTab(id)
+  await Promise.all([...new Set([...attached, ...ensureInflight.keys()])].map(releaseTab))
 }
 
 /** where：谁按的（写进日志）。暂停时顺手全部松手。 */
 async function setPaused(on, where) {
   paused = !!on
-  await chrome.storage.local.set({ paused })
+  pauseReason = paused ? where : null
+  if (paused) activeHandoff?.resolve({ done: false, aborted: true })
+  updateBadge()
+  const saved = chrome.storage.local.set({ paused, pauseReason })
   log(`${paused ? '暂停' : '恢复'}了浏览器控制（${where}）`)
-  if (paused) await releaseAllTabs()
+  await Promise.all([saved, paused && releaseAllTabs()])
   updateBadge()
 }
 
@@ -1894,9 +2584,31 @@ async function setOwnWindow(on, where) {
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (!msg || !msg.popup || sender.id !== chrome.runtime.id) return
+  if (!msg || sender.id !== chrome.runtime.id) return
+  if (msg.bridgeEvent && sender.tab) {
+    const tabId = sender.tab.id
+    if (msg.bridgeEvent === 'userInput' && attached.has(tabId) && ['pointerdown', 'keydown'].includes(msg.type) &&
+        Date.now() >= (agentInputUntil.get(tabId) || 0)) {
+      userTakeover.set(tabId, { at: Date.now(), type: msg.type })
+      if (cursorReady.has(tabId)) void hidePageCursor(tabId)
+    }
+    if (msg.bridgeEvent === 'handoffDone' && activeHandoff?.tabId === tabId && activeHandoff.id === msg.id)
+      activeHandoff.resolve({ done: true, by: 'page' })
+    return
+  }
+  if (!msg.popup) return
   const run = async () => {
+    await prefsReady
     switch (msg.popup) {
+      case 'emergencyStop':
+        await setPaused(true, 'popup-stop')
+        return buildState()
+      case 'handoffDone': {
+        const entry = activeHandoff
+        const matched = !sender.tab && entry && msg.id === entry.id && entry.resolve({ done: true, by: 'popup' })
+        if (matched) await entry.cleaned
+        return { ...(await buildState()), handoffConfirmed: Boolean(matched) }
+      }
       case 'state':
         return buildState()
       case 'reconnect':
@@ -1936,6 +2648,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 // ── 保活 / 启动 ─────────────────────────────────────────────────────────────
 
+chrome.commands?.onCommand?.addListener(command => {
+  if (command === 'emergency-stop') prefsReady.then(() => setPaused(true, 'shortcut')).catch(e => log(String(e)))
+})
+
 chrome.alarms.create('dsh-keepalive', { periodInMinutes: 1 })
 chrome.alarms.onAlarm.addListener((a) => {
   if (a.name !== 'dsh-keepalive') return
@@ -1947,10 +2663,31 @@ chrome.alarms.onAlarm.addListener((a) => {
 chrome.runtime.onStartup.addListener(connect)
 chrome.runtime.onInstalled.addListener(connect)
 // 每次 worker 起来都对一次账：认领还活着的分组、拆掉孤儿组和残留角标
-reconcileGroups()
+const startupReady = prefsReady.then(reconcileGroups).then(() => paused && releaseAllTabs())
+const recentTabs = new Map()
+function rememberTab(t, created) {
+  const now = Date.now()
+  for (const [id, entry] of recentTabs) if (entry.at < now - 30000) recentTabs.delete(id)
+  const prev = recentTabs.get(t.id)
+  if (!created && !prev) return
+  recentTabs.delete(t.id)
+  recentTabs.set(t.id, { id: t.id, openerTabId: t.openerTabId ?? prev?.openerTabId,
+    url: t.pendingUrl || t.url || prev?.url || '', title: t.title ?? prev?.title ?? '', at: created ? now : prev.at })
+  if (recentTabs.size > 40) recentTabs.delete(recentTabs.keys().next().value)
+}
+chrome.tabs.onCreated.addListener(t => rememberTab(t, true))
+chrome.tabs.onUpdated.addListener((id, change, tab) => {
+  if (change.status === 'complete') refreshControls(id)
+  rememberTab(tab, false)
+})
 chrome.tabs.onRemoved.addListener((tabId) => {
+  recentTabs.delete(tabId)
   for (const sess of SESSIONS.values()) sess.tabs.delete(tabId)
-  ownTabs.delete(tabId)
+  if (activeDownload?.tabId === tabId) activeDownload.interrupt()
+  clearPending(tabId)
+  tabSessions.delete(tabId)
+  ensureInflight.delete(tabId)
+  if (activeHandoff?.tabId === tabId) activeHandoff.resolve({ done: false, aborted: true })
   attached.delete(tabId)
   updateBadge()
   lastUsed.delete(tabId)
@@ -1963,6 +2700,10 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   chooserSkip.delete(tabId)
   failLoadWaiter(tabId, '标签页在加载中被关掉了')
   if (agentTabs.delete(tabId)) saveAgentWindows()
+})
+chrome.tabGroups.onRemoved?.addListener(({ id }) => {
+  if (ownedGroupIds.delete(id)) chrome.storage?.session?.set({ ownedGroupIds: [...ownedGroupIds] }).catch(e => log(String(e)))
+  for (const [key, gid] of ourGroup) if (gid === id) ourGroup.delete(key)
 })
 chrome.windows.onRemoved.addListener((windowId) => {
   forgetAgentWindow(windowId)   // 干活窗口被关了：下次新开页再开一个
