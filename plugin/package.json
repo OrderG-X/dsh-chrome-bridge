@@ -30,6 +30,10 @@
     "./icon.svg": "./icon.svg",
     "./locale/*.json": "./locale/*.json"
   },
+  "scripts": {
+    "test": "node ../scratch/run-unit-tests.mjs",
+    "test:unit": "node ../scratch/run-unit-tests.mjs"
+  },
   "files": [
     "index.js",
     "setup.js",

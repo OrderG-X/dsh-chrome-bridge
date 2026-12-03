@@ -24,7 +24,7 @@
   --shadow: 0 10px 30px rgba(30, 42, 110, 0.1), 0 1px 2px rgba(30, 42, 110, 0.06);
   --label: #0b0b0f;
   --label-2: rgba(60, 60, 67, 0.68);
-  --label-3: rgba(60, 60, 67, 0.4);
+  --label-3: rgba(60, 60, 67, 0.58);
   --sep: rgba(60, 60, 67, 0.14);
   --fill: rgba(120, 120, 128, 0.12);
   --fill-2: rgba(120, 120, 128, 0.2);
@@ -51,7 +51,7 @@
     --shadow: 0 12px 32px rgba(0, 0, 0, 0.42), 0 1px 2px rgba(0, 0, 0, 0.3);
     --label: #fff;
     --label-2: rgba(235, 235, 245, 0.62);
-    --label-3: rgba(235, 235, 245, 0.32);
+    --label-3: rgba(235, 235, 245, 0.52);
     --sep: rgba(255, 255, 255, 0.09);
     --fill: rgba(120, 120, 128, 0.24);
     --fill-2: rgba(120, 120, 128, 0.34);
@@ -155,19 +155,75 @@ code { font: 500 12.5px var(--mono); letter-spacing: -0.2px; }
 .ok .orb { --c: var(--green); }
 .warn .orb { --c: var(--orange); }
 .bad .orb { --c: var(--red); }
-.ok .orb::after {
+.ask .orb { --c: var(--brand); }
+.ok .orb::after, .ask .orb::after {
   content: ""; position: absolute; inset: -3px; border-radius: 50%; border: 2px solid var(--c);
   animation: ping 2.6s cubic-bezier(0, 0, 0.2, 1) infinite;
 }
 @keyframes ping { 0% { transform: scale(0.9); opacity: 0.6; } 75%, 100% { transform: scale(1.4); opacity: 0; } }
 .hero-title { flex: 1; min-width: 0; font-size: 17px; font-weight: 600; letter-spacing: -0.35px; line-height: 1.25; }
+/* 副标题最多两行：俄文、英文长句不再被砍成「…」 */
 .hero-title small {
-  display: block; margin-top: 1px; font-size: 12.5px; font-weight: 400; letter-spacing: 0; color: var(--label-2);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  display: -webkit-box; margin-top: 2px; font-size: 12.5px; font-weight: 400; letter-spacing: 0; line-height: 1.35; color: var(--label-2);
+  -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; overflow-wrap: anywhere;
 }
 .hero-title small:empty { display: none; }
 
 .explain { margin: 12px 2px 8px; font-size: 12.5px; color: var(--label-2); line-height: 1.5; }
+.explain p { margin: 0; }
+.explain p + .chip, .explain p + .pkg, .explain .steps + p { margin-top: 8px; }
+.steps { margin: 0; padding-left: 18px; display: grid; gap: 5px; }
+.steps li { padding-left: 2px; }
+.steps li::marker { color: var(--label-3); font-weight: 600; font-variant-numeric: tabular-nums; }
+.pkg { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 5px; }
+.pkg code {
+  padding: 3px 8px; border-radius: 8px; color: var(--label); background: var(--fill);
+  box-shadow: inset 0 0 0 0.5px var(--sep); user-select: all;
+}
+
+/* 小号玻璃按钮：复制包名、复制报告、切过去看看 */
+.chip {
+  display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 11px; border: 0; border-radius: 14px;
+  font-size: 12.5px; font-weight: 600; color: var(--blue); cursor: pointer; white-space: nowrap;
+  background: var(--glass-hi); box-shadow: inset 0 0 0 0.5px var(--sep), inset 0 1px 0 var(--rim-b);
+  transition: transform 0.25s var(--ease-spring), background 0.2s;
+}
+.chip svg { width: 14px; height: 14px; flex: none; }
+.chip:hover { background: color-mix(in srgb, var(--blue) 12%, var(--glass-hi)); }
+.chip:active { transform: scale(0.94); }
+
+/* 主按钮：红色「停止 DSH」、绿色「我已完成，交回给 DSH」 */
+.cta {
+  --c: var(--red);
+  position: relative; width: 100%; min-height: 44px; margin-top: 12px; padding: 8px 14px; border: 0; border-radius: 22px;
+  display: flex; align-items: center; justify-content: center; gap: 7px;
+  font-size: 14.5px; font-weight: 700; letter-spacing: -0.2px; color: #fff; cursor: pointer; text-align: center;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.22), transparent 55%), var(--c);
+  box-shadow: 0 6px 18px color-mix(in srgb, var(--c) 38%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.35), inset 0 0 0 0.5px rgba(0, 0, 0, 0.08);
+  transition: transform 0.3s var(--ease-spring), filter 0.2s, opacity 0.2s;
+}
+.cta svg { width: 16px; height: 16px; flex: none; }
+.cta:hover { filter: brightness(1.06); }
+.cta:active:not(:disabled) { transform: scale(0.96); }
+.cta:disabled { opacity: 0.55; cursor: default; }
+.cta.go { --c: var(--green); margin-top: 0; }
+.cta kbd {
+  margin-left: 4px; padding: 2px 7px; border-radius: 7px; font: 600 11px/1.3 var(--mono); letter-spacing: 0;
+  color: #fff; background: rgba(255, 255, 255, 0.2); box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.35);
+}
+.cta:focus-visible, .chip:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+
+/* 协作提示：DSH 停下来等人做一步 */
+.handoff {
+  margin-top: 12px; padding: 12px; border-radius: 16px; display: grid; gap: 4px;
+  background: color-mix(in srgb, var(--brand) 11%, transparent);
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--brand) 32%, transparent);
+}
+.ho-why { margin: 0; font-size: 13.5px; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
+.ho-where { margin: 0; font-size: 12px; color: var(--label-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ho-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+.ho-acts .chip { height: 44px; border-radius: 22px; padding: 0 14px; }
+.ho-acts .cta { flex: 1 1 160px; width: auto; }
 
 .chain { display: flex; align-items: flex-start; margin-top: 14px; padding: 12px 4px 0; border-top: 0.5px solid var(--sep); }
 .node { flex: 1; min-width: 0; text-align: center; }

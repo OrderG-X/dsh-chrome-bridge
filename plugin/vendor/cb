@@ -3,9 +3,10 @@
  * cb — DSH Bridge 命令行
  *
  * 用法速查（<tab> 可以写 active，省略时默认 active）：
- *   cb status
- *   cb tabs
- *   cb eval   <tab> <js...>
+ *   cb doctor [--json]              一键排障体检（扩展 v1.15.0+）
+ *   cb status / cb version / cb tabs
+ *   cb find <关键词>                 按标题/网址找标签页
+ *   cb eval   <tab> <js...> / --file <本地 JS 文件>
  *   cb click  <tab> <x> <y>
  *   cb click-el   <tab> <选择器>
  *   cb click-text <tab> <文字>
@@ -42,6 +43,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import crypto from 'node:crypto'
+import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 // 和宿主同一个约定：只有当前用户进得去的 /tmp/dsh-bridge-<uid>/（Windows：%TEMP%\dsh-bridge）
@@ -108,11 +110,20 @@ function nudgeLegacyHost() {
       const token = fs.readFileSync(LEGACY_TOKEN, 'utf8').trim()
       const s = net.connect(LEGACY_SOCK)
       let sent = false
-      const end = () => { clearTimeout(timer); s.destroy(); resolve(sent) }
+      let refused = false
+      const cleanupDead = () => {
+        // 只清自己名下、确实 ECONNREFUSED 的残留；正在监听或别人的 socket 一律不碰。
+        try {
+          if (fs.lstatSync(LEGACY_SOCK).uid !== uid || fs.lstatSync(LEGACY_TOKEN).uid !== uid) return
+          fs.unlinkSync(LEGACY_SOCK)
+          fs.unlinkSync(LEGACY_TOKEN)
+        } catch {}
+      }
+      const end = () => { clearTimeout(timer); s.destroy(); if (refused) cleanupDead(); resolve(sent) }
       const timer = setTimeout(end, 3000)
       s.on('connect', () => { sent = true; s.write(JSON.stringify({ token, id: crypto.randomUUID(), op: 'reload', args: {} }) + '\n') })
       s.on('data', end)
-      s.on('error', end)
+      s.on('error', (e) => { refused = e.code === 'ECONNREFUSED'; end() })
       s.on('close', end)
     } catch { resolve(false) }
   })
@@ -150,7 +161,14 @@ async function call(op, args = {}, timeoutMs = 60000) {
       if (msg.ok) finish(resolve, msg.result)
       else finish(reject, new Error(msg.error || '未知错误'))
     })
-    sock.on('error', (e) => finish(reject, new Error(`连不上宿主：${e.message}`)))
+    sock.on('error', (e) => {
+      const hint = e.code === 'ECONNREFUSED'
+        ? '宿主进程已不在，socket 是残留；请重启 Chrome 或运行 `cb doctor`'
+        : e.code === 'ENOENT' ? '宿主进程已不在，socket 已消失；请重启 Chrome 或运行 `cb doctor`' : ''
+      const err = new Error(`连不上宿主：${e.message}${hint ? '。' + hint : ''}`)
+      err.code = e.code
+      finish(reject, err)
+    })
     sock.on('close', () => finish(reject, new Error('宿主连接被关掉了')))
     setTimeout(() => finish(reject, new Error(`等宿主超时（${Math.round(timeoutMs / 1000)}s）`)), timeoutMs)
   })
@@ -159,7 +177,7 @@ async function call(op, args = {}, timeoutMs = 60000) {
 async function resolveTab(spec) {
   if (spec && spec !== 'active') return Number(spec)
   const tabs = await call('tabs')
-  const act = tabs.find(t => t.active)
+  const act = tabs.find(t => t.active && t.focused) || tabs.find(t => t.active && !t.agentWindow) || tabs.find(t => t.active)
   if (!act) throw new Error('没有活动标签页')
   return act.id
 }
@@ -176,8 +194,14 @@ function cursorScript() {
   throw new Error('找不到 in-page-cursor.js（可用 DSH_CURSOR_JS 指定）')
 }
 
-function cursorArg() {
+async function cursorArg() {
   if (flags['no-cursor']) return {}
+  // v1.16.0 起由扩展加载包内的光标，旧版仍需要脚本。
+  const { version } = await call('version', {}, 1200).catch(() => ({}))
+  if (/^\d+(?:\.\d+){2,3}$/.test(version || '')) {
+    const [major, minor] = version.split('.').map(Number)
+    if (major > 1 || (major === 1 && minor >= 16)) return {}
+  }
   try { return { script: cursorScript() } } catch { return {} }
 }
 
@@ -192,6 +216,248 @@ const [cmd, ...rest] = positional
 
 const USAGE = `cb <命令> [参数]     用 cb help 看完整用法`
 
+function within(root, file) {
+  const rel = path.relative(root, file)
+  return rel === '' || (!rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel))
+}
+
+function validateUpload(file) {
+  const s = String(file)
+  const absolute = path.isAbsolute(s) || (WIN && /^\\\\[^\\]/.test(s))
+  if (!absolute) throw new Error(`不能上传相对路径：${s}；请改成绝对路径`)
+  if (s.split(/[\\/]/).some(seg => seg.startsWith('.'))) throw new Error(`不能上传隐藏文件或隐藏目录：${s}`)
+  let real
+  try { real = fs.realpathSync(s) } catch (e) { throw new Error(`上传文件不存在或不可访问：${s}（${e.code || e.message}）`) }
+  if (real.split(/[\\/]/).some(seg => seg.startsWith('.'))) throw new Error(`不能上传隐藏文件或隐藏目录：${real}`)
+  if (!fs.statSync(real).isFile()) throw new Error(`上传目标不是普通文件：${real}`)
+  if (process.env.DSH_CB_ALLOW_ANY_UPLOAD !== '1') {
+    const roots = [process.cwd(), os.tmpdir(), path.join(os.homedir(), 'Downloads')]
+      .map(root => { try { return fs.realpathSync(root) } catch { return null } }).filter(Boolean)
+    const key = p => WIN ? p.toLowerCase() : p
+    if (!roots.some(root => within(key(root), key(real)))) {
+      throw new Error(`上传路径不在当前目录、临时目录或 ~/Downloads 内：${real}；如确认安全，可显式设置 DSH_CB_ALLOW_ANY_UPLOAD=1`)
+    }
+  }
+  return real
+}
+
+function shotOutputPath(format) {
+  const explicit = typeof flags.out === 'string'
+  if (explicit) {
+    try { if (fs.lstatSync(flags.out).isSymbolicLink()) throw new Error(`--out 目标是软链接，拒绝覆盖：${flags.out}`) } catch (e) { if (e.code !== 'ENOENT') throw e }
+    return flags.out
+  }
+  let dir = os.tmpdir()
+  try {
+    if (fs.statSync(DIR).isDirectory()) { fs.accessSync(DIR, fs.constants.W_OK); dir = DIR }
+  } catch {}
+  return path.join(dir, `dsh-shot-${Date.now()}.${format === 'jpeg' ? 'jpg' : 'png'}`)
+}
+
+function writeShot(file, data) {
+  const nofollow = fs.constants.O_NOFOLLOW || 0
+  const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | nofollow, 0o600)
+  try {
+    if (!WIN) fs.fchmodSync(fd, 0o600)
+    fs.writeFileSync(fd, data)
+  } finally { fs.closeSync(fd) }
+}
+
+function chromeProfiles() {
+  const home = os.homedir()
+  const base = WIN
+    ? path.join(process.env.LOCALAPPDATA || path.join(home, 'AppData/Local'), 'Google/Chrome/User Data')
+    : process.platform === 'darwin'
+      ? path.join(home, 'Library/Application Support/Google/Chrome')
+      : path.join(home, '.config/google-chrome')
+  let entries = []
+  try { entries = fs.readdirSync(base, { withFileTypes: true }) } catch {}
+  return entries.filter(e => e.isDirectory() && (e.name === 'Default' || e.name.startsWith('Profile ')))
+    .map(e => path.join(base, e.name))
+}
+
+function chromeInstallations() {
+  const found = []
+  const localManifest = path.join(os.homedir(), 'dsh-bridge-extension/manifest.json')
+  try {
+    const m = JSON.parse(fs.readFileSync(localManifest, 'utf8'))
+    if (m.version) found.push({ id: 'mhlkjkblmdleplggfengldbdmkabloce', version: m.version, local: true, manifest: localManifest })
+  } catch {}
+  for (const profile of chromeProfiles()) {
+    const root = path.join(profile, 'Extensions')
+    let ids = []
+    try { ids = fs.readdirSync(root) } catch { continue }
+    for (const id of ids) {
+      const base = path.join(root, id)
+      let versions = []
+      try { versions = fs.readdirSync(base) } catch { continue }
+      for (const version of versions) {
+        const manifest = path.join(base, version, 'manifest.json')
+        try {
+          const m = JSON.parse(fs.readFileSync(manifest, 'utf8'))
+          if (/dsh\s*bridge/i.test(m.name || '') || id === 'bippcbbbipppmhjkjomgdnjbooecbimo') {
+            found.push({ id, version: m.version, local: false, manifest })
+          }
+        } catch {}
+      }
+    }
+  }
+  return found
+}
+
+function chromeRunning() {
+  try {
+    if (WIN) {
+      const text = execFileSync('tasklist', ['/FI', 'IMAGENAME eq chrome.exe', '/FO', 'CSV', '/NH'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 })
+      return /chrome\.exe/i.test(text) ? true : null
+    }
+    const names = process.platform === 'darwin' ? ['Google Chrome'] : ['chrome', 'chromium', 'google-chrome']
+    for (const name of names) {
+      try { execFileSync('pgrep', ['-x', name], { stdio: 'ignore', timeout: 5000 }); return true } catch (e) { if (e.status !== 1) return null }
+    }
+    return false
+  } catch { return null }
+}
+
+function nativeRegistration() {
+  if (WIN) {
+    try {
+      const value = execFileSync('reg', ['query', 'HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\com.dsh.bridge', '/ve'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }).trim()
+      return { ok: true, path: value.split(/\r?\n/).pop(), registry: true }
+    } catch (e) { return { ok: false, path: 'HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\com.dsh.bridge', error: e.code || e.message } }
+  }
+  const base = process.platform === 'darwin'
+    ? path.join(os.homedir(), 'Library/Application Support/Google/Chrome/NativeMessagingHosts')
+    : path.join(os.homedir(), '.config/google-chrome/NativeMessagingHosts')
+  const file = path.join(base, 'com.dsh.bridge.json')
+  try {
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'))
+    return { ok: Boolean(data.path && Array.isArray(data.allowed_origins)), path: file, data }
+  } catch (e) { return { ok: false, path: file, error: e.code || e.message } }
+}
+
+async function doctor() {
+  const checks = []
+  const add = (id, status, message, fix, details) => checks.push({ id, status, message, ...(fix ? { fix } : {}), ...(details !== undefined ? { details } : {}) })
+  const checkFile = (id, file, hint) => {
+    try {
+      const st = fs.statSync(file)
+      add(id, st.isFile() ? 'ok' : 'error', `${st.isFile() ? '存在' : '不是普通文件'}：${file}`, st.isFile() ? null : hint)
+    } catch (e) { add(id, e.code === 'ENOENT' ? 'error' : 'warn', `缺失或不可读：${file}`, hint, e.code) }
+  }
+
+  add('os', 'ok', `${os.type()} ${os.release()}（${process.platform} ${process.arch}）`)
+  const nodeMajor = Number(process.versions.node.split('.')[0])
+  add('node', nodeMajor >= 18 ? 'ok' : 'error', `Node ${process.versions.node}${nodeMajor >= 18 ? '' : '，要求 ≥18'}`, nodeMajor >= 18 ? null : '升级 Node.js 到 18 或更高版本后重试')
+  const sock = hostSock()
+  const socketLength = sock ? Buffer.byteLength(sock) : 0
+  const pathStatus = !WIN && socketLength > 107 ? 'error' : !WIN && socketLength > 103 ? 'warn' : 'ok'
+  add('socket-path', pathStatus, `DSH_BRIDGE_DIR=${DIR}；socket=${sock || '(Windows 管道待宿主启动)'}；路径 ${socketLength} 字节（Unix 建议 ≤103，上限 107）`,
+    pathStatus === 'ok' ? null : '缩短 DSH_BRIDGE_DIR 或 socket 文件名，避免 Unix socket 路径超限', { dir: DIR, socket: sock, bytes: socketLength })
+
+  const hostDir = path.join(os.homedir(), '.dsh/chrome-bridge/host')
+  const hostFile = path.join(hostDir, 'host.js')
+  const launcher = path.join(hostDir, WIN ? 'run.bat' : 'run.sh')
+  checkFile('host-file', hostFile, '重载或重启 DSH 插件以重新安装宿主')
+  checkFile('launcher', launcher, '重载或重启 DSH 插件以重新生成启动脚本')
+  const extManifest = path.join(os.homedir(), 'dsh-bridge-extension/manifest.json')
+  checkFile('extension-files', extManifest, '运行安装器或重载 DSH 插件，恢复 ~/dsh-bridge-extension')
+  let diskVersion = null
+  try { diskVersion = JSON.parse(fs.readFileSync(extManifest, 'utf8')).version || null } catch {}
+  const registration = nativeRegistration()
+  add('native-registration', registration.ok ? 'ok' : 'error', `${registration.ok ? '已注册' : '未注册或不可读'}：${registration.path}`,
+    registration.ok ? null : '重载 DSH 插件；macOS/Linux 检查 com.dsh.bridge.json，Windows 检查 HKCU 注册表', registration)
+
+  const launchError = path.join(hostDir, 'launch-error.txt')
+  try {
+    const text = fs.readFileSync(launchError, 'utf8').trim()
+    add('launch-error', 'error', `启动错误日志：${launchError}\n${text}`, '按上面错误修复 Node/启动脚本，然后重启 Chrome')
+  } catch (e) { add('launch-error', e.code === 'ENOENT' ? 'ok' : 'warn', '无启动错误日志', e.code === 'ENOENT' ? null : `无法读取 ${launchError}：${e.code || e.message}`) }
+
+  const running = chromeRunning()
+  add('chrome', running === true ? 'ok' : running === false ? 'error' : 'warn',
+    running === true ? 'Chrome 正在运行' : running === false ? '未检测到 Chrome 进程' : '无法确认 Chrome 进程状态',
+    running === true ? null : '启动 Chrome 并打开扩展；若已启动，请运行 cb doctor --json 查看其他项')
+  const installs = chromeInstallations()
+  const local = installs.some(i => i.local)
+  const other = installs.some(i => !i.local)
+  add('extension-install', local && other ? 'warn' : installs.length ? 'ok' : 'warn',
+    installs.length ? `检测到扩展：${installs.map(i => `v${i.version}${i.local ? '（本地解压）' : '（商店/其他）'}`).join('、')}` : '未能从 Chrome 用户目录确认扩展安装',
+    local && other ? '商店版与本地解压版可能同时抢 native host/socket；请只在 chrome://extensions 保留一个 DSH Bridge' : installs.length ? null : '打开 chrome://extensions，确认 DSH Bridge 已启用', installs)
+
+  add('token', fs.existsSync(TOKEN_FILE) ? 'ok' : 'error', `${fs.existsSync(TOKEN_FILE) ? '存在' : '缺失'}：${TOKEN_FILE}`,
+    fs.existsSync(TOKEN_FILE) ? null : '重启 Chrome 让扩展拉起宿主；若 Chrome 已开，检查启动错误日志')
+  add('socket', sock && (WIN || fs.existsSync(sock)) ? 'ok' : 'error', `${sock && (WIN || fs.existsSync(sock)) ? '存在' : '缺失'}：${sock || TOKEN_FILE}`,
+    sock && (WIN || fs.existsSync(sock)) ? null : '重启 Chrome；若路径存在但连接被拒绝，说明是残留死 socket')
+  let status = null
+  try {
+    status = await call('status', {}, 4000)
+    add('host-status', 'ok', `宿主连通：pid ${status.pid}，扩展${status.extConnected ? '已连接' : '未连接'}`, status.extConnected ? null : '打开 Chrome 扩展弹窗，确认 DSH Bridge 已启用且未暂停', status)
+  } catch (e) {
+    add('host-status', 'error', `宿主连通失败：${e.message}`, e.code === 'ECONNREFUSED' ? '宿主进程已不在，socket 是残留；请重启 Chrome，或清理残留后重试' : '重启 Chrome，并确认扩展与 native host 注册正常', { code: e.code || null })
+  }
+  if (status?.extConnected) {
+    try {
+      const d = await call('diagnostics', {}, 4000)
+      const errorCount = d.recentErrorCount ?? d.errorCount ?? (Array.isArray(d.recentErrors) ? d.recentErrors.length : null)
+      const reasons = [
+        d.disconnectReason && `断连 ${d.disconnectReason}`,
+        d.pauseReason && `暂停 ${d.pauseReason}`,
+      ].filter(Boolean)
+      const message = [
+        `扩展诊断（受控页 ${d.attachedCount ?? '未知'}，最近错误 ${errorCount ?? '未知'} 条）`,
+        ...reasons,
+      ].join('；')
+      add('ext-diagnostics', 'ok', message, null, d)
+    } catch (e) {
+      const unsupported = /未知操作|unknown (?:operation|op)/i.test(e.message)
+      add('ext-diagnostics', 'warn', unsupported ? '旧版扩展不支持内部诊断' : `无法读取扩展内部诊断：${e.message}`,
+        unsupported ? '升级扩展至 v1.16+，获得完整内部诊断' : null)
+    }
+  }
+  let runningVersion = null
+  try {
+    const v = await call('version', {}, 4000)
+    runningVersion = v.version
+    add('host-version', 'ok', `运行中扩展 v${v.version}`, null, v)
+  } catch (e) { add('host-version', 'error', `无法读取运行中扩展版本：${e.message}`, '确认 Chrome 中 DSH Bridge 已启用，然后重试', { code: e.code || null }) }
+  try {
+    const p = await call('panel', {}, 4000)
+    add('host-panel', 'ok', `面板状态：v${p.version}，${p.paused ? '已暂停' : '控制中'}`, p.paused ? '在 Chrome 扩展弹窗中恢复控制' : null, p)
+  } catch (e) { add('host-panel', 'error', `无法读取扩展面板状态：${e.message}`, '重启 Chrome；旧版扩展若不支持 panel，请升级扩展', { code: e.code || null }) }
+  add('version-drift', runningVersion && diskVersion ? (runningVersion === diskVersion ? 'ok' : 'warn') : 'warn',
+    runningVersion && diskVersion ? `磁盘扩展 v${diskVersion} / 运行中扩展 v${runningVersion}${runningVersion === diskVersion ? '，一致' : '，存在版本漂移'}` : `版本对账缺少一侧：磁盘 ${diskVersion || '未知'} / 运行中 ${runningVersion || '未知'}`,
+    runningVersion && diskVersion && runningVersion !== diskVersion ? '在 chrome://extensions 重新加载本地扩展，或重启 Chrome' : null,
+    { disk: diskVersion, running: runningVersion })
+
+  for (const suffix of ['', '.1']) {
+    const log = process.env.DSH_BRIDGE_LOG || path.join(DIR, 'dsh-bridge.log')
+    const file = suffix ? log + suffix : log
+    try {
+      const lines = fs.readFileSync(file, 'utf8').trim().split(/\r?\n/).slice(-5)
+      add(`host-log${suffix}`, 'ok', `宿主日志最后 5 行：${file}\n${lines.join('\n')}`, null, { file, lines })
+    } catch (e) { add(`host-log${suffix}`, e.code === 'ENOENT' ? 'ok' : 'warn', `无宿主日志：${file}`, e.code === 'ENOENT' ? null : `无法读取日志：${e.code || e.message}`) }
+  }
+
+  const failed = checks.filter(c => c.status === 'error')
+  const warned = checks.filter(c => c.status === 'warn')
+  const healthy = status && status.extConnected && !failed.length
+  const summary = healthy ? '宿主与扩展连通正常，可以继续使用 cb' : failed.length
+    ? `体检发现 ${failed.length} 个错误${warned.length ? `、${warned.length} 个警告` : ''}，先修复标红项`
+    : `宿主尚未完全连通${warned.length ? `，另有 ${warned.length} 个警告` : ''}`
+  const next = healthy ? 'cb tabs' : status && status.extConnected ? 'cb version' : 'cb status'
+  const report = { ok: Boolean(healthy), summary, next, checks }
+  if (JSON_OUT) console.log(JSON.stringify(report, null, 2))
+  else {
+    const icons = { ok: '✅', warn: '⚠️', error: '❌' }
+    for (const c of checks) {
+      console.log(`${icons[c.status]} ${c.message}`)
+      if (c.fix) console.log(`   修复：${c.fix}`)
+    }
+    console.log(`\n${healthy ? '✅' : failed.length ? '❌' : '⚠️'} ${summary}；下一步：${next}`)
+  }
+}
+
 async function main() {
   if (!cmd || cmd === 'help' || flags.help) {
     console.log(fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').split('*/')[0].replace(/^\/\*\*?/, '').replace(/^ \* ?/gm, '').trim())
@@ -199,6 +465,10 @@ async function main() {
   }
 
   switch (cmd) {
+    case 'doctor': {
+      await doctor()
+      return
+    }
     case 'status': {
       const s = await call('status')
       out(`宿主 pid ${s.pid} | 扩展连接: ${s.extConnected ? '✅' : '❌'} | socket ${s.socket}`, s)
@@ -239,8 +509,11 @@ async function main() {
     }
     case 'eval': {
       const [tabSpec, ...jsParts] = rest
-      let expr = flags.file ? fs.readFileSync(String(flags.file), 'utf8') : jsParts.join(' ')
-      if (!expr) die('用法: cb eval <tab> <js>')
+      if (flags.file && !tabSpec) die('用法: cb eval <tab> --file <path>')
+      let expr
+      try { expr = flags.file ? fs.readFileSync(path.resolve(String(flags.file)), 'utf8') : jsParts.join(' ') }
+      catch (e) { die(`读取 --file 失败：${e.message}`) }
+      if (!expr.trim()) die('用法: cb eval <tab> <js> 或 cb eval <tab> --file <path>（文件不能为空）')
       const tabId = await resolveTab(tabSpec)
       const r = await call('eval', { tabId, expression: expr })
       out(typeof r.value === 'string' ? r.value : JSON.stringify(r.value, null, 2), r)
@@ -266,7 +539,7 @@ async function main() {
       const [tabSpec, x, y] = rest
       if (x === undefined) die('用法: cb click <tab> <x> <y>')
       const tabId = await resolveTab(tabSpec)
-      const r = await call('click', { tabId, x: Number(x), y: Number(y), clickCount: Number(flags.count || 1), ...cursorArg() })
+      const r = await call('click', { tabId, x: Number(x), y: Number(y), clickCount: Number(flags.count || 1), ...await cursorArg() })
       out(`点了 (${r.x}, ${r.y})`, r)
       return
     }
@@ -274,7 +547,7 @@ async function main() {
       const [tabSpec, sel] = rest
       if (!sel) die('用法: cb click-el <tab> <选择器>')
       const tabId = await resolveTab(tabSpec)
-      const r = await call('clickEl', { tabId, selector: sel, ...cursorArg() })
+      const r = await call('clickEl', { tabId, selector: sel, ...await cursorArg() })
       out(`点了 ${r.target.tag}「${r.target.text}」 @ (${r.x}, ${r.y})`, r)
       return
     }
@@ -283,7 +556,7 @@ async function main() {
       const text = txt.join(' ')
       if (!text) die('用法: cb click-text <tab> <文字>')
       const tabId = await resolveTab(tabSpec)
-      const r = await call('clickText', { tabId, text, exact: !flags.fuzzy, index: Number(flags.index || 0), ...cursorArg() })
+      const r = await call('clickText', { tabId, text, exact: !flags.fuzzy, index: Number(flags.index || 0), ...await cursorArg() })
       out(`点了 ${r.target.tag}「${r.target.text}」 @ (${r.x}, ${r.y})`, r)
       return
     }
@@ -291,7 +564,7 @@ async function main() {
       const [tabSpec, ...txt] = rest
       const text = txt.join(' ')
       const tabId = await resolveTab(tabSpec)
-      const r = await call('type', { tabId, text, selector: flags.into || undefined, ...cursorArg() })
+      const r = await call('type', { tabId, text, selector: flags.into || undefined, ...await cursorArg() })
       out(`输入了 ${r.typed} 个字符`, r)
       return
     }
@@ -390,9 +663,10 @@ async function main() {
     }
     case 'upload': {
       const [tabSpec, sel, ...files] = rest
-      if (!sel || !files.length) die('用法: cb upload <tab> <选择器> <文件...>')
+      if (!sel || !files.length) die('用法: cb upload <tab> <选择器> <文件...>（仅允许当前目录、临时目录、~/Downloads 内的普通文件）')
+      const safeFiles = files.map(validateUpload)
       const tabId = await resolveTab(tabSpec)
-      const r = await call('upload', { tabId, selector: sel, files })
+      const r = await call('upload', { tabId, selector: sel, files: safeFiles })
       out(`塞了 ${r.files.length} 个文件进 ${r.selector}`, r)
       return
     }
@@ -405,16 +679,16 @@ async function main() {
       return
     }
     case 'shot': {
-      const tabId = await resolveTab(rest[0])
       const format = flags.format === 'jpeg' ? 'jpeg' : 'png'
+      const file = shotOutputPath(format)
+      const tabId = await resolveTab(rest[0])
       const r = await call('shot', {
         tabId, format,
         quality: flags.quality ? Number(flags.quality) : undefined,
         full: !!flags.full,
         selector: flags.sel || undefined,
       }, 90000)
-      const file = String(flags.out || path.join(WIN ? os.tmpdir() : '/tmp', `dsh-shot-${Date.now()}.${format === 'jpeg' ? 'jpg' : 'png'}`))
-      fs.writeFileSync(file, Buffer.from(r.data, 'base64'))
+      writeShot(file, Buffer.from(r.data, 'base64'))
       out(file, { file, format, url: r.url, title: r.title, bytes: fs.statSync(file).size, full: r.full, clip: r.clip })
       return
     }
@@ -436,7 +710,7 @@ async function main() {
       const [tabSpec, action, x, y] = rest
       if (!action) die('用法: cb cursor <tab> move|click|hide [x] [y]')
       const tabId = await resolveTab(tabSpec)
-      const r = await call('cursor', { tabId, script: cursorScript(), action, x: Number(x), y: Number(y) })
+      const r = await call('cursor', { tabId, ...await cursorArg(), action, x: Number(x), y: Number(y) })
       out(`光标 ${action}${x !== undefined ? ` → (${x}, ${y})` : ''}`, r)
       return
     }

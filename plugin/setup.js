@@ -85,6 +85,25 @@ export function paths(home = os.homedir(), platform = process.platform) {
   }
 }
 
+// Chrome Stable 总是注册。其余浏览器只使用已经存在的用户数据目录。
+function browserDirs(home, platform = process.platform) {
+  const stable = paths(home, platform).chromeDir
+  const mac = platform === 'darwin'
+  const win = platform === 'win32'
+  const root = win ? path.dirname(path.dirname(path.dirname(stable))) :
+    path.join(home, mac ? 'Library/Application Support' : '.config')
+  const names = win ? ['Google/Chrome Beta/User Data', 'Google/Chrome SxS/User Data', 'Google/Chrome Dev/User Data',
+    'Microsoft/Edge/User Data', 'BraveSoftware/Brave-Browser/User Data', 'Chromium/User Data', 'Vivaldi/User Data'] :
+    mac ? ['Google/Chrome Beta', 'Google/Chrome Canary', 'Google/Chrome Dev', 'Microsoft Edge',
+      'BraveSoftware/Brave-Browser', 'Arc/User Data', 'Chromium', 'Vivaldi'] :
+      ['google-chrome-beta', 'google-chrome-canary', 'google-chrome-unstable', 'microsoft-edge',
+        'BraveSoftware/Brave-Browser', 'arc', 'chromium', 'vivaldi']
+  const discovered = names.map((name) => path.join(root, name)).filter((dir) => {
+    try { return fs.statSync(dir).isDirectory() } catch { return false }
+  })
+  return [stable, ...discovered]
+}
+
 /**
  * 扩展 ID：由 manifest.json 里的公钥（key）推导，每台机器都一样。
  * 算法与 Chrome / install.sh 一致：sha256(DER) 前 16 字节 → 每个 nibble 映射成 a..p。
@@ -92,14 +111,32 @@ export function paths(home = os.homedir(), platform = process.platform) {
  */
 export function extensionId(manifestFile) {
   const key = JSON.parse(fs.readFileSync(manifestFile, 'utf8')).key
+  if (!key || typeof key !== 'string') return null
   const hex = crypto.createHash('sha256').update(Buffer.from(key, 'base64')).digest('hex').slice(0, 32)
   return [...hex].map((c) => String.fromCharCode(97 + parseInt(c, 16))).join('')
 }
 
-function copyFile(src, dest, mode) {
+function atomicWrite(dest, body, mode = 0o644) {
   fs.mkdirSync(path.dirname(dest), { recursive: true })
-  fs.copyFileSync(src, dest)
-  if (mode) fs.chmodSync(dest, mode)
+  const tmp = `${dest}.tmp.${process.pid}`
+  const fd = fs.openSync(tmp, 'wx', mode)
+  try {
+    try { fs.writeFileSync(fd, body) } finally { fs.closeSync(fd) }
+    fs.renameSync(tmp, dest)
+  } finally { fs.rmSync(tmp, { force: true }) }
+}
+
+function syncFile(src, dest, mode = 0o644) {
+  const body = fs.readFileSync(src)
+  try {
+    if (fs.readFileSync(dest).equals(body) &&
+        (process.platform === 'win32' || (fs.statSync(dest).mode & 0o777) === mode)) return
+  } catch (e) { if (e.code !== 'ENOENT') throw e }
+  atomicWrite(dest, body, mode)
+}
+
+function readText(file) {
+  try { return fs.readFileSync(file, 'utf8') } catch (e) { if (e.code !== 'ENOENT') throw e; return null }
 }
 
 /** vendor 树的内容指纹：内容没变就整段跳过，插件每次启动都调它也不会抖动。 */
@@ -134,15 +171,16 @@ function allPresent(src, dest) {
  * 最终还是看宿主连不连得上。返回 { id, profile, version } 或 null；读不到就当没装。
  */
 export function storeExtension(home = os.homedir()) {
-  const { chromeDir } = paths(home)
-  let profiles = []
-  try { profiles = fs.readdirSync(chromeDir).filter((n) => n === 'Default' || /^Profile \d+$/.test(n)) } catch {}
-  for (const profile of profiles) {
-    for (const id of STORE_EXT_IDS) {
-      try {
-        const vers = fs.readdirSync(path.join(chromeDir, profile, 'Extensions', id)).filter((v) => !v.startsWith('.'))
-        if (vers.length) return { id, profile, version: vers.sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).pop().replace(/_\d+$/, '') }
-      } catch {}
+  for (const chromeDir of browserDirs(home)) {
+    let profiles = []
+    try { profiles = fs.readdirSync(chromeDir).filter((n) => n === 'Default' || /^Profile \d+$/.test(n)) } catch {}
+    for (const profile of profiles) {
+      for (const id of STORE_EXT_IDS) {
+        try {
+          const vers = fs.readdirSync(path.join(chromeDir, profile, 'Extensions', id)).filter((v) => !v.startsWith('.'))
+          if (vers.length) return { id, profile, version: vers.sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).pop().replace(/_\d+$/, '') }
+        } catch {}
+      }
     }
   }
   return null
@@ -178,17 +216,24 @@ const bat = (s) => String(s).replace(/%/g, '%%')
  * primary 用 %~dp0 拼：用户目录带中文时，脚本里直接写中文路径 cmd 会读错（CI 实测），%~dp0 是 cmd 自己算的，不会错。
  * DSH 升级换了路径，插件下次加载会重写这个文件。路径可能带中文，先把代码页切到 UTF-8 再读后面的行。
  */
-export function winLauncher(execPath = process.execPath, electron = Boolean(process.versions.electron), primary = null) {
+export function winLauncher(execPath = process.execPath, electron = Boolean(process.versions.electron), primary = null, cli = false) {
   return [
     '@echo off',
     'chcp 65001 >nul',
-    'setlocal',
+    'setlocal DisableDelayedExpansion',
+    'set "FOUND_NODE="',
     ...(electron ? ['set ELECTRON_RUN_AS_NODE=1'] : []),
     ...(primary ? [`set "N=%~dp0${primary}"`, `if not exist "%N%" set "N=${bat(execPath)}"`] : [`set "N=${bat(execPath)}"`]),
     'if defined DSH_BRIDGE_NODE set "N=%DSH_BRIDGE_NODE%"',
-    'if not exist "%N%" for %%I in (node.exe) do set "N=%%~$PATH:I"',
+    ...(cli ? ['if not exist "%N%" for %%I in ("%USERPROFILE%\\.dsh\\chrome-bridge\\host\\node-*.exe") do if exist "%%~fI" set "N=%%~fI"'] : []),
+    ...['%ProgramFiles%\\nodejs', '%LOCALAPPDATA%\\Programs\\nodejs', '%VOLTA_HOME%', '%NVM_SYMLINK%'].map((dir) =>
+      `if not exist "%N%" if defined ${dir.split('%')[1]} if exist "${dir}\\node.exe" set "N=${dir}\\node.exe"`),
+    'if not exist "%N%" for /f "delims=" %%I in (\'where node.exe 2^>nul\') do if not defined FOUND_NODE set "FOUND_NODE=%%I"',
+    'if not exist "%N%" if defined FOUND_NODE set "N=%FOUND_NODE%"',
+    'if not exist "%N%" (>"%~dp0launch-error.txt" echo Node.js not found. Set DSH_BRIDGE_NODE. & exit /b 1)',
+    'if exist "%~dp0launch-error.txt" del /q "%~dp0launch-error.txt" >nul 2>&1',
     // 宿主退出后马上 exit /b：cmd 不再回头读这个文件（文件可能已被改写，见 restartStaleHosts）
-    '"%N%" "%~dp0host.js" %* & exit /b',
+    `"%N%" "%~dp0${cli ? 'cb' : 'host.js'}" %* & exit /b`,
     '',
   ].join('\r\n')
 }
@@ -355,6 +400,7 @@ export async function restartStaleHosts(hostDir, keep, {
     const { pid, exe } = host
     const until = Date.now() + waitMs
     let idleSince = null
+    let delay = pollMs
     let foreign = 0
     const ask = async () => {
       const st = await probe(host)
@@ -364,7 +410,7 @@ export async function restartStaleHosts(hostDir, keep, {
     }
     const ready = () => idleSince !== null && Date.now() - idleSince >= idleMs
     while (Date.now() < until) {
-      await ask()
+      let status = await ask()
       if (foreign >= foreignTries) { log(`问不到旧宿主 ${pid}，这次不动它（${exe}），下次加载再看`); return false }
       if (ready()) {
         // 慢的（PowerShell 列进程）放在前面，最后一次问和结束之间不夹别的
@@ -376,13 +422,16 @@ export async function restartStaleHosts(hostDir, keep, {
         if (!fresh) return true   // 自己走了
         if (fresh.hosts > 1) { log(multi(fresh)); return false }
         await sleep(1000)
-        if (await ask() === 'idle' && ready()) {
+        status = await ask()
+        if (status === 'idle' && ready()) {
           const ok = await kill(fresh)
           log(ok ? `换下了还在用旧程序跑的宿主 ${pid}（${exe}）` : `结束旧宿主 ${pid} 失败（${exe}）`)
           return ok
         }
       }
-      await sleep(pollMs)
+      if (status !== 'busy') delay = pollMs
+      await sleep(Math.min(delay, Math.max(0, until - Date.now())))
+      if (status === 'busy') delay = Math.min(30_000, delay * 2)
     }
     log(`旧宿主 ${pid} 一直没空，这次不换（${exe}），下次加载再试`)
     return false
@@ -415,14 +464,35 @@ export function unixLauncher(execPath = process.execPath, electron = Boolean(pro
     'if [ -n "$DSH_BRIDGE_NODE" ] && [ -x "$DSH_BRIDGE_NODE" ]; then go "$DSH_BRIDGE_NODE" "$@"; fi',
     `if [ -x "$DSH_NODE" ]; then ${electron ? 'export ELECTRON_RUN_AS_NODE=1; ' : ''}go "$DSH_NODE" "$@"; fi`,
     '',
-    'for N in /usr/local/bin/node "$HOME/.local/bin/node" /opt/homebrew/bin/node /usr/bin/node \\',
-    '  "$HOME/.volta/bin/node" "$HOME/.asdf/shims/node" "$HOME/.local/share/mise/shims/node"; do',
+    'latest_node() {',
+    '  base="$1"; suffix="$2"; prefix="${3#v}"',
+    '  for dir in "$base"/v[0-9]*; do',
+    '    ver="${dir##*/v}"',
+    '    case "$ver." in "$prefix".*) ;; *) [ -z "$prefix" ] || continue ;; esac',
+    '    [ -x "$dir/$suffix" ] && printf \'%s\\n\' "$ver"',
+    '  done | LC_ALL=C sort -t. -k1,1nr -k2,2nr -k3,3nr | head -n 1',
+    '}',
+    'NVM="${NVM_DIR:-$HOME/.nvm}"',
+    'alias=$(cat "$NVM/alias/default" 2>/dev/null)',
+    'depth=0',
+    'while [ "$depth" -lt 8 ]; do',
+    '  case "$alias" in lts/*) ;; *[!a-zA-Z0-9_-]*|\'\') break ;; esac',
+    '  case "$alias" in *..*) break ;; esac',
+    '  [ -f "$NVM/alias/$alias" ] || break',
+    '  alias=$(cat "$NVM/alias/$alias"); depth=$((depth + 1))',
+    'done',
+    'base="$NVM/versions/node"',
+    'ver=$(latest_node "$base" bin/node "$alias")',
+    '[ -n "$ver" ] || ver=$(latest_node "$base" bin/node "")',
+    'if [ -n "$ver" ]; then go "$base/v$ver/bin/node" "$@"; fi',
+    'for base in "${FNM_DIR:-$HOME/.local/share/fnm}" "$HOME/Library/Application Support/fnm"; do',
+    '  if [ -x "$base/aliases/default/bin/node" ]; then go "$base/aliases/default/bin/node" "$@"; fi',
+    '  ver=$(latest_node "$base/node-versions" installation/bin/node "")',
+    '  if [ -n "$ver" ]; then go "$base/node-versions/v$ver/installation/bin/node" "$@"; fi',
+    'done',
+    'for N in /usr/local/bin/node "$HOME/.local/bin/node" /opt/homebrew/bin/node /usr/bin/node /opt/local/bin/node "$HOME/.nodenv/shims/node" "$HOME/.nix-profile/bin/node" "$HOME/.volta/bin/node" "$HOME/.asdf/shims/node" "$HOME/.local/share/mise/shims/node"; do',
     '  if [ -x "$N" ]; then go "$N" "$@"; fi',
     'done',
-    'for N in "$HOME"/.nvm/versions/node/*/bin/node; do',
-    '  if [ -x "$N" ]; then LAST="$N"; fi',
-    'done',
-    'if [ -n "$LAST" ]; then go "$LAST" "$@"; fi',
     'N="$(command -v node 2>/dev/null)"',
     'if [ -n "$N" ]; then go "$N" "$@"; fi',
     '',
@@ -435,19 +505,25 @@ export function unixLauncher(execPath = process.execPath, electron = Boolean(pro
 }
 
 /** 装好了没有（只看落盘结果，不管 Chrome 有没有加载扩展）。 */
+const stateCache = new Map()
+
 export function installState(home = os.homedir()) {
+  const cached = stateCache.get(home)
+  if (cached && Date.now() - cached.at < 30_000) return { ...cached.state }
   const p = paths(home)
   let extId = null
   try { extId = extensionId(path.join(p.extDir, 'manifest.json')) } catch {}
-  return {
+  const state = {
     ...p,
     extId,
-    extensionCopied: !!extId,
+    extensionCopied: fs.existsSync(path.join(p.extDir, 'manifest.json')),
     hostCopied: fs.existsSync(p.launcher),
-    registered: fs.existsSync(p.nmFile) && (process.platform !== 'win32' || regValue(REG_KEYS[0]) !== null),
+    registered: fs.existsSync(p.nmFile) && (process.platform !== 'win32' || regValue(REG_KEYS[0]) === p.nmFile),
     vendor: fs.existsSync(vendorDir()),
     store: storeExtension(home),
   }
+  stateCache.set(home, { state, at: Date.now() })
+  return { ...state }
 }
 
 /**
@@ -457,10 +533,11 @@ export function installState(home = os.homedir()) {
  *   1. 扩展 → ~/dsh-bridge-extension（Chrome「加载已解压」要选它，所以必须可见、稳定）
  *   2. 原生宿主 → ~/.dsh/chrome-bridge/host/（注册文件指向这里）
  *   3. 写注册文件 NativeMessagingHosts/com.dsh.bridge.json（allowed_origins 绑定固定扩展 ID）
- *   4. 顺带落一个 cb CLI + 页内光标脚本（可选，失败不影响主流程；不碰 ~/.dsh/skills）
+ *   4. 同步浏览器技能、cb CLI 和页内光标脚本
  */
 export function ensureInstalled(options = {}) {
   const home = options.home || os.homedir()
+  stateCache.delete(home)
   const vendor = options.vendor || vendorDir()
   const p = paths(home)
   const out = { ok: false, changed: false, home, vendor, ...p }
@@ -486,11 +563,10 @@ export function ensureInstalled(options = {}) {
       description: 'dsh-chrome-bridge native host (local browser control)',
       path: p.launcher,
       type: 'stdio',
-      allowed_origins: [extId, ...STORE_EXT_IDS].map((id) => `chrome-extension://${id}/`),
+      allowed_origins: [extId, ...STORE_EXT_IDS].filter(Boolean).map((id) => `chrome-extension://${id}/`),
     }, null, 2)}\n`
 
-    let nmPrev = null
-    try { nmPrev = fs.readFileSync(p.nmFile, 'utf8') } catch {}
+    const manifests = win ? [p.nmFile] : browserDirs(home).map((dir) => path.join(dir, 'NativeMessagingHosts', HOST_NAME + '.json'))
     // 桌面版（Electron）在 Windows 上：宿主改用复制到宿主目录的独立 node，别占着 DSH 安装目录（issue #3）
     const primary = win && process.versions.electron ? hostNode(p.hostDir) : null
     const launcherBody = win ? winLauncher(process.execPath, Boolean(process.versions.electron), primary && path.basename(primary)) : unixLauncher()
@@ -498,26 +574,24 @@ export function ensureInstalled(options = {}) {
     try { launcherPrev = fs.readFileSync(p.launcher, 'utf8') } catch {}
     const restartMark = path.join(p.hostDir, 'restart-hosts.pending')
     const regOk = !win || REG_KEYS.every((k) => regValue(k) === p.nmFile)
-    const upToDate = prev === stamp && nmPrev === nmBody && launcherPrev === launcherBody && regOk
-      && allPresent(vExt, p.extDir) && allPresent(vHost, p.hostDir)
+    const upToDate = !options.force && prev === stamp && manifests.every((f) => readText(f) === nmBody) && launcherPrev === launcherBody && regOk
+      && allPresent(vExt, p.extDir) && fs.existsSync(path.join(p.hostDir, 'host.js'))
     if (!upToDate) {
       fs.mkdirSync(p.extDir, { recursive: true })
       fs.cpSync(vExt, p.extDir, { recursive: true, force: true })
       fs.mkdirSync(p.hostDir, { recursive: true })
-      fs.cpSync(vHost, p.hostDir, { recursive: true, force: true })
+      atomicWrite(path.join(p.hostDir, 'host.js'), fs.readFileSync(path.join(vHost, 'host.js')))
       // 换了 node：先记一笔「还有旧宿主要换」再写启动脚本（后面哪步失败了，下次加载也还记得要换），换完才删
       if (primary && launcherPrev !== launcherBody) fs.writeFileSync(restartMark, `${primary}\n`)
-      fs.writeFileSync(p.launcher, launcherBody)
-      if (!win) fs.chmodSync(p.launcher, 0o755)
+      atomicWrite(p.launcher, launcherBody, win ? 0o644 : 0o755)
       fs.rmSync(path.join(p.hostDir, 'launch-error.txt'), { force: true })   // 上回拉不起来的原因：脚本重写了就作废
-      fs.mkdirSync(p.nmDir, { recursive: true })
-      fs.writeFileSync(p.nmFile, nmBody)
+      for (const file of manifests) atomicWrite(file, nmBody)
       if (win) {
         for (const k of REG_KEYS) {
           execFileSync('reg', ['add', k, '/ve', '/t', 'REG_SZ', '/d', p.nmFile, '/f'], { stdio: 'ignore', windowsHide: true })
         }
       }
-      fs.writeFileSync(p.stampFile, `${stamp}\n`)
+      atomicWrite(p.stampFile, `${stamp}\n`)
       out.changed = true
     }
     if (primary && fs.existsSync(restartMark)) {
@@ -528,12 +602,17 @@ export function ensureInstalled(options = {}) {
     }
 
     // ── 可选件：cb CLI、页内光标脚本 —— 失败只是少个便利，不该让安装失败 ──
-    // 刻意不动 ~/.dsh/skills：那是全局 agent 行为，装了插件就有原生 browser_* 工具，不需要它。
+    const skill = readText(path.join(vendor, 'skill/SKILL.md'))
+    if (skill !== null && fs.existsSync(p.skillFile) && skill !== readText(p.skillFile)) {
+      atomicWrite(p.skillFile, skill)
+      out.changed = true
+    }
     try {
-      copyFile(path.join(vendor, 'cb'), p.cb, win ? undefined : 0o755)
+      syncFile(path.join(vendor, 'cb'), p.cb, win ? 0o644 : 0o755)
       if (win) {
-        // Windows 没有 shebang：旁边放个 cb.cmd（用 PATH 里的 node），也不去建 ~/.local/bin 的软链接
-        fs.writeFileSync(`${p.cb}.cmd`, '@echo off\r\nnode "%~dp0cb" %*\r\n')
+        // Windows 通过同目录的 cb.cmd 查找 node 并执行 cb。
+        const shim = winLauncher(process.execPath, Boolean(process.versions.electron), primary && `..\\chrome-bridge\\host\\${path.basename(primary)}`, true)
+        if (readText(p.cb + '.cmd') !== shim) atomicWrite(p.cb + '.cmd', shim)
       } else {
         fs.mkdirSync(path.dirname(p.cbLink), { recursive: true })
         // ~/.local/bin/cb 可能是用户自己的另一个 cb：只在还没有时建链接；指向我们的链接本来就对，
@@ -544,13 +623,51 @@ export function ensureInstalled(options = {}) {
       }
     } catch {}
     try {
-      copyFile(path.join(vendor, 'in-page-cursor.js'), p.cursorFile)
+      syncFile(path.join(vendor, 'in-page-cursor.js'), p.cursorFile)
     } catch {}
 
     return { ...out, ok: true, changed: out.changed, extId, nmFile: p.nmFile }
   } catch (e) {
     return { ...out, reason: (e && e.message) || String(e) }
   }
+}
+
+export function uninstall(home = os.homedir()) {
+  const p = paths(home)
+  const win = process.platform === 'win32'
+  stateCache.delete(home)
+  if (win) {
+    for (const key of REG_KEYS) {
+      if (regValue(key) === p.nmFile) execFileSync('reg', ['delete', key, '/f'], { stdio: 'ignore', windowsHide: true })
+    }
+  } else {
+    for (const dir of browserDirs(home)) fs.rmSync(path.join(dir, 'NativeMessagingHosts', HOST_NAME + '.json'), { force: true })
+  }
+  for (const name of ['cb', 'dsh-chrome-bridge']) {
+    const target = path.join(home, '.dsh/bin', name)
+    const link = path.join(home, '.local/bin', name)
+    if (fs.lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink() &&
+        path.resolve(path.dirname(link), fs.readlinkSync(link)) === target) fs.unlinkSync(link)
+    fs.rmSync(target, { force: true })
+  }
+  for (const file of [p.cb + '.cmd', p.skillFile, p.cursorFile]) fs.rmSync(file, { force: true })
+  for (const dir of [path.dirname(p.skillFile), path.dirname(p.cursorFile)]) {
+    try { fs.rmdirSync(dir) } catch (e) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(e.code)) throw e }
+  }
+  for (const dir of [p.bridge, p.extDir]) fs.rmSync(dir, { recursive: true, force: true })
+  if (path.resolve(home) === path.resolve(os.homedir())) {
+    const dir = process.env.DSH_BRIDGE_DIR || (win ? path.join(os.tmpdir(), 'dsh-bridge') : `/tmp/dsh-bridge-${process.getuid()}`)
+    const st = fs.lstatSync(dir, { throwIfNoEntry: false })
+    if (st?.isDirectory() && (win || st.uid === process.getuid())) {
+      for (const item of ['dsh-bridge.sock', 'dsh-bridge.token', 'dsh-bridge.log', 'dsh-bridge.log.1', 'plugin.log']) {
+        fs.rmSync(path.join(dir, item), { force: true })
+      }
+      if (!process.env.DSH_BRIDGE_DIR) {
+        try { fs.rmdirSync(dir) } catch (e) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(e.code)) throw e }
+      }
+    }
+  }
+  return { ok: true }
 }
 
 /**
@@ -665,7 +782,7 @@ export function assistInstall(home = os.homedir(), { viaStore = false } = {}) {
   // 剪贴板：macOS 用 pbcopy，Windows 用 clip（Linux 不一定有 xclip，就不塞了）
   if (!store && process.platform !== 'linux') {
     try {
-      if (process.platform === 'win32') execFileSync('clip', [], { input: p.extDir, windowsHide: true })
+      if (process.platform === 'win32') execFileSync('clip', [], { input: Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(p.extDir, 'utf16le')]), windowsHide: true })
       else execFileSync('/usr/bin/pbcopy', [], { input: `${p.extDir}\n` })
       out.clipboard = true
     } catch {}

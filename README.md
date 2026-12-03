@@ -112,22 +112,24 @@ Until step 2 is done the `browser_*` tools fail **loudly with exactly these step
 
 **To let DSH upload files into web pages**: in `chrome://extensions` open DSH Bridge's **Details** and turn on **Allow access to file URLs** (Chrome keeps it off by default, and uploads fail while it is off; the extension popup also shows a "File uploads · Open" row). With it on, when DSH clicks a page's upload button the system file picker stays closed and DSH hands the file over itself.
 
-### 🧩 The twelve native tools
+### 🧩 The fourteen native tools
 
 | Tool | What it does |
 |---|---|
 | `browser_tabs` | list / find / open / close / activate tabs |
-| `browser_read` | **numbered list of clickable / fillable elements** (`snapshot` — **same-origin iframes included, and their elements are clickable by number too**), visible text, HTML, attributes, page info |
-| `browser_click` | click by element number (`ref`), selector, text, or coordinates |
+| `browser_read` | **numbered list of clickable / fillable elements** (`snapshot` — **same-origin iframes included, and their elements are clickable by number too**; `scope=viewport` for what is on screen, `diff=true` for only what changed, `query` to filter, `limit` / `cursor` to page through long snapshots), visible text, **Markdown**, **tables**, HTML, attributes, page info |
+| `browser_click` | click by element number (`ref`), selector, text, or coordinates — **left / right / middle button** (`button`) and **double-click** (`count`); also reports **what was covering the target** and the `tabId` of a tab that `window.open` just opened |
 | `browser_input` | type, press keys, select, upload, hover, scroll |
+| `browser_fill` | **fill many fields in one call** — `fields` is a list of `{ ref, value }` (checkboxes **`{ ref, action: "check", checked }`**, dropdowns `action: "select"`), plus `submitRef` to click submit at the end |
 | `browser_nav` | go to a URL, **back / forward / reload**, and wait for load |
-| `browser_screenshot` | screenshot **returned as an image** (viewport / full / element) |
+| `browser_screenshot` | screenshot **returned as an image** (viewport / full / element); **JPEG by default**, compressed to keep it small |
 | `browser_eval` | run JS in the page |
-| `browser_wait` | wait for an element, **a piece of text, or a URL** — or for it to go away (`gone`) |
+| `browser_wait` | wait for an element, **text, a URL or a response URL** (`responseUrl`) — **network idle** (`network: "idle"`), **a new tab** (`newTab: true`), or for it to go away (`gone`) |
 | `browser_dialog` | release alert / confirm / prompt |
 | `browser_drag` | drag by element number, selector, **visible text** or coordinates — HTML5 drag-and-drop and mouse-driven widgets (sliders, sortable lists) |
-| `browser_download` | **download a file** (invoices, reports, PDFs…) with your Chrome login, into Downloads or the session's working directory; never overwrites |
+| `browser_download` | **Download files** to Downloads or the session's working directory, preserving existing files. Use **`click: true`** to click the page's export button and capture supported file responses (up to 45 MB) or `blob:` / `data:` downloads (up to 300 MB). |
 | `browser_devtools` | **console output + uncaught JS errors, network requests (status, timing), a request's response body** |
+| `browser_handoff` | **hand the page back to you** — login, captcha, 2FA or a payment approval: it pauses, shows a small banner in the page and a note in the panel, and continues only after you click **“I'm done”** |
 
 > A freshly installed bundle is not hot-loaded; DSH must be restarted once.
 > `dsh plugin add` from the CLI refuses the app-managed profile — use the sidebar there.
@@ -150,9 +152,12 @@ Restart DSH after changing it — the descriptions are part of the context a ses
 
 - **Click the toolbar icon** for a live panel (in English, Chinese or Russian, following Chrome's language): whether Chrome ↔ local helper ↔ DSH are connected, **which DSH conversations are driving which tabs** (jump to a tab, or release it with one click), the last actions with their errors, a **pause switch** that makes the browser off-limits until you turn it back on, and *Copy report* for bug reports. The icon badge shows how many tabs are under control (`!` = helper down, `⏸` = paused).
 - **In DSH, Plugins → Chrome Bridge** has a settings card too: connection status, whether the extension is the local or the Web Store build, which tabs are under control (release them all with one click), plus pause, on-page-cursor and separate-window switches. When it isn't connected it tells you the missing step and can open the install page for you. **Resuming control only works from the Chrome extension panel** — the model can reach the DSH side as well, so that click has to be yours.
+- **Emergency stop: `Alt+Shift+X`** pauses every tab at once, from any Chrome tab; the panel also has a big red **Stop DSH** button. Pressing **Cancel** on Chrome's debugging banner now *pauses* too: the agent lets go, does not retry, and the page stays off-limits until you switch control back on in the panel. Rebind the shortcut at `chrome://extensions/shortcuts`.
+- **It gets out of your way.** If you use the keyboard or mouse in a tab the agent is driving, it notices, stops its own input and asks you to hand control back. When a step genuinely needs you — sign-in, captcha, 2FA, a payment confirmation — the agent calls `browser_handoff`, shows a small banner in the page plus a note in the panel, and waits for **“I'm done”**.
+- **Every action reports what changed.** `click`, `input`, `fill` and `nav` end with a compact summary: URL or title changed, a new tab opened, a dialog appeared, something covered the target, a page notice.
 - **New pages open in their own Chrome window.** Pages the agent opens go into a separate "work" window of the same Chrome profile, so your logins are all there, but your own window gets no new tabs and keeps focus; the window opens in the background and later pages join it. Close it whenever you like — the next page opens a new one. Prefer background tabs in your current window? Turn off *Open new pages in a separate window* in the panel or the DSH settings card (`cb window off`).
 - **The agent never falls back to the tab you are looking at.** A `browser_*` call without `tab` keeps using the tab that session opened or last named; if there is none it fails and says so. Acting on your current tab takes an explicit `tab="active"`.
-- Every tab the agent touches **joins a blue tab group titled "DSH at work"** ("DSH 正在操作" / "DSH работает" in a Chinese / Russian Chrome; pinned tabs and tabs already in one of your groups are left where they are), and the group is taken apart the moment it lets go — after 60s idle, on `cb detach`, if the tab is closed, or if you press *Cancel* on Chrome's debugging banner.
+- Every tab the agent touches **joins a blue tab group titled "DSH at work"** ("DSH 正在操作" / "DSH работает" in a Chinese / Russian Chrome; pinned tabs and tabs already in one of your groups are left where they are), and the group is taken apart the moment it lets go — after 60s idle, on `cb detach`, if the tab is closed, or if you press *Cancel* on Chrome's debugging banner (which pauses the bridge).
 - The little mouse (favicon + toolbar icon) means **there is actually a cursor in that page**: it lights up when the agent draws its on-page cursor (clicking, typing), and goes away when that cursor is hidden, the page navigates, or the agent lets go. Reading a page never lights it up.
 - Inside the page, the on-page cursor draws every click, keystroke, drag and scroll — and it appears in screenshots, so you and the model see the same picture. If it gets in your way, switch it off in the panel (the actions still happen, it just isn't drawn). Password fields only ever show dots.
 
@@ -161,9 +166,11 @@ Restart DSH after changing it — the descriptions are part of the context a ses
 ```bash
 git clone https://github.com/OrderG-X/dsh-chrome-bridge.git
 cd dsh-chrome-bridge
-./install.sh        # same layout as the plugin's auto-install, plus the manager CLI
+./install.sh        # macOS only: same layout as the plugin's auto-install, plus the manager CLI
 ./bridge status     # repo / installed / running version + connection
 ```
+
+`./install.sh` is macOS only. On Windows or Linux, skip it and install the plugin in DSH — the host and the native-messaging registration are set up for you on first load.
 
 Then point DSH at the checkout for the native tools: **Plugins → Add plugin** → `/absolute/path/to/dsh-chrome-bridge/plugin` (a `link:`, so a `git pull` is enough to update).
 
@@ -172,11 +179,15 @@ Then point DSH at the checkout for the native tools: **Plugins → Add plugin** 
 ### `cb` — from the shell
 
 ```bash
-cb status / cb version / cb reload      # health, hot-reload the extension after edits
+cb doctor / cb status / cb version / cb reload   # checklist with fixes (v1.16+ extensions also report their own diagnostics) / hot-reload the extension
 
 cb tabs                                 # list tabs (* = active)
 cb find <keyword>                       # filter by title/URL
+cb open <url> [--front]                 # new tab in the work window (background) or in front
+cb close <tab> / cb attach|detach <tab>
+cb window [on|off]                      # separate work window (default) or background tabs
 cb info   active                        # title, URL, viewport, pending dialog
+cb logs                                 # recent actions and errors
 
 cb text   active [selector]             # visible text (best first read)
 cb html   active [selector]
@@ -184,6 +195,7 @@ cb attr   active <selector> <name>
 cb wait-for active "<selector>"         # wait until it exists and is visible
 
 cb eval   active "<js>"                 # run JS in the page
+cb eval   active --file page.js         # ...or from a JS file
 cb click-el   active "<selector>"       # real mouse event
 cb click-text active "Sign in"
 cb click  active <x> <y>
@@ -195,6 +207,7 @@ cb dialog active accept                 # release an alert/confirm — otherwise
 cb nav    active https://example.com
 cb shot   active --out /tmp/x.png       # --full whole page, --sel "<selector>" one element
 cb console active / cb network active --reload
+cb record active --ms 5000 --out /tmp/frames   # screencast frames (demo GIFs)
 cb cursor active click 400 300          # drive the cursor by hand
 cb cdp    active Page.reload '{}'       # raw CDP escape hatch
 ```
@@ -217,10 +230,12 @@ dsh-chrome-bridge uninstall
 Be honest about what this is: **the extension can read and control every page you are logged into.**
 
 - The bridge is **local-only**. Native messaging is a private pipe; the CLI socket is `0600` and additionally token-guarded. **It opens no network listener of its own** (the DSH settings card goes through DSH's built-in local web server; that route only accepts loopback, rejects cross-site requests, and cannot resume control).
+- **No remote code.** The extension ships its code in the package and injects `in-page-cursor.js` as a file via `chrome.scripting.executeScript({ files })`. `browser_eval` runs JavaScript in the controlled page with `userGesture: false` by default. The CDP whitelist excludes `Target.*`, `Browser.*`, `Storage.*` and `DOM.setFileInputFiles`.
+- **Downloads.** URL downloads from public pages block localhost and private-network destinations. A page on localhost or a private address can download from its own hostname across ports. The plugin does not forward Chrome cookies to cross-site URLs. For the cross-CORS download fallback, the plugin queries `Network.getCookies` only for same-site URLs, and extension v1.16.0 requires those URLs to share the hostname of the current controlled tab.
 - Chrome shows a permanent *"… is debugging this browser"* banner while attached. That banner is the point — you can always see that it is active.
 - Anything that can already run as your user can read your Chrome profile; this does not widen that boundary. It does make it *convenient*, which is worth a thought before leaving an agent unattended.
 - **Once the DSH plugin is installed, the model drives your browser without asking.** Plugin tools run inside the DSH host process, so they are *not* gated by the workspace sandbox or the approval prompts that guard `bash`. That is what "native" buys you — and it means an unattended agent holds your browser. Disable the plugin in the sidebar if you want that gate back.
-- Detach any time: click **Cancel** on the banner, or `cb detach <tab>`.
+- Detach any time: **`Alt+Shift+X`** (emergency stop), the red **Stop DSH** button in the panel, click **Cancel** on the banner (pauses — resume in the panel), or `cb detach <tab>`.
 
 ## ⚠️ Limitations
 

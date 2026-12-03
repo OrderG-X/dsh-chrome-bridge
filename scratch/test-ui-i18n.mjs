@@ -5,6 +5,12 @@
  *   ③ 设置卡 client.js 的 zh / en / ru 键一样、占位符一样
  *   ④ 扩展的 _locales：每种语言都有 extDescription、不超过 132 字；manifest 走 __MSG_extDescription__
  *   ⑤ 标签组：老版本的组名「DSH agent 正在操作」也认得（不然升级后老组拆不掉）
+ *   ⑥ 页内光标 v5：插件自带的和扩展包里的两份一字不差、不拼 HTML 字符串（Trusted Types 站点会拒）、v5 的方法都在
+ *   ⑦ 弹窗列表：倒计时 / 几秒前只改小节点，不再每秒整块重建（不然按钮在按下和松开之间被换掉，点击丢了）
+ *   ⑧ 弹窗：新字段（handoff、pauseReason、disconnectReason、shortcut）和新消息（emergencyStop、handoffDone）都接上了
+ *   ⑨ 设置卡：轮询是模块级共享的一份；写操作期间的旧轮询作废；切回前台立刻刷
+ *   ⑩ 弹窗：交接按钮绑 id、看后台确认；三个开关失败就退回原样、不报成功
+ *   ⑪ 页内光标：名牌按实际宽度翻边 / 收窄，不出视口；浮条完成按钮只认真人点击
  * 纯读文件，不碰浏览器和宿主。
  *
  *   node scratch/test-ui-i18n.mjs
@@ -69,6 +75,15 @@ check('弹窗：popup.html 和 popup.js 用到的键都在字典里', () => {
   const missing = [...used].filter((k) => !(k in I18N.zh))
   assert.deepStrictEqual(missing, [], `字典里没有：${missing.join(', ')}`)
 })
+check('弹窗：tool / op 两张表认得新工具和新动作', () => {
+  const need = { tool: ['browser_fill', 'browser_handoff'], op: ['clickAndDownload', 'handoff', 'networkIdle', 'waitNewTab', 'diagnostics'] }
+  for (const lang of Object.keys(I18N)) {
+    for (const [table, keys] of Object.entries(need)) {
+      const miss = keys.filter((k) => !(k in I18N[lang][table]))
+      assert.deepStrictEqual(miss, [], `${lang}.${table} 缺：${miss.join(', ')}`)
+    }
+  }
+})
 check('弹窗：字典里的键都有人用（tool / op 两张表除外）', () => {
   const html = read(path.join(EXT, 'popup.html'))
   const unused = Object.keys(I18N.zh).filter((k) => !['tool', 'op'].includes(k)
@@ -112,6 +127,136 @@ check('标签组：几种语言的组名和老版本的组名都认作「我们�
   const bg = read(path.join(EXT, 'background.js'))
   assert.match(bg, /const OUR_GROUP_TITLES = new Set\(\[\.\.\.Object\.values\(GROUP_TITLES\), 'DSH agent 正在操作'\]\)/)
   assert.doesNotMatch(bg, /tabGroups\.query\(\{ title: GROUP_TITLE/, '按单个组名查会漏掉别的语言和老版本的组')
+})
+
+// ⑥ 页内光标 v5
+const CURSOR_FILES = ['plugin/vendor/in-page-cursor.js', 'plugin/vendor/extension/in-page-cursor.js']
+check('页内光标：插件自带的和扩展包里的两份逐字节一致', () => {
+  const [a, b] = CURSOR_FILES.map((f) => fs.readFileSync(path.join(ROOT, f)))
+  assert.ok(a.length > 1000, 'in-page-cursor.js 太短，可能读错了文件')
+  assert.ok(a.equals(b), `${CURSOR_FILES[0]} 和 ${CURSOR_FILES[1]} 不一样：改完一份记得同步另一份`)
+})
+const cursorJs = read(path.join(ROOT, CURSOR_FILES[0]))
+check('页内光标：不拼 HTML 字符串（innerHTML / outerHTML / insertAdjacentHTML / document.write）', () => {
+  assert.doesNotMatch(cursorJs, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/)
+})
+check('页内光标：版本号是 5，老方法和 v5 新方法都导出了', () => {
+  assert.match(cursorJs, /const VERSION = 5;/)
+  const exported = /window\.__dshCursor = \{([\s\S]*?)\};/.exec(cursorJs)
+  assert.ok(exported, '找不到 window.__dshCursor = { … }')
+  const names = exported[1].split(/[\s,]+/).map((x) => x.replace(/:.*$/, '')).filter(Boolean)
+  const need = ['move', 'place', 'click', 'press', 'down', 'up', 'label', 'scroll', 'hide', 'pos',
+    'beginAgent', 'endAgent', 'takeover', 'clearTakeover', 'showHandoff', 'handoffStatus', 'hideHandoff', 'version']
+  const miss = need.filter((k) => !names.includes(k))
+  assert.deepStrictEqual(miss, [], `没导出：${miss.join(', ')}`)
+  for (const k of need.filter((k) => k !== 'version')) assert.match(cursorJs, new RegExp(`const ${k} = `), `${k} 没定义`)
+})
+check('页内光标：协作浮条走 popover="manual"、只有浮条本身接收点击、跟着深浅色', () => {
+  assert.match(cursorJs, /setAttribute\('popover', 'manual'\)/)
+  assert.match(cursorJs, /'pointer-events:none'/)
+  assert.match(cursorJs, /\.bar \{ pointer-events: auto;/)
+  assert.match(cursorJs, /@media \(prefers-color-scheme: dark\)/)
+  assert.match(cursorJs, /e\.isTrusted/)
+})
+check('页内光标：能被 Runtime.evaluate / executeScript 当表达式跑、返回 ready', () => {
+  assert.match(cursorJs.trim(), /^[\s\S]*\(\(\) => \{[\s\S]*return 'ready';\n\}\)\(\);$/)
+  new Function(cursorJs)   // 语法过得去
+})
+
+// ⑦ 弹窗列表不再每秒整块重建
+check('弹窗：倒计时 / 几秒前 / 次数 / 耗时只进 data-tick-* 小节点，结构没变不重建', () => {
+  for (const attr of ['data-tick-tab', 'data-tick-sess', 'data-tick-act']) assert.ok(popupJs.includes(attr), `没用上 ${attr}`)
+  const from = popupJs.indexOf('// ── 会话 ──')
+  const to = popupJs.indexOf('// ── 主循环 ──')
+  assert.ok(from > 0 && to > from, '找不到「会话」「主循环」两段的分隔注释')
+  const lists = popupJs.slice(from, to)
+  // 会跳的东西（ago / span / tabState / 耗时）只能出现在算 ticks 的地方，不能拼进 html
+  const bad = lists.split('\n').map((l) => l.replace(/\/\/.*$/, ''))
+    .filter((l) => /\bago\(|\bspan\(|\btabState\(|a\.ms\b/.test(l))
+    .filter((l) => !/setTick\(|ticks\.set\(|^\s*function tabState\(|^\s*return \{ text:/.test(l))
+  assert.deepStrictEqual(bad.map((l) => l.trim()), [])
+  // 列表只经 renderList 改 DOM（它比的是去掉跳动小字后的结构）
+  assert.doesNotMatch(lists, /setHTML\(\$\('(sessions|activity)'\)/)
+  assert.match(lists, /renderList\(\$\('sessions'\)/)
+  assert.match(lists, /renderList\(\$\('activity'\)/)
+  assert.match(popupJs, /function renderList\(el, html, ticks\) \{\n  if \(el\.__html !== html\)/)
+})
+
+// ⑧ 弹窗接上新字段、新消息
+check('弹窗：紧急停止、协作交回、断连原因、暂停原因都接上了', () => {
+  for (const act of ['emergencyStop', 'handoffDone', 'copyPkg']) assert.ok(popupJs.includes(`data-act="${act}"`), `没有 data-act="${act}"`)
+  assert.match(popupJs, /ask\('emergencyStop'\)/)
+  assert.match(popupJs, /ask\('handoffDone', \{ id \}\)/)
+  for (const r of ['hostExited', 'forbidden']) assert.ok(popupJs.includes(`'${r}'`), `断连原因 ${r} 没处理`)
+  assert.ok(popupJs.includes("'canceled_by_user'"), '暂停原因 canceled_by_user 没处理')
+  assert.match(popupJs, /st\.shortcut/)
+  const html = read(path.join(EXT, 'popup.html'))
+  assert.doesNotMatch(html, /id="status"[^>]*aria-live/, '状态卡每秒刷新，不能挂 aria-live')
+  assert.match(html, /id="toast"[^>]*role="status"/)
+  const css = read(path.join(EXT, 'popup.css'))
+  assert.match(css, /\.hero-title small \{[^}]*-webkit-line-clamp: 2/, '副标题要两行截断')
+})
+
+// ⑨ 设置卡共享轮询
+check('设置卡：轮询是模块级共享的一份（按订阅数开关），透传 handoff / pauseReason', () => {
+  assert.equal((clientJs.match(/setInterval\(/g) || []).length, 1, 'client.js 里应该只有一个 setInterval')
+  assert.match(clientJs, /function subscribe\(fn\)/)
+  assert.match(clientJs, /shared\.subs\.size === 1/)
+  assert.match(clientJs, /state\.handoff/)
+  assert.match(clientJs, /canceled_by_user/)
+  const panelJs = read(path.join(ROOT, 'plugin/panel.js'))
+  assert.match(panelJs, /handoff: handoffOf\(st\.handoff\)/)
+  assert.match(panelJs, /pauseReason:/)
+  // 红线：DSH 这条 HTTP 路由只能暂停，不能解除暂停
+  assert.match(panelJs, /call\('panel', \{ action: 'pause', on: true \}/)
+  assert.doesNotMatch(panelJs, /action: 'pause', on: (?!true)/)
+})
+check('设置卡：写操作期间的旧轮询回包作废（gen），切回前台立刻刷、订阅归零就摘掉监听', () => {
+  const act = /async function act\(action\) \{([\s\S]*?)\n    \}/.exec(clientJs)
+  assert.ok(act, '找不到 act()')
+  assert.match(act[1], /shared\.gen\+\+[\s\S]*await fetchState\(action\)/, 'act() 开始时要先把 gen 加一')
+  assert.match(act[1], /finally \{[\s\S]*shared\.gen\+\+/, 'act() 结束时也要把 gen 加一（期间发出的读作废）')
+  const load = /function load\(\) \{([\s\S]*?)\n    \}/.exec(clientJs)
+  assert.ok(load, '找不到 load()')
+  assert.match(load[1], /const g = shared\.gen/)
+  assert.match(load[1], /g !== shared\.gen/)
+  assert.match(clientJs, /document\.addEventListener\('visibilitychange', onVisible\)/)
+  assert.match(clientJs, /document\.removeEventListener\('visibilitychange', onVisible\)/)
+  assert.match(clientJs, /function onVisible\(\) \{\n\s*if \(document\.visibilityState === 'visible'\) load\(\)/)
+})
+
+// ⑩ 弹窗：交接按钮、开关回滚
+check('弹窗：交接按钮带 data-handoff-id、点了读按钮自己的 id、后台没确认不报成功', () => {
+  assert.match(popupJs, /data-act="handoffDone" data-handoff-id="\$\{hid\}"/)
+  assert.match(popupJs, /const id = btn\.dataset\.handoffId/)
+  assert.match(popupJs, /handoffConfirmed !== false \? T\('handedBack'\) : T\('handoffExpired'\)/)
+  const hc = /case 'handoffDone': \{([\s\S]*?)\n    \}/.exec(popupJs)
+  assert.ok(hc, "找不到 case 'handoffDone'")
+  assert.doesNotMatch(hc[1], /last\.handoff/, '别从 last 里取交接 id（轮询换了交接会对错）')
+})
+check('弹窗：pause / cursor / window 开关失败就退回后台确认过的状态、只报错', () => {
+  for (const k of ['pause', 'cursor', 'window']) assert.match(popupJs, new RegExp(`\\n  ${k}: \\{ confirmed: `), `开关 ${k} 没登记确认状态`)
+  const ch = popupJs.slice(popupJs.indexOf("document.addEventListener('change'"))
+  const err = /if \(!res \|\| res\.error\) \{([\s\S]*?)\n  \}/.exec(ch)
+  assert.ok(err, '没处理开关失败')
+  assert.match(err[1], /input\.checked = last \? sw\.confirmed\(last\) : !on/)
+  assert.match(err[1], /T\('settingFailed'/)
+  assert.match(err[1], /return/)
+  assert.doesNotMatch(err[1], /Toast'\)|cursorO|windowO|render\(/, '失败时不能报成功、也不能拿报错去画「扩展没响应」')
+})
+
+// ⑪ 页内光标：名牌不出视口、完成按钮只认真人
+check('页内光标：名牌按实际宽度比左右空间，两边都不够就收窄 maxWidth', () => {
+  assert.match(cursorJs, /const tagNeed = \(\) =>/)
+  const edge = /const edge = \(px, py\) => \{([\s\S]*?)\n  \};/.exec(cursorJs)
+  assert.ok(edge, '找不到 edge()')
+  assert.match(edge[1], /const need = tagNeed\(\)/)
+  assert.match(edge[1], /vw\(\) - px/)
+  assert.match(edge[1], /tag\.style\.maxWidth = fit \+ 'px'/)
+  assert.doesNotMatch(edge[1], /\? 310 : 240/, '不能再用写死的 310 / 240 判断翻不翻')
+})
+check('页内光标：浮条「完成」按钮只认 isTrusted 的点击', () => {
+  assert.match(cursorJs, /btn\.addEventListener\('click', \(ev\) => \{\n\s*if \(!ev\.isTrusted\) return;/)
 })
 
 console.log(failed ? `\n${failed} 项没过` : '\n全部通过')

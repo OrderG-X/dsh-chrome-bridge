@@ -18,9 +18,9 @@ import { fileURLToPath } from 'node:url'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { installImageGuard } from './image-guard.js'
 import { ensureInstalled, installHint, assistInstall, paths, extensionId, hostProbe } from './setup.js'
-import { snapshot, locate, focusShadow, elementBox, selectInPage, frameTexts } from './refs.js'
+import { snapshot, locate, focusShadow, elementBox, selectInPage, frameTexts, readStructured, setField, scrollElement } from './refs.js'
 import { consoleLog, networkLog, responseBody, clearLogs } from './devtools.js'
-import { historyNav, waitUntil } from './nav.js'
+import { historyNav, requireExtensionOp, waitForExtension, waitUntil } from './nav.js'
 import { PANEL_ROUTE, panelHandler } from './panel.js'
 import { drag } from './drag.js'
 import { download, downloadsDir, humanSize } from './download.js'
@@ -54,7 +54,7 @@ function hostSock() { return FIXED_SOCK || tokenLines()[1] || null }
 /** 宿主起没起：socket 文件在不在；Windows 看 token 文件里有没有管道名（宿主退出时会删掉） */
 function hostUp() { const s = hostSock(); return Boolean(s) && (WIN || fs.existsSync(s)) }
 const TRACE = path.join(DIR, 'plugin.log')
-const { O_WRONLY, O_CREAT, O_APPEND, O_NOFOLLOW } = fs.constants
+const { O_WRONLY, O_CREAT, O_APPEND, O_EXCL, O_NOFOLLOW } = fs.constants
 
 /** 目录必须是自己的真目录（不是软链接）、别人进不去：不然连上的可能是别人摆的假宿主 */
 function checkDir(dir) {
@@ -140,14 +140,19 @@ function hintOf(name, a = {}) {
     case 'browser_click': return el()
     case 'browser_input':
       // 只记字数：这句会显示在扩展弹窗的「最近动作」里，打的可能是密码
-      return a.action === 'type'
-        ? t('res.hint.typing', { n: String(a.text ?? '').length }) + (a.ref != null || a.selector ? ` → ${el()}` : '')
+      return ['type', 'fill'].includes(a.action)
+        ? t('res.hint.typing', { n: String(a.text ?? a.value ?? '').length }) + (a.ref != null || a.selector ? ` → ${el()}` : '')
         : a.action === 'key' ? t('res.hint.key', { key: a.key || '' })
           : `${a.action} ${el()}`.trim()
+    case 'browser_fill': return t('res.hint.fields', { n: a.fields?.length || 0 })
     case 'browser_nav': return (a.action && a.action !== 'go') ? a.action : short(a.url, 50)
     case 'browser_screenshot': return a.mode === 'element' ? t('res.hint.element', { el: el() }) : a.mode || ''
     case 'browser_eval': return short(a.expression, 40)
+    case 'browser_handoff': return short(a.reason, 50)
     case 'browser_wait':
+      if (a.newTab) return t('res.hint.newTab', { url: short(a.url, 30) }).trim()
+      if (a.responseUrl) return t('res.hint.response', { url: short(a.responseUrl, 30) })
+      if (a.network === 'idle') return t('res.wait.networkIdleHint')
       return (
         (a.gone ? t('res.hint.waitGone') : '') +
         (a.text
@@ -157,7 +162,7 @@ function hintOf(name, a = {}) {
     case 'browser_dialog': return a.action || ''
     case 'browser_drag': return `${el('from')} → ${el('to')}`
     case 'browser_download': return a.ref !== undefined && a.ref !== null ? `[${a.ref}]` : short(a.selector || a.url || '', 50)
-    case 'browser_devtools': return [a.action, a.level && a.level !== 'all' ? a.level : '', a.filter ? `「${short(a.filter, 16)}」` : ''].filter(Boolean).join(' ')
+    case 'browser_devtools': return [a.action, a.level && a.level !== 'all' ? a.level : '', a.filter ? t('res.hint.quoted', { text: short(a.filter, 16) }) : ''].filter(Boolean).join(' ')
     default: return ''
   }
 }
@@ -258,10 +263,28 @@ function call(op, args = {}, timeoutMs = 60000, quiet = false) {
       if (i < 0) return
       let msg
       try { msg = JSON.parse(acc.slice(0, i)) } catch { return finish(reject, new Error(t('err.badJson'))) }
-      if (msg.ok) finish(resolve, msg.result)
-      else finish(reject, new Error(msg.error || t('err.unknownHostError')))
+      if (msg.ok) return finish(resolve, msg.result)
+      const message = String(msg.error || t('err.unknownHostError'))
+      if (message.startsWith('USER_ACTIVE ')) {
+        const error = new Error(t('err.userActive'))
+        error.code = 'USER_ACTIVE'
+        return finish(reject, error)
+      }
+      const disconnected = /扩展未连接|扩展.{0,12}(?:没装|未装|被停用)|extension.{0,20}(?:not connected|not installed|disabled)/i
+      const hostTimeout = /扩展 (\d+ms) 没回|CDP .+? (\d+) 秒没回应/i.exec(message)
+      const error = hostTimeout
+        ? t('err.timeout', { ms: hostTimeout[1] || `${Number(hostTimeout[2]) * 1000}ms` })
+        : message + (disconnected.test(message) ? hint() : '')
+      const failure = new Error(error)
+      if (hostTimeout?.[1]) failure.code = 'EXTENSION_TIMEOUT'
+      finish(reject, failure)
     })
-    sock.on('error', (e) => finish(reject, new Error(t('err.connect', { message: e.message, hint: hint() }))))
+    sock.on('error', (e) => {
+      const message = e.code === 'ECONNREFUSED' ? t('err.staleSocket')
+        : ['ECONNRESET', 'EPIPE'].includes(e.code) ? t('err.closed')
+          : t('err.connect', { message: e.message, hint: hint() })
+      finish(reject, new Error(message))
+    })
     sock.on('close', () => finish(reject, new Error(t('err.closed'))))
     timer = setTimeout(() => finish(reject, new Error(t('err.timeout', { ms: `${timeoutMs}ms` }))), timeoutMs)
   })
@@ -272,13 +295,32 @@ function call(op, args = {}, timeoutMs = 60000, quiet = false) {
  * 一个都没有就报错 —— 绝不默认去动用户正在看的标签页（以前省略等于 active：模型没传 tab，
  * 就把用户正在编辑的页面跳走了）。明确传 "active" 照旧：那是模型按用户的话有意要动当前页。
  */
-const currentTab = new Map() // 会话 → 标签页 id
+const SESSION_TTL = 24 * 60 * 60_000
+const CHOOSER_TTL = 10 * 60_000
+const MAP_LIMIT = 256
+
+function pruneEntries(map, ttl) {
+  const cutoff = Date.now() - ttl
+  for (const [key, entry] of map) {
+    if (entry.at >= cutoff && map.size <= MAP_LIMIT) break
+    map.delete(key)
+  }
+}
+
+function remember(map, key, value, ttl) {
+  map.delete(key)
+  map.set(key, { value, at: Date.now() })
+  pruneEntries(map, ttl)
+}
+
+const currentTab = new Map()
 const sessionKey = () => (callInfo.getStore() || {}).session || 'default'
-const rememberTab = (id) => currentTab.set(sessionKey(), Number(id))
+const rememberTab = (id) => remember(currentTab, sessionKey(), Number(id), SESSION_TTL)
 
 /** 标签页关掉了：谁正在用它，谁就忘掉它 */
 function forgetTab(id) {
-  for (const [k, v] of currentTab) if (v === Number(id)) currentTab.delete(k)
+  for (const [key, entry] of currentTab) if (entry.value === Number(id)) currentTab.delete(key)
+  for (const key of chooserIds.keys()) if (key.endsWith(`:${Number(id)}`)) chooserIds.delete(key)
 }
 
 /**
@@ -304,10 +346,17 @@ async function resolveTab(tab) {
     rememberTab(id)
     return id
   }
-  const id = currentTab.get(sessionKey())
-  if (id !== undefined) {
-    if ((await call('tabs')).some((tb) => tb.id === id)) return id
-    currentTab.delete(sessionKey())
+  pruneEntries(currentTab, SESSION_TTL)
+  const key = sessionKey()
+  const entry = currentTab.get(key)
+  if (entry) {
+    const id = entry.value
+    const exists = (await call('tabs')).some((tb) => tb.id === id)
+    if (currentTab.get(key) === entry) {
+      if (exists) rememberTab(id)
+      else currentTab.delete(key)
+    }
+    if (exists) return id
   }
   throw new Error(t('err.noTab'))
 }
@@ -322,6 +371,7 @@ async function emulateFocus(tabId) {
   try {
     await call('cdp', { tabId, method: 'Emulation.setFocusEmulationEnabled', params: { enabled: true } })
   } catch (e) {
+    if (e.code === 'USER_ACTIVE') throw e
     trace(`焦点模拟失败（忽略）: ${e && e.message}`)
   }
 }
@@ -355,11 +405,37 @@ function nudgeLegacyHost() {
  * 只管解压版（ID 和 ~/dsh-bridge-extension 推导出来的一致）。商店版的代码由商店自己更新，
  * reload 只会白白掐断宿主一下；而商店版本号常常落后本地，不跳过就会每次启动都重载。
  */
+let extVersion
+let versionProbe
+let lastVersionProbe = 0
+function checkExtensionVersion() {
+  if (versionProbe) return versionProbe
+  lastVersionProbe = Date.now()
+  versionProbe = call('version', {}, 1200, true).then((r) => {
+    extVersion = r?.version
+    return r || {}
+  }).catch(() => ({})).finally(() => { versionProbe = undefined })
+  return versionProbe
+}
+
+function hasBuiltinCursor() {
+  if (!/^\d+(?:\.\d+){2,3}$/.test(extVersion || '')) return false
+  const [major, minor] = extVersion.split('.').map(Number)
+  return major > 1 || (major === 1 && minor >= 16)
+}
+
+async function cursorReady() {
+  if (versionProbe) await versionProbe
+  else if (!extVersion && Date.now() - lastVersionProbe > 2000) await checkExtensionVersion()
+}
+
 async function refreshExtension() {
   if (!hostUp()) {
     if (!process.env.DSH_BRIDGE_SOCK) nudgeLegacyHost()
     return
   }
+  const { version, id } = await checkExtensionVersion()
+  if (!version) return
   let want, localId
   try {
     const manifestFile = path.join(paths().extDir, 'manifest.json')
@@ -369,13 +445,14 @@ async function refreshExtension() {
     return
   }
   try {
-    const { version, id } = await call('version', {}, 5000)
     if (id && id !== localId) {
       trace(`扩展 ${version}（${id}）不是本地解压版，不重载`)
       return
     }
     if (version === want) return
     await call('reload', {}, 5000)
+    extVersion = undefined
+    lastVersionProbe = 0
     trace(`扩展 ${version} → ${want}：已让它重载`)
   } catch (e) {
     trace(`检查扩展版本失败（忽略）: ${e && e.message}`)
@@ -398,9 +475,71 @@ function cursorScript() {
   return cursorCache
 }
 const withCursor = (extra = {}) => {
-  const script = cursorScript()
+  const script = hasBuiltinCursor() ? null : cursorScript()
   return script ? { ...extra, script } : extra
 }
+
+const lastActionAt = new Map()
+function markAction(tabId) {
+  lastActionAt.delete(tabId)
+  lastActionAt.set(tabId, Date.now())
+  if (lastActionAt.size > 256) lastActionAt.delete(lastActionAt.keys().next().value)
+}
+
+const ACTION_STATE_JS = `(() => {
+  const live = [];
+  for (const el of document.querySelectorAll('[role="alert"], [aria-live="assertive"], [aria-live="polite"]')) {
+    const style = getComputedStyle(el);
+    if (!el.getClientRects().length || style.visibility !== 'visible' || style.opacity === '0' ||
+        el.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false) continue;
+    const text = (el.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+    if (text && !live.includes(text)) live.push(text);
+    if (live.length >= 30) break;
+  }
+  return { url: location.href, title: document.title, live };
+})()`
+
+async function actionState(tabId) {
+  try {
+    return (await call('eval', { tabId, expression: ACTION_STATE_JS, userGesture: false }, 850, true)).value
+  } catch {}
+}
+
+async function actionReceipt(tabId, before, result) {
+  try {
+    const [after, info] = await Promise.all([
+      actionState(tabId),
+      call('info', { tabId }, 850, true).catch(() => null),
+    ])
+    const lines = []
+    const page = after?.url !== undefined ? after : result?.url !== undefined ? result : info
+    if (before && page?.url !== undefined && (page.url !== before.url || page.title !== before.title)) {
+      lines.push(`→ ${[short(page.title, 100), short(page.url, 250)].filter(Boolean).join(' ')}`)
+    }
+    if (result?.openedTabs?.length) {
+      const tabs = result.openedTabs.slice(0, 4).map((tb) => `[${tb.tabId ?? tb.id}] ${short(tb.url, 120)}`)
+      if (result.openedTabs.length > tabs.length) tabs.push(`+${result.openedTabs.length - tabs.length}`)
+      lines.push(t('res.action.tabs', { tabs: tabs.join(' · ') }))
+    }
+    const notes = []
+    if (result?.occluded) {
+      const { tag, text } = result.occluded
+      notes.push(t('res.action.occluded', { target: [short(tag, 30), short(text, 80)].filter(Boolean).join(' ') || '—' }))
+    }
+    const dialog = result?.pendingDialog ?? info?.pendingDialog
+    if (dialog) notes.push(t('res.action.dialog', { type: short(dialog.type), message: short(dialog.message, 120) }))
+    if (Array.isArray(before?.live) && Array.isArray(after?.live)) {
+      const update = after.live.find((text) => !before.live.includes(text))
+      if (update) notes.push(t('res.action.live', { text: short(update, 120) }))
+    }
+    if (notes.length) lines.push(notes.join(' · '))
+    return lines.length ? '\n' + lines.join('\n') : ''
+  } catch {
+    return ''
+  }
+}
+
+const pageContent = (text) => `${t('res.pageUntrusted')}\n${text}`
 
 const clip = (s, n = 6000) => (s.length > n ? s.slice(0, n) + t('res.read.truncated', { n: s.length }) : s)
 
@@ -434,7 +573,7 @@ function chooserNote(r, tabId) {
   if (!c) return ''
   if (c.unsupported) return '\n' + t('note.fileChooserUnsupported')
   if (c.folder) return '\n' + t('note.fileChooserFolder')
-  chooserIds.set(chooserKey(tabId), c.id)
+  remember(chooserIds, chooserKey(tabId), c.id, CHOOSER_TTL)
   return '\n' + t('note.fileChooser', { multi: c.mode === 'selectMultiple' ? t('note.fileChooserMulti') : '' })
 }
 
@@ -497,12 +636,29 @@ const textOutput = {
   render: (_args, value) => [{ type: 'text', text: value.text }],
 }
 
-const present = (title) => (args) => ({ card: 'generic', title, kind: 'other', rawInput: args })
+const present = (key, toolName) => (args) => ({
+  card: 'generic', title: t('card.' + key), subtitle: hintOf(toolName, args) || undefined, kind: 'other', rawInput: args,
+})
 
 // ── 截图：把图直接给模型看 ──────────────────────────────────────────────────
 
 /** render 是同步的，所以 execute 把附件引用存在这里，render 取出来用。 */
 const shotRefs = new Map()
+
+function cleanOldShots() {
+  const dir = os.tmpdir()
+  const cutoff = Date.now() - SESSION_TTL
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (!/^dsh-shot-.*\.(?:png|jpg)$/.test(name)) continue
+      const file = path.join(dir, name)
+      try {
+        const stat = fs.lstatSync(file)
+        if (stat.isFile() && (UID === null || stat.uid === UID) && stat.mtimeMs < cutoff) fs.unlinkSync(file)
+      } catch {}
+    }
+  } catch {}
+}
 
 export function apply(ctx, config) {
   // 工具描述是写进模型上下文的那一层，注册那一刻就得是最终语言：
@@ -521,6 +677,7 @@ export function apply(ctx, config) {
     trace(`setup 异常（忽略）: ${e && e.message}`)
   }
   refreshExtension()
+  cleanOldShots()
 
   // DSH 插件页里的设置卡（client.js）靠这条路由拿状态、按开关。webServer 是可选的：
   // 没有网页端的 profile（headless）里就不挂，工具照常注册。
@@ -572,7 +729,7 @@ export function apply(ctx, config) {
         tab: { type: 'string', description: t('tool.tabs.tab') },
       },
       output: textOutput,
-      presentCall: present('Browser tabs'),
+      presentCall: present('tabs', 'browser_tabs'),
       async execute(args) {
         switch (args.action) {
           case 'list': {
@@ -622,20 +779,32 @@ export function apply(ctx, config) {
       name: 'browser_read',
       description: t('tool.read.desc'),
       parameters: {
-        what: { type: 'string', required: true, enum: ['snapshot', 'text', 'html', 'attr', 'info'], description: t('tool.read.what') },
+        what: { type: 'string', required: true, enum: ['snapshot', 'text', 'html', 'markdown', 'table', 'attr', 'info'], description: t('tool.read.what') },
         tab: { type: 'string', description: TAB },
         selector: { type: 'string', description: t('tool.read.selector') },
         name: { type: 'string', description: t('tool.read.name') },
-        limit: { type: 'integer', description: t('tool.read.limit') },
+        limit: { type: 'integer', minimum: 1, description: t('tool.read.limit') },
+        scope: { type: 'string', enum: ['all', 'viewport'], description: t('tool.read.scope') },
+        diff: { type: 'boolean', description: t('tool.read.diff') },
+        query: { type: 'string', description: t('tool.read.query') },
+        cursor: { type: 'integer', minimum: 0, description: t('tool.read.cursor') },
       },
       output: textOutput,
-      presentCall: present('Read page'),
+      presentCall: present('read', 'browser_read'),
       async execute(args) {
         const tabId = await resolveTab(args.tab)
-        const limit = Number(args.limit || (args.what === 'snapshot' ? 8000 : 6000))
+        const limit = Math.max(1, Number(args.limit) || (args.what === 'snapshot' ? 300 : 6000))
         switch (args.what) {
           case 'snapshot': {
-            return { text: await snapshot(call, tabId, { selector: args.selector || undefined, limit }) }
+            const text = await snapshot(call, tabId, {
+              selector: args.selector || undefined,
+              scope: args.scope,
+              diff: args.diff,
+              query: args.query,
+              cursor: Math.max(0, Number(args.cursor) || 0),
+              limit,
+            })
+            return { text: pageContent(text) }
           }
           case 'text': {
             const r = await call('text', { tabId, selector: args.selector || undefined, limit })
@@ -648,11 +817,16 @@ export function apply(ctx, config) {
                   : f.text ? `\n\n[iframe] ${f.src}\n${f.text}` : ''
               }
             }
-            return { text: clip(text.trim(), limit) || t('res.read.noText') }
+            return { text: pageContent(clip(text.trim(), limit) || t('res.read.noText')) }
           }
           case 'html': {
             const r = await call('html', { tabId, selector: args.selector || 'body', limit })
-            return { text: clip(r.html, limit) }
+            return { text: pageContent(clip(r.html, limit)) }
+          }
+          case 'markdown':
+          case 'table': {
+            const text = await readStructured(call, tabId, { what: args.what, selector: args.selector, limit })
+            return { text: pageContent(clip(text, limit) || t('res.read.noText')) }
           }
           case 'attr': {
             if (!args.selector || !args.name) throw new Error(t('err.attrNeeds'))
@@ -694,59 +868,38 @@ export function apply(ctx, config) {
         x: { type: 'integer', description: t('tool.click.x') },
         y: { type: 'integer', description: t('tool.click.y') },
         count: { type: 'integer', description: t('tool.click.count') },
+        button: { type: 'string', enum: ['left', 'right', 'middle'], description: t('tool.click.button') },
       },
       output: textOutput,
-      presentCall: present('Browser click'),
+      presentCall: present('click', 'browser_click'),
       async execute(args) {
         const tabId = await resolveTab(args.tab)
+        markAction(tabId)
+        await cursorReady()
         await emulateFocus(tabId)
         const count = Number(args.count || 1)
-        if (args.ref !== undefined && args.ref !== null) {
-          const el = await locate(call, tabId, args.ref, { wantPoint: count > 1 })
-          if (el.selector && count === 1) {
-            const r = await call('clickEl', { tabId, selector: el.selector, ...withCursor(), chooser: true })
-            return {
-              text: t('res.click.atRef', {
-                ref: args.ref,
-                tag: r.target.tag,
-                text: r.target.text,
-                x: r.x,
-                y: r.y,
-              }) + chooserNote(r, tabId),
-            }
-          }
-          // shadow DOM / iframe 里的元素（选择器够不着），或者要双击：按坐标点
-          const r = await call('click', { tabId, x: el.x, y: el.y, clickCount: count, ...withCursor(), chooser: true })
-          return {
-            text:
-              (count > 1
-                ? t('res.click.atRefCount', {
-                    ref: args.ref,
-                    tag: el.tag,
-                    text: el.text,
-                    x: r.x,
-                    y: r.y,
-                    count,
-                  })
-                : t('res.click.atRef', { ref: args.ref, tag: el.tag, text: el.text, x: r.x, y: r.y })) +
-              chooserNote(r, tabId),
-          }
+        const options = { tabId, clickCount: count, button: args.button, ...withCursor(), chooser: true }
+        const before = await actionState(tabId)
+        const done = async (text, r) => ({ text: text + chooserNote(r, tabId) + await actionReceipt(tabId, before, r) })
+        if (args.ref != null) {
+          const legacyPoint = !hasBuiltinCursor() && (count > 1 || (args.button && args.button !== 'left'))
+          const el = await locate(call, tabId, args.ref, { wantPoint: legacyPoint })
+          const r = el.selector && !legacyPoint
+            ? await call('clickEl', { ...options, selector: el.selector })
+            : await call('click', { ...options, x: el.x, y: el.y })
+          const target = r.target || el
+          const details = { ref: args.ref, tag: target.tag, text: target.text, x: r.x, y: r.y, count }
+          return done(count > 1 ? t('res.click.atRefCount', details) : t('res.click.atRef', details), r)
         }
-        if (args.selector) {
-          const r = await call('clickEl', { tabId, selector: args.selector, ...withCursor(), chooser: true })
-          return {
-            text: t('res.click.byTag', { tag: r.target.tag, text: r.target.text, x: r.x, y: r.y }) + chooserNote(r, tabId),
-          }
-        }
-        if (args.text) {
-          const r = await call('clickText', { tabId, text: args.text, exact: false, ...withCursor(), chooser: true })
-          return {
-            text: t('res.click.byTag', { tag: r.target.tag, text: r.target.text, x: r.x, y: r.y }) + chooserNote(r, tabId),
-          }
+        if (args.selector || args.text) {
+          const r = args.selector
+            ? await call('clickEl', { ...options, selector: args.selector })
+            : await call('clickText', { ...options, text: args.text, exact: false })
+          return done(t('res.click.byTag', { tag: r.target.tag, text: r.target.text, x: r.x, y: r.y }), r)
         }
         if (args.x !== undefined && args.y !== undefined) {
-          const r = await call('click', { tabId, x: Number(args.x), y: Number(args.y), clickCount: count, ...withCursor(), chooser: true })
-          return { text: t('res.click.atCoords', { x: r.x, y: r.y }) + chooserNote(r, tabId) }
+          const r = await call('click', { ...options, x: Number(args.x), y: Number(args.y) })
+          return done(t('res.click.atCoords', { x: r.x, y: r.y }), r)
         }
         throw new Error(t('err.clickNeeds'))
       },
@@ -758,7 +911,7 @@ export function apply(ctx, config) {
       description: t('tool.input.desc'),
       parameters: {
         action: {
-          type: 'string', required: true, enum: ['type', 'key', 'select', 'upload', 'focus', 'hover', 'scroll'],
+          type: 'string', required: true, enum: ['type', 'fill', 'check', 'key', 'select', 'upload', 'focus', 'hover', 'scroll'],
           description: t('tool.input.action'),
         },
         tab: { type: 'string', description: TAB },
@@ -767,6 +920,7 @@ export function apply(ctx, config) {
         selector: { type: 'string', description: t('tool.input.selector') },
         key: { type: 'string', description: t('tool.input.key') },
         value: { type: 'string', description: t('tool.input.value') },
+        checked: { type: 'boolean', description: t('tool.input.checked') },
         files: { type: 'array', items: { type: 'string' }, description: t('tool.input.files') },
         dy: { type: 'integer', description: t('tool.input.dy') },
         dx: { type: 'integer', description: t('tool.input.dx') },
@@ -774,10 +928,14 @@ export function apply(ctx, config) {
         y: { type: 'integer', description: t('tool.input.y') },
       },
       output: textOutput,
-      presentCall: present('Browser input'),
+      presentCall: present('input', 'browser_input'),
       async execute(args, exec) {
         const tabId = await resolveTab(args.tab)
+        markAction(tabId)
+        if (args.action === 'type' || args.action === 'hover') await cursorReady()
         if (args.action !== 'scroll') await emulateFocus(tabId)
+        const before = ['type', 'fill', 'check', 'key', 'select'].includes(args.action) ? await actionState(tabId) : undefined
+        const done = async (text, result) => ({ text: text + await actionReceipt(tabId, before, result) })
         // 有编号就先把它换成选择器；shadow DOM / iframe 里的元素换不成，下面各自按坐标/页内处理
         const hasRef = args.ref !== undefined && args.ref !== null &&
           ['type', 'select', 'upload', 'focus', 'hover'].includes(args.action)
@@ -791,31 +949,35 @@ export function apply(ctx, config) {
           case 'type': {
             if (args.text === undefined) throw new Error(t('err.typeNeedsText'))
             if (el && el.shadow) {
-              await call('click', { tabId, x: el.x, y: el.y, ...withCursor() })
+              const clicked = await call('click', { tabId, x: el.x, y: el.y, ...withCursor() })
               const r = await call('type', { tabId, text: args.text })
-              return { text: t('res.input.typedAfterClick', { n: r.typed, target }) }
+              return done(t('res.input.typedAfterClick', { n: r.typed, target }), { ...clicked, ...r })
             }
             const r = await call('type', { tabId, text: args.text, selector: selector || undefined, ...withCursor() })
-            return {
-              text:
-                t('res.input.typed', { n: r.typed }) +
-                (selector ? t('res.input.typedAfterFocus', { target }) : ''),
-            }
+            const text = t('res.input.typed', { n: r.typed }) + (selector ? t('res.input.typedAfterFocus', { target }) : '')
+            return done(text, r)
+          }
+          case 'fill':
+          case 'check': {
+            const { ref, action, checked } = args
+            const value = args.value ?? args.text
+            if (action === 'fill' && value === undefined) throw new Error(t('err.typeNeedsText'))
+            if (action === 'check' && typeof checked !== 'boolean') throw new Error(t('err.checkedNeeded'))
+            await setField(call, tabId, { action, ref, selector: args.selector, value, checked })
+            return done(t('res.input.fieldDone', { target: ref != null ? `[${ref}]` : args.selector || t('res.input.active') }))
           }
           case 'key': {
             if (!args.key) throw new Error(t('err.keyNeedsKey'))
             const r = await call('key', { tabId, key: args.key, chooser: true })
-            return { text: t('res.input.pressedKey', { key: args.key }) + chooserNote(r, tabId) }
+            return done(t('res.input.pressedKey', { key: args.key }) + chooserNote(r, tabId), r)
           }
           case 'select': {
             if (!selector && !el) throw new Error(t('err.selectNeedsTarget'))
             if (args.value === undefined) throw new Error(t('err.selectNeedsValue'))
-            if (el && el.shadow) {
-              const r = await selectInPage(call, tabId, args.ref, args.value)
-              return { text: t('res.input.selected', { label: r.label, value: r.value }) }
-            }
-            const r = await call('select', { tabId, selector, value: args.value })
-            return { text: t('res.input.selected', { label: r.label, value: r.value }) }
+            const r = el?.shadow
+              ? await selectInPage(call, tabId, args.ref, args.value)
+              : await call('select', { tabId, selector, value: args.value })
+            return done(t('res.input.selected', { label: r.label, value: r.value }), r)
           }
           case 'upload': {
             if (!args.files?.length) throw new Error(t('err.uploadNeedsFiles'))
@@ -824,9 +986,10 @@ export function apply(ctx, config) {
             if (!selector && !el) {
               // 没给目标：塞给本会话刚才点击时拦下的那个选文件框（带着点击回话里的 id 去，扩展核对）
               const key = chooserKey(tabId)
+              pruneEntries(chooserIds, CHOOSER_TTL)
               const used = chooserIds.get(key)
               let r
-              try { r = await call('upload', { tabId, files, chooserId: used }) } catch (e) { throw uploadError(e, true) }
+              try { r = await call('upload', { tabId, files, chooserId: used?.value }) } catch (e) { throw uploadError(e, true) }
               if (!r || !r.chooser) throw new Error(t('err.uploadNeedsTarget'))
               // 等回包时这个会话可能又点开了新框（存了新 id）：只删这次用掉的
               if (chooserIds.get(key) === used) chooserIds.delete(key)
@@ -861,6 +1024,10 @@ export function apply(ctx, config) {
             }
           }
           case 'scroll': {
+            if (args.ref != null || args.selector) {
+              const r = await scrollElement(call, tabId, args)
+              return { text: t('res.input.scrolledEl', r) }
+            }
             const r = await call('scroll', { tabId, deltaY: Number(args.dy ?? 600), deltaX: Number(args.dx || 0) })
             return {
               text: t('res.input.scrolled', {
@@ -872,6 +1039,73 @@ export function apply(ctx, config) {
           }
           default:
             throw new Error(t('err.unknownAction', { action: args.action }))
+        }
+      },
+    }),
+
+    defineTool({
+      name: 'browser_fill',
+      description: t('tool.fill.desc'),
+      parameters: {
+        tab: { type: 'string', description: TAB },
+        fields: {
+          type: 'array', required: true, minItems: 1, maxItems: 30,
+          description: t('tool.fill.fields'),
+          items: {
+            type: 'object', required: ['ref'], additionalProperties: false,
+            properties: {
+              ref: { type: 'integer', minimum: 1 },
+              value: { type: 'string' },
+              action: { type: 'string', enum: ['fill', 'select', 'check'], default: 'fill' },
+              checked: { type: 'boolean' },
+            },
+          },
+        },
+        submitRef: { type: 'integer', minimum: 1, description: t('tool.fill.submitRef') },
+      },
+      output: textOutput,
+      presentCall: present('fill', 'browser_fill'),
+      async execute({ tab, fields, submitRef }) {
+        const validRef = (ref) => Number.isSafeInteger(ref) && ref > 0
+        if (!Array.isArray(fields) || fields.length < 1 || fields.length > 30) throw new Error(t('err.fillCount'))
+        const fieldAction = (f) => f?.action ?? (typeof f?.checked === 'boolean' && f?.value === undefined ? 'check' : 'fill')
+        for (const field of fields) {
+          const action = fieldAction(field)
+          if (!validRef(field?.ref) || !['fill', 'select', 'check'].includes(action) ||
+              (action === 'check' ? typeof field.checked !== 'boolean' : typeof field.value !== 'string')) {
+            throw new Error(t('err.fillField', { ref: field?.ref ?? '?' }))
+          }
+        }
+        if (submitRef !== undefined && !validRef(submitRef)) throw new Error(t('err.refNotInt', { ref: submitRef }))
+
+        const tabId = await resolveTab(tab)
+        markAction(tabId)
+        if (submitRef !== undefined) await cursorReady()
+        await emulateFocus(tabId)
+        const before = await actionState(tabId)
+        const done = async (text, result) => ({ text: text + await actionReceipt(tabId, before, result) })
+        const filled = []
+        const summary = () => t('res.fill.done', { refs: filled.join(', ') || '—' })
+
+        for (const field of fields) {
+          const { ref, value, checked } = field
+          const action = fieldAction(field)
+          try {
+            await setField(call, tabId, { ref, value, action, checked })
+            filled.push(`[${ref}]`)
+          } catch (error) {
+            return done(summary() + '\n' + t('res.fill.stopped', { ref, reason: error.message }))
+          }
+        }
+        if (submitRef === undefined) return done(summary())
+        try {
+          const el = await locate(call, tabId, submitRef)
+          const r = el.selector
+            ? await call('clickEl', { tabId, selector: el.selector, ...withCursor(), chooser: true })
+            : await call('click', { tabId, x: el.x, y: el.y, ...withCursor(), chooser: true })
+          return done(summary() + '\n' + t('res.fill.submitted', { ref: submitRef }) + chooserNote(r, tabId), r)
+        } catch (error) {
+          return done(summary() + '\n' + t('res.fill.submitFailed', { ref: submitRef, reason: error.message }))
         }
       },
     }),
@@ -889,10 +1123,12 @@ export function apply(ctx, config) {
         tab: { type: 'string', description: TAB },
       },
       output: textOutput,
-      presentCall: present('Browser navigate'),
+      presentCall: present('nav', 'browser_nav'),
       async execute(args) {
         const tabId = await resolveTab(args.tab)
+        markAction(tabId)
         const action = args.action || 'go'
+        const before = await actionState(tabId)
         if (action === 'go') {
           if (!args.url) throw new Error(t('err.navNeedsUrl'))
           const r = await call('nav', { tabId, url: args.url, wait: true }, 60000)
@@ -902,7 +1138,7 @@ export function apply(ctx, config) {
               url: r.url,
               title: r.title ? t('res.nav.subtitle', { title: r.title }) : '',
               late,
-            }),
+            }) + await actionReceipt(tabId, before, r),
           }
         }
         const r = await historyNav(call, tabId, action)
@@ -919,7 +1155,7 @@ export function apply(ctx, config) {
             url: r.url,
             title: r.title ? t('res.nav.subtitle', { title: r.title }) : '',
             late,
-          }),
+          }) + await actionReceipt(tabId, before, r),
         }
       },
     }),
@@ -933,7 +1169,8 @@ export function apply(ctx, config) {
         tab: { type: 'string', description: TAB },
         ref: { type: 'integer', description: t('tool.screenshot.ref', { ref: REF }) },
         selector: { type: 'string', description: t('tool.screenshot.selector') },
-        format: { type: 'string', description: t('tool.screenshot.format') },
+        format: { type: 'string', enum: ['jpeg', 'jpg', 'png'], description: t('tool.screenshot.format') },
+        quality: { type: 'integer', minimum: 1, maximum: 100, description: t('tool.screenshot.quality') },
       },
       output: {
         schema: {
@@ -955,10 +1192,14 @@ export function apply(ctx, config) {
           return blocks
         },
       },
-      presentCall: present('Browser screenshot'),
+      presentCall: present('screenshot', 'browser_screenshot'),
       async execute(args) {
         const tabId = await resolveTab(args.tab)
-        const format = args.format === 'jpeg' ? 'jpeg' : 'png'
+        const format = String(args.format || '').toLowerCase() === 'png' ? 'png' : 'jpeg'
+        const isJpeg = format === 'jpeg'
+        const quality = args.quality === undefined ? 75 : Number(args.quality)
+        if (isJpeg && (!Number.isInteger(quality) || quality < 1 || quality > 100)) throw new Error(t('err.shotQuality'))
+        const encoding = isJpeg ? { format, quality } : { format }
         let r
         if (args.mode === 'element') {
           const hasRef = args.ref !== undefined && args.ref !== null
@@ -967,7 +1208,7 @@ export function apply(ctx, config) {
           const box = await elementBox(call, tabId, { ref: hasRef ? args.ref : undefined, selector: args.selector })
           if (!box || box.width < 1 || box.height < 1) throw new Error(t('err.shotZeroSize'))
           const capture = () => call('cdp', {
-            tabId, method: 'Page.captureScreenshot', params: { format, clip: { ...box, scale: 1 } },
+            tabId, method: 'Page.captureScreenshot', params: { ...encoding, clip: { ...box, scale: 1 } },
           }, 90000)
           // Edge 无头偶尔第一次带 clip 的截图一直不回（之后的都正常）：15 秒没回就再截一次，先发的那个结果不要了
           const first = capture()
@@ -978,7 +1219,7 @@ export function apply(ctx, config) {
           const tabInfo = (await call('tabs')).find((x) => x.id === tabId)
           r = { data: shot.result.data, format, url: tabInfo && tabInfo.url, title: tabInfo && tabInfo.title }
         } else {
-          r = await call('shot', { tabId, format, full: args.mode === 'full' }, 90000)
+          r = await call('shot', { tabId, ...encoding, full: args.mode === 'full' }, 90000)
         }
 
         const buf = Buffer.from(r.data, 'base64')
@@ -988,8 +1229,6 @@ export function apply(ctx, config) {
         const attachments = ctx.get('attachments')
         if (attachments) {
           try {
-            const fmt = String(args.format || r.format || 'png').toLowerCase()
-            const isJpeg = fmt === 'jpeg' || fmt === 'jpg'
             const [ref] = await attachments.saveImages([{
               data: buf,
               mediaType: isJpeg ? 'image/jpeg' : 'image/png',
@@ -1003,8 +1242,9 @@ export function apply(ctx, config) {
             // 存不进附件库就退回文件，别让截图功能整个挂掉
           }
         }
-        const file = path.join(os.tmpdir(), `dsh-shot-${Date.now()}.${String(args.format || '').toLowerCase().startsWith('j') ? 'jpg' : 'png'}`)
-        fs.writeFileSync(file, buf)
+        cleanOldShots()
+        const file = path.join(os.tmpdir(), `dsh-shot-${crypto.randomUUID()}.${isJpeg ? 'jpg' : 'png'}`)
+        fs.writeFileSync(file, buf, { flag: O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode: 0o600 })
         return { text: note + t('res.shot.saved', { file }), token: '' }
       },
     }),
@@ -1018,7 +1258,7 @@ export function apply(ctx, config) {
         tab: { type: 'string', description: TAB },
       },
       output: textOutput,
-      presentCall: present('Browser eval'),
+      presentCall: present('eval', 'browser_eval'),
       async execute(args) {
         const tabId = await resolveTab(args.tab)
         const r = await call('eval', { tabId, expression: args.expression })
@@ -1036,17 +1276,23 @@ export function apply(ctx, config) {
         text: { type: 'string', description: t('tool.wait.text') },
         url: { type: 'string', description: t('tool.wait.url') },
         gone: { type: 'boolean', description: t('tool.wait.gone') },
+        network: { type: 'string', enum: ['idle'], description: t('tool.wait.network') },
+        responseUrl: { type: 'string', description: t('tool.wait.responseUrl') },
+        newTab: { type: 'boolean', description: t('tool.wait.newTab') },
         tab: { type: 'string', description: TAB },
         timeoutMs: { type: 'integer', description: t('tool.wait.timeoutMs', { max: WAIT_MAX_MS }) },
       },
       output: textOutput,
-      presentCall: present('Browser wait'),
+      presentCall: present('wait', 'browser_wait'),
       async execute(args) {
         const tabId = await resolveTab(args.tab)
         const timeoutMs = Math.min(Number(args.timeoutMs || 15000), WAIT_MAX_MS)
         const has = (v) => v !== undefined && v !== null && v !== ''
-        const given = [args.selector, args.text, args.url].filter(has).length
-        if (given !== 1) throw new Error(t('err.waitNeedsOne'))
+        const extensionWait = args.network === 'idle' || has(args.responseUrl) || args.newTab === true
+        const given = [args.selector, args.text, !args.newTab ? args.url : undefined, args.network, args.responseUrl].filter(has).length +
+          Number(args.newTab === true)
+        if (given !== 1 || (extensionWait && args.gone)) throw new Error(t('err.waitNeedsOne'))
+        if (extensionWait) return { text: await waitForExtension(call, tabId, { ...args, timeoutMs, since: lastActionAt.get(tabId) }) }
         if (has(args.selector) && !args.gone) {
           const r = await call('waitFor', { tabId, selector: args.selector, timeoutMs, visible: true }, timeoutMs + 15000)
           return {
@@ -1080,7 +1326,7 @@ export function apply(ctx, config) {
         text: { type: 'string', description: t('tool.dialog.text') },
       },
       output: textOutput,
-      presentCall: present('Browser dialog'),
+      presentCall: present('dialog', 'browser_dialog'),
       async execute(args) {
         const tabId = await resolveTab(args.tab)
         const r = await call('dialog', { tabId, action: args.action, text: args.text || undefined })
@@ -1107,7 +1353,7 @@ export function apply(ctx, config) {
         steps: { type: 'integer', description: t('tool.drag.steps') },
       },
       output: textOutput,
-      presentCall: present('Browser drag'),
+      presentCall: present('drag', 'browser_drag'),
       async execute(args) {
         const tabId = await resolveTab(args.tab)
         const end = (p) => {
@@ -1126,15 +1372,16 @@ export function apply(ctx, config) {
         const from = end('from')
         const to = end('to')
         await emulateFocus(tabId)
-        // 页内光标跟着走，让用户看得见在拖什么（脚本每次都带，扩展那边注入过就不再执行）
-        const script = cursorScript()
-        const cursor = script
+        for (const target of [from, to]) if (target.ref != null) await locate(call, tabId, target.ref)
+        await cursorReady()
+        const cursorArgs = withCursor()
+        const cursor = hasBuiltinCursor() || cursorArgs.script
           ? {
             move: async (x, y, o = {}) => (await call('cursor', {
-              tabId, action: 'move', x: Math.round(x), y: Math.round(y), duration: o.duration, straight: o.straight, text: o.label, script,
+              tabId, action: 'move', x: Math.round(x), y: Math.round(y), duration: o.duration, straight: o.straight, text: o.label, ...cursorArgs,
             })).duration,
-            down: () => call('cursor', { tabId, action: 'down', script }),
-            up: () => call('cursor', { tabId, action: 'up', script }),
+            down: () => call('cursor', { tabId, action: 'down', ...cursorArgs }),
+            up: () => call('cursor', { tabId, action: 'up', ...cursorArgs }),
           }
           : undefined
         return { text: await drag(call, tabId, from, to, { steps: args.steps, cursor }) }
@@ -1151,10 +1398,11 @@ export function apply(ctx, config) {
         url: { type: 'string', description: t('tool.download.url') },
         tab: { type: 'string', description: TAB },
         filename: { type: 'string', description: t('tool.download.filename') },
+        click: { type: 'boolean', description: t('tool.download.click') },
         to: { type: 'string', enum: ['downloads', 'workdir'], description: t('tool.download.to') },
       },
       output: textOutput,
-      presentCall: present('Download file'),
+      presentCall: present('download', 'browser_download'),
       async execute(args, exec) {
         const tabId = await resolveTab(args.tab)
         let dir = downloadsDir()
@@ -1167,10 +1415,12 @@ export function apply(ctx, config) {
           ref: args.ref ?? undefined,
           selector: args.selector || undefined,
           filename: args.filename || undefined,
+          click: args.click,
           dir,
         })
         const type = (r.type || '').split(';')[0].trim()
-        const warn = /^text\/html/i.test(type) ? t('res.dl.warnHtml') : ''
+        const warn = (/^text\/html/i.test(type) ? t('res.dl.warnHtml') : '') +
+          (r.cookieDegraded ? t('res.dl.cookieDegraded') : '')
         return {
           text: t('res.dl.done', {
             file: r.file,
@@ -1179,6 +1429,40 @@ export function apply(ctx, config) {
             warn,
           }),
         }
+      },
+    }),
+
+    defineTool({
+      name: 'browser_handoff',
+      description: t('tool.handoff.desc'),
+      parameters: {
+        reason: { type: 'string', required: true, description: t('tool.handoff.reason') },
+        tab: { type: 'string', description: TAB },
+        timeoutSec: { type: 'integer', minimum: 10, maximum: 600, default: 300, description: t('tool.handoff.timeout') },
+        focus: { type: 'boolean', default: true, description: t('tool.handoff.focus') },
+      },
+      output: textOutput,
+      presentCall: present('handoff', 'browser_handoff'),
+      async execute(args) {
+        if (typeof args.reason !== 'string' || !args.reason.trim()) throw new Error(t('err.handoffReason'))
+        const timeoutSec = args.timeoutSec ?? 300
+        if (!Number.isInteger(timeoutSec) || timeoutSec < 10 || timeoutSec > 600) throw new Error(t('err.handoffTimeout'))
+        const timeoutMs = timeoutSec * 1000
+        const tabId = await resolveTab(args.tab)
+        let r
+        try {
+          r = await requireExtensionOp(call, 'handoff', {
+            tabId, reason: args.reason, timeoutMs, focus: args.focus !== false,
+          }, timeoutMs + 15_000, () => t('err.handoffUpgrade'))
+        } catch (error) {
+          // The host caps its own deadline at 600 seconds. At that limit it can
+          // report the timeout before the extension finishes clearing the handoff.
+          if (timeoutSec === 600 && error.code === 'EXTENSION_TIMEOUT') return { text: t('res.handoff.timeout') }
+          throw error
+        }
+        if (!r.done) return { text: r.timedOut ? t('res.handoff.timeout') : t('res.handoff.interrupted') }
+        const page = [short(r.title, 100), short(r.url, 250)].filter(Boolean).join(' ') || '—'
+        return { text: t('res.handoff.done', { page }) }
       },
     }),
 
@@ -1201,11 +1485,12 @@ export function apply(ctx, config) {
           type: 'boolean',
           description: t('tool.devtools.reload'),
         },
+        waitMs: { type: 'integer', minimum: 0, maximum: WAIT_MAX_MS, description: t('tool.devtools.waitMs') },
         request: { type: 'string', description: t('tool.devtools.request') },
         limit: { type: 'integer', description: t('tool.devtools.limit') },
       },
       output: textOutput,
-      presentCall: present('Browser devtools'),
+      presentCall: present('devtools', 'browser_devtools'),
       async execute(args) {
         const tabId = await resolveTab(args.tab)
         const limit = args.limit ? Number(args.limit) : undefined
@@ -1213,7 +1498,7 @@ export function apply(ctx, config) {
           case 'console':
             return { text: await consoleLog(call, tabId, { level: args.level || 'all', filter: args.filter, limit }) }
           case 'network':
-            return { text: await networkLog(call, tabId, { filter: args.filter, reload: !!args.reload, limit }) }
+            return { text: await networkLog(call, tabId, { filter: args.filter, reload: !!args.reload, waitMs: args.waitMs, limit }) }
           case 'response':
             return { text: await responseBody(call, tabId, args.request, limit) }
           case 'clear':

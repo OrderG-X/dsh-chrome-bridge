@@ -11,7 +11,7 @@ import fs from 'node:fs'
 import vm from 'node:vm'
 
 const src = fs.readFileSync(new URL('../plugin/vendor/extension/background.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n')   // Windows 检出是 CRLF
-const start = src.indexOf('async function ensureGroup(')
+const start = src.indexOf('const groupColors = ')
 const end = src.indexOf('\nasync function unmarkTab(')
 assert(start > 0 && end > start, 'background.js 里找不到 ensureGroup')
 // 组名那几行（跟 Chrome 界面语言走、几种语言和老版本组名都认）原样取出来，配假的 chrome.i18n 跑
@@ -20,10 +20,11 @@ const tEnd = src.indexOf('\n', src.indexOf('const OUR_GROUP_TITLES = '))
 assert(tStart > 0 && tEnd > tStart, 'background.js 里找不到组名定义')
 const TITLES = src.slice(tStart, tEnd)
 
-function world({ tabs, groups, lang = 'zh-CN' }) {
+function world({ tabs, groups, lang = 'zh-CN', session }) {
   let nextGroup = 900
   const calls = []
   const chrome = {
+    ...(session && { storage: { session: { get: async () => session, set: async v => Object.assign(session, v) } } }),
     i18n: { getUILanguage: () => lang },
     tabs: {
       get: async (id) => { const t = tabs[id]; if (!t) throw new Error('no tab'); return { id, ...t } },
@@ -46,7 +47,7 @@ function world({ tabs, groups, lang = 'zh-CN' }) {
   }
   const ctx = vm.createContext({ chrome, console, groupedTabs: new Map(), ourGroup: new Map() })
   vm.runInContext(`${TITLES}\n${src.slice(start, end)}`, ctx)
-  return { ensureGroup: (id) => vm.runInContext(`ensureGroup(${id})`, ctx), calls, ctx, tabs, groups }
+  return { ensureGroup: (id, key) => vm.runInContext('ensureGroup', ctx)(id, key), calls, ctx, tabs, groups }
 }
 
 const results = []
@@ -139,15 +140,26 @@ await check('换了语言：同窗口里别的语言的我们的组也复用，�
   assert.equal(w.tabs[1].groupId, 3)
 })
 
+await check('并发同会话共用组，不同会话轮换配色，组 id 写入 session', async () => {
+  const session = {}
+  const tabs = Object.fromEntries([1, 2, 3].map(id => [id, { windowId: 1, groupId: -1 }]))
+  const w = world({ tabs, groups: {}, session })
+  await Promise.all([w.ensureGroup(1, 'A'), w.ensureGroup(2, 'A'), w.ensureGroup(3, 'B')])
+  assert.equal(tabs[1].groupId, tabs[2].groupId)
+  assert.equal(w.groups[tabs[1].groupId].color, 'blue')
+  assert.equal(w.groups[tabs[3].groupId].color, 'cyan')
+  assert.deepEqual([...session.ownedGroupIds], [tabs[1].groupId, tabs[3].groupId])
+})
+
 // 启动对账（reconcileGroups → unmarkTab）：升级 / 换语言后，留在我们组里、已经没在控制的标签页要拆出来
 const rStart = src.indexOf('async function unmarkTab(')
 const rEnd = src.indexOf('\n}\n', src.indexOf('async function reconcileGroups(')) + 2
 assert(rStart > 0 && rEnd > rStart, 'background.js 里找不到 unmarkTab / reconcileGroups')
-function reconcileWorld({ tabs, groups, debugged = [], lang = 'zh-CN' }) {
+function reconcileWorld({ tabs, groups, debugged = [], sendCommand, lang = 'zh-CN' }) {
   const ungrouped = []
   const chrome = {
     i18n: { getUILanguage: () => lang },
-    debugger: { getTargets: async () => debugged.map((tabId) => ({ tabId, attached: true })) },
+    debugger: { sendCommand, getTargets: async () => debugged.map((tabId) => ({ tabId, attached: true })) },
     tabs: {
       get: async (id) => ({ id, ...tabs[id] }),
       query: async ({ groupId }) => Object.entries(tabs).filter(([, t]) => t.groupId === groupId).map(([id, t]) => ({ id: Number(id), ...t })),
@@ -156,8 +168,8 @@ function reconcileWorld({ tabs, groups, debugged = [], lang = 'zh-CN' }) {
     tabGroups: { query: async () => Object.values(groups) },
   }
   const ctx = vm.createContext({
-    chrome, console, groupedTabs: new Map(), ourGroup: new Map(), attached: new Map(), tabEpoch: new Map(),
-    cursorReady: new Set(), cursorPos: new Map(), updateBadge() {}, hidePageCursor: async () => {}, markCursor: async () => {},
+    chrome, console, groupedTabs: new Map(), ourGroup: new Map(), attached: new Set(), lastUsed: new Map(), ownedGroupIds: new Set(), groupsReady: Promise.resolve(), isExtUrl: () => false, tabEpoch: new Map(),
+    installInputListener: async () => {}, cursorReady: new Set(), cursorPos: new Map(), updateBadge() {}, hidePageCursor: async () => {}, markCursor: async () => {},
   })
   vm.runInContext(`${TITLES}\n${src.slice(rStart, rEnd)}`, ctx)
   return { run: () => vm.runInContext('reconcileGroups()', ctx), ctx, tabs, ungrouped }
@@ -176,6 +188,8 @@ await check('启动对账：换了语言，另一种语言的我们的组照样�
   })
   await w.run()
   assert.deepEqual(w.ungrouped, [1])
+  assert(w.ctx.attached.has(2))
+  assert(w.ctx.lastUsed.get(2) > 0)
   assert.equal(w.ctx.groupedTabs.get(2), 7)
 })
 
@@ -183,6 +197,18 @@ await check('启动对账：用户自己的组不碰', async () => {
   const w = reconcileWorld({ tabs: { 1: { windowId: 1, groupId: 5 } }, groups: { 5: { id: 5, windowId: 1, title: '我的工作' } } })
   await w.run()
   assert.deepEqual(w.ungrouped, [])
+})
+
+await check('启动对账只认领本扩展的调试器，排除 DevTools', async () => {
+  const w = reconcileWorld({ tabs: { 1: { groupId: 7 }, 2: { groupId: 7 } },
+    groups: { 7: { id: 7, title } }, debugged: [1, 2], sendCommand: async ({ tabId }, method) => {
+      assert.equal(method, 'Page.getLayoutMetrics')
+      if (tabId === 1) throw new Error('Debugger is not attached')
+    } })
+  await w.run()
+  assert.deepEqual([...w.ctx.attached], [2])
+  assert.deepEqual(w.ungrouped, [1])
+  assert(!w.ctx.lastUsed.has(1))
 })
 
 console.log(results.join('\n'))

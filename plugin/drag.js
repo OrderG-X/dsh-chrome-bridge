@@ -84,12 +84,15 @@ const NATIVE_JS = (from, to, a, b) => `(() => {
     bubbles: true, cancelable: true, composed: true, clientX: p.x, clientY: p.y, dataTransfer: dt,
   }));
   const A = { x: ${a.x}, y: ${a.y} }, B = { x: ${b.x}, y: ${b.y} };
-  fire(src, 'dragstart', A);
-  fire(tgt, 'dragenter', B);
-  const accepted = !fire(tgt, 'dragover', B);   // 页面 preventDefault 了 dragover = 这里能放
-  fire(tgt, 'drop', B);
-  fire(src, 'dragend', B);
-  return { accepted };
+  try {
+    fire(src, 'dragstart', A);
+    fire(tgt, 'dragenter', B);
+    const accepted = !fire(tgt, 'dragover', B);
+    fire(tgt, 'drop', B);
+    return { accepted };
+  } finally {
+    try { fire(src, 'dragend', B); } catch {}
+  }
 })()`
 
 /**
@@ -123,10 +126,14 @@ export async function drag(call, tabId, from, to, { steps = 12, cursor } = {}) {
   if (cursor) await sleep(Math.min(700, await cur((c) => c.move(a.x, a.y, { label: tt('res.drag.label', { from: describe(from), to: describe(to) }) }))) + 60)
 
   if (plan.native) {
-    await cur((c) => c.down())
-    await sleep(await cur((c) => c.move(b.x, b.y, { duration: 420, straight: true })))
-    const r = (await call('eval', { tabId, expression: NATIVE_JS(from, to, a, b) })).value
-    await cur((c) => c.up())
+    let r
+    try {
+      await cur((c) => c.down())
+      await sleep(await cur((c) => c.move(b.x, b.y, { duration: 420, straight: true })))
+      r = (await call('eval', { tabId, expression: NATIVE_JS(from, to, a, b) })).value
+    } finally {
+      await cur((c) => c.up())
+    }
     if (r && r.error) throw new Error(tt('err.dragNoTarget'))
     return tt('res.drag.doneHtml5', {
       from: describe(from),
@@ -141,17 +148,28 @@ export async function drag(call, tabId, from, to, { steps = 12, cursor } = {}) {
     params: { type, x: Math.round(p.x), y: Math.round(p.y), ...extra },
   })
   await mouse('mouseMoved', a, { button: 'none', buttons: 0 })
-  await cur((c) => c.down())
-  await mouse('mousePressed', a, { button: 'left', buttons: 1, clickCount: 1 })
-  const n = Math.max(2, Math.min(60, Number(steps) || 12))
-  await cur((c) => c.move(b.x, b.y, { duration: n * 24, straight: true }))   // 光标和真实鼠标一起走
-  for (let i = 1; i <= n; i++) {
-    const p = { x: a.x + ((b.x - a.x) * i) / n, y: a.y + ((b.y - a.y) * i) / n }
-    await mouse('mouseMoved', p, { button: 'left', buttons: 1 })
-    await sleep(16)
+  let point = a
+  let moved = false
+  try {
+    await cur((c) => c.down())
+    await mouse('mousePressed', a, { button: 'left', buttons: 1, clickCount: 1 })
+    const n = Math.max(2, Math.min(60, Number(steps) || 12))
+    await cur((c) => c.move(b.x, b.y, { duration: n * 24, straight: true }))
+    for (let i = 1; i <= n; i++) {
+      point = { x: a.x + ((b.x - a.x) * i) / n, y: a.y + ((b.y - a.y) * i) / n }
+      await mouse('mouseMoved', point, { button: 'left', buttons: 1 })
+      await sleep(16)
+    }
+    moved = true
+  } finally {
+    try {
+      await mouse('mouseReleased', point, { button: 'left', buttons: 0, clickCount: 1 })
+    } catch (error) {
+      if (moved) throw error
+    } finally {
+      await cur((c) => c.up())
+    }
   }
-  await mouse('mouseReleased', b, { button: 'left', buttons: 0, clickCount: 1 })
-  await cur((c) => c.up())
   return tt('res.drag.doneCoords', {
     from: describe(from),
     to: describe(to),

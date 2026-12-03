@@ -13,7 +13,7 @@ import vm from 'node:vm'
 // Windows 上 git 取出来是 CRLF，下面按 \n 找代码，先统一成 LF
 const src = fs.readFileSync(new URL('../plugin/vendor/extension/background.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
 const start = src.indexOf('const agentWindows = {')
-const end = src.indexOf('\nasync function ensure(')
+const end = src.indexOf('\nconst ensureInflight = ')
 assert(start > 0 && end > start, 'background.js 里找不到干活窗口的代码')
 const openM = /\n {2}async open\(\{ url, active = false \}\) \{\n[\s\S]*?\n {2}\},\n/.exec(src)
 assert(openM, 'background.js 里找不到 open 操作')

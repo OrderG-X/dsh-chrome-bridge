@@ -2,9 +2,11 @@
 
 Lets DSH work in the Chrome you already use: real clicks and typing, a cursor you can see on the page, and your own logins.
 
+- Ships 14 native `browser_*` tools: read pages, click (left / right / middle, double-click), type, batch form fill, downloads (including files that only exist after a click), network-idle waits, console and network inspection — plus `browser_handoff` when a login, captcha, 2FA or payment step needs you.
 - Pages it opens go into a separate window, so your own window gets no new tabs and keeps focus.
 - It never touches the page you are looking at on its own.
-- Pause it any time: click the DSH Bridge icon in Chrome's toolbar and turn off "Let DSH control the browser".
+- Pause it any time: press `Alt+Shift+X`, or click the DSH Bridge icon in Chrome's toolbar and turn off "Let DSH control the browser". Clicking Cancel on Chrome's debugging bar also pauses — only the panel can resume it.
+- It hands the page back for sign-in, captcha, 2FA or a payment confirmation and waits for "I'm done"; if you use the page yourself while it is working, it steps aside.
 
 ## Install
 
@@ -23,7 +25,7 @@ Open it on the Plugins page and click "Update to …". A new version can be inst
 
 - The extension panel in Chrome follows Chrome's language: English, Chinese or Russian.
 - The settings card on the Plugins page follows DSH's language.
-- To give the model English or Russian tool descriptions too, see "Tool descriptions in English or Russian" in the [full guide](https://github.com/OrderG-X/dsh-chrome-bridge#-tool-descriptions-in-english-or-russian).
+- To give the model English or Russian tool descriptions too, see "Tool text in English or Russian" in the [full guide](https://github.com/OrderG-X/dsh-chrome-bridge#-tool-text-in-english-or-russian).
 
 ## Requirements
 

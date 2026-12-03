@@ -27,7 +27,9 @@ What it does:
 • A cursor you can watch — every action shows an on-page cursor with a small label saying what it is about to do. It shows up in screenshots too.
 • A simple panel — click the toolbar icon to see whether everything is connected, which tabs DSH is working in and what it did recently. One switch stops all control; "Release all" lets go of every tab.
 • Stays out of your way — pages DSH opens go into a separate background window of your Chrome (same logins), so your own window keeps its tabs and its focus. You can turn this off in the panel.
-• Easy to stop — while DSH works in a tab, Chrome shows its "is debugging this browser" bar; press Cancel and DSH lets go at once.
+• Easy to stop — press Alt+Shift+X (in Chrome, from any tab) for an emergency stop, or the red "Stop DSH" button in the panel. While DSH works in a tab, Chrome shows its "is debugging this browser" bar: press Cancel and the extension pauses at once. Control comes back only when you turn it on again in the panel.
+• Steps aside for you — if you use the keyboard or mouse in a page DSH is driving, it notices, pauses and asks you to hand control back when you are done. It never fights you for the page.
+• Hands back to you — when a page needs your login, a verification code, two-factor confirmation or a payment approval, DSH pauses, shows a small banner on the page and a note in the panel, and waits for you to click "I'm done" before it continues.
 • Your language — the panel follows Chrome's language: English, Chinese or Russian.
 
 What you need:
@@ -35,7 +37,7 @@ What you need:
 • DSH with the dsh-chrome-bridge plugin: on DSH's Plugins page, click "Add plugin" and enter dsh-chrome-bridge. The plugin sets up a small local helper program that this extension talks to.
 Without that helper the extension does nothing, and its panel tells you what is missing.
 
-Privacy: the extension has no server and no analytics, makes no outside requests of its own and opens no network port. It reads a page only when DSH on your computer asks, and passes it to DSH over a local channel only your user account can use (a private Unix socket on macOS and Linux; on Windows a named pipe that needs a token kept in your own user folder). What DSH does next — including sending anything to the AI model provider you chose in DSH — is up to DSH and your settings.
+Privacy: the extension has no server and no analytics, makes no outside requests of its own and opens no network port. It reads a page only when DSH on your computer asks, and passes it to DSH over a local channel only your user account can use (a private Unix socket on macOS and Linux; on Windows a named pipe that needs a token kept in your own user folder). What DSH does next — including sending anything to the AI model provider you chose in DSH — is up to DSH and your settings. All of its code, including the on-page cursor, ships inside the package; it never loads remote code.
 
 Privacy policy: https://github.com/OrderG-X/dsh-chrome-bridge/blob/main/PRIVACY.md
 Source code and issues: https://github.com/OrderG-X/dsh-chrome-bridge
@@ -88,7 +90,9 @@ DSH Bridge 让你电脑上的 DSH（DeepSeek Harness）智能体直接操作你�
 • 看得见它在干什么——每一步都会在页面上显示一个光标，旁边写着它要做什么，截图里也看得到。
 • 简单的面板——点工具栏图标，就能看到连没连上、DSH 正在操作哪些标签页、最近做了什么。一个开关停掉所有控制，「全部放开」一键放开所有标签页。
 • 不打扰你——DSH 新开的页放进你 Chrome 里一个单独的后台窗口（登录状态一样），你自己的窗口不多标签页、不抢焦点。不想要可以在面板里关掉。
-• 随时能叫停——DSH 操作期间，Chrome 会一直显示「正在调试此浏览器」的提示条，点「取消」它立刻放手。
+• 随时能叫停——按 Alt+Shift+X 随时急停，面板里还有一个醒目的红色「停止 DSH」按钮。DSH 操作期间，Chrome 会一直显示「正在调试此浏览器」的提示条，点「取消」它立刻暂停。要恢复控制，只能由你在面板里手动打开。
+• 会给你让路——你在 DSH 正在操作的页面里动键鼠时，它会察觉并暂停覆盖，等你说一声再继续，不跟你抢页面。
+• 需要你时交回给你——登录、验证码、两步验证、确认支付这类必须本人来的步骤，DSH 会暂停，在页面上弹一条小提示、面板里也提示，等你点「我已完成」再接着做。
 • 跟着你的语言——面板跟随 Chrome 的语言：中文、英文、俄文。
 
 需要什么：
@@ -96,7 +100,7 @@ DSH Bridge 让你电脑上的 DSH（DeepSeek Harness）智能体直接操作你�
 • DSH 装上 dsh-chrome-bridge 插件：在 DSH「插件」页点「添加插件」，填 dsh-chrome-bridge。插件会装好一个本机程序，扩展就是和它对话。
 没有这个本机程序时，扩展什么也不做，面板会告诉你差哪一步。
 
-隐私：扩展没有服务器、没有统计，自己不发任何外部请求，也不开网络端口。只有你电脑上的 DSH 要求时，它才读取页面，并通过只有你这个系统用户能用的本地通道交给 DSH（macOS、Linux 上是私有的 Unix socket；Windows 上是要凭你用户目录里的令牌才能用的命名管道）。DSH 之后怎么用这些内容——包括发给你在 DSH 里选的模型服务商——由 DSH 和你的设置决定。
+隐私：扩展没有服务器、没有统计，自己不发任何外部请求，也不开网络端口。只有你电脑上的 DSH 要求时，它才读取页面，并通过只有你这个系统用户能用的本地通道交给 DSH（macOS、Linux 上是私有的 Unix socket；Windows 上是要凭你用户目录里的令牌才能用的命名管道）。DSH 之后怎么用这些内容——包括发给你在 DSH 里选的模型服务商——由 DSH 和你的设置决定。扩展的全部代码（包括页内光标）都随包内置，不加载任何远程代码。
 
 完整隐私政策：https://github.com/OrderG-X/dsh-chrome-bridge/blob/main/PRIVACY.md
 源码和问题反馈：https://github.com/OrderG-X/dsh-chrome-bridge
@@ -117,7 +121,9 @@ DSH Bridge позволяет DSH (DeepSeek Harness) — ИИ-агенту, ко
 • Видно, что он делает — при каждом действии на странице появляется курсор с подписью о том, что он собирается сделать. Его видно и на снимках.
 • Простая панель — нажмите значок на панели инструментов: видно, всё ли подключено, в каких вкладках работает DSH и что он делал недавно. Один переключатель останавливает всё управление, «Отпустить все» освобождает все вкладки.
 • Не мешает — страницы, которые открывает DSH, попадают в отдельное фоновое окно вашего Chrome (с теми же входами), а ваше окно сохраняет свои вкладки и фокус. Это можно отключить в панели.
-• Легко остановить — пока DSH работает во вкладке, Chrome показывает полосу «…отлаживает этот браузер»; нажмите «Отмена», и DSH сразу отпустит вкладку.
+• Легко остановить — нажмите Alt+Shift+X в любой момент для аварийной остановки или красную кнопку «Остановить DSH» в панели. Пока DSH работает во вкладке, Chrome показывает полосу «…отлаживает этот браузер»: нажмите «Отмена», и расширение сразу приостановится. Вернуть управление можно только вручную, в панели.
+• Уступает вам — если вы пользуетесь клавиатурой или мышью на странице, которой управляет DSH, он это замечает, приостанавливается и ждёт, пока вы вернёте управление. Он не спорит с вами за страницу.
+• Передаёт управление вам — когда нужен ваш вход, код подтверждения, двухфакторная проверка или подтверждение платежа, DSH приостанавливается, показывает небольшую плашку на странице и заметку в панели и ждёт, пока вы нажмёте «Готово», прежде чем продолжить.
 • На вашем языке — панель следует языку Chrome: русский, английский или китайский.
 
 Что нужно:
@@ -125,7 +131,7 @@ DSH Bridge позволяет DSH (DeepSeek Harness) — ИИ-агенту, ко
 • DSH с плагином dsh-chrome-bridge: на странице «Плагины» (Plugins) в DSH нажмите «Добавить плагин» (Add plugin) и введите dsh-chrome-bridge. Плагин установит небольшую локальную программу, с которой и общается это расширение.
 Без этой программы расширение ничего не делает, а панель подскажет, чего не хватает.
 
-Конфиденциальность: у расширения нет сервера и аналитики, оно само не делает внешних запросов и не открывает сетевых портов. Страницу оно читает только по запросу DSH на вашем компьютере и передаёт её DSH по локальному каналу, доступному только вашей учётной записи (закрытый Unix-сокет в macOS и Linux; в Windows — именованный канал, для доступа к которому нужен токен из вашей папки пользователя). Что DSH делает дальше — в том числе отправляет ли что-то выбранному в DSH поставщику ИИ-модели, — зависит от DSH и ваших настроек.
+Конфиденциальность: у расширения нет сервера и аналитики, оно само не делает внешних запросов и не открывает сетевых портов. Страницу оно читает только по запросу DSH на вашем компьютере и передаёт её DSH по локальному каналу, доступному только вашей учётной записи (закрытый Unix-сокет в macOS и Linux; в Windows — именованный канал, для доступа к которому нужен токен из вашей папки пользователя). Что DSH делает дальше — в том числе отправляет ли что-то выбранному в DSH поставщику ИИ-модели, — зависит от DSH и ваших настроек. Весь код расширения, включая курсор на странице, входит в пакет: удалённый код не загружается.
 
 Политика конфиденциальности: https://github.com/OrderG-X/dsh-chrome-bridge/blob/main/PRIVACY.md
 Исходный код и вопросы: https://github.com/OrderG-X/dsh-chrome-bridge
@@ -143,7 +149,7 @@ Bridge the user's own Chrome to a locally running DSH agent, so that agent can r
 
 - `debugger`:
 ```
-Required to dispatch real Chrome DevTools Protocol input events (mouse, keyboard, scrolling, drag, file chooser) and to read the DOM, console and network activity of the tab the user asked the agent to work on. Chrome shows a permanent debugging banner while attached and the user can cancel it at any time.
+Required to dispatch real Chrome DevTools Protocol input events (mouse, keyboard, scrolling, drag, file chooser) and to read the DOM, console and network activity of the tab the user asked the agent to work on. Chrome shows a permanent debugging banner while attached, and the user can cancel it at any time — cancelling pauses the bridge until the user resumes it in the panel, or presses Alt+Shift+X to stop it outright.
 ```
 - `tabGroups`:
 ```
@@ -155,7 +161,7 @@ Required to list the user's tabs (title and URL) so the agent can pick the right
 ```
 - `scripting`:
 ```
-Injects the on-page cursor overlay and a temporary favicon link into the tab the user's own agent is currently working on, so the tab strip shows a small mouse while that cursor is on the page. No other tab is touched, and nothing is sent anywhere.
+Injects small local UI/control helpers into the tab the user's own agent is currently working on: the packaged on-page cursor overlay (in-page-cursor.js), a temporary favicon link showing a small mouse, an isolated-world user-input detector (records only that the user clicked or typed so the agent yields, never which key or content), and the isolated-world handoff banner when waiting for the user. No other tab is touched, and nothing is sent anywhere.
 ```
 - `nativeMessaging`:
 ```
@@ -174,34 +180,32 @@ Stores the extension's own small local settings (for example whether the on-page
 The agent works on whatever page the user points it at, and the on-page cursor overlay must be able to draw on any page. The extension reads a page only while the user's own local agent is operating on it.
 ```
 
-**Remote code** — answer **No** (all code ships in the package; nothing is fetched or eval'd).
+No other permissions are requested or needed. The Alt+Shift+X emergency stop is a `commands` entry in the manifest: it shows no permission prompt and adds no warning, and the user can rebind or disable it at `chrome://extensions/shortcuts`.
+
+**Remote code** — answer **No**.
+
+Everything the extension itself runs ships inside the package: `background.js`, `popup.js` and the on-page cursor `in-page-cursor.js`. Nothing is fetched at runtime, and the cursor is injected from the packaged file with `chrome.scripting.executeScript({ files: ["in-page-cursor.js"] })`, never from a string.
+
+The agent can explicitly run page JavaScript in a tab with `browser_eval`, as it could in DevTools. It runs inside that page with `userGesture: false` by default.
+
+On a web page it only does what the user's own local DSH agent asks for at that moment, over `chrome.debugger`, on the site the user pointed it at: real input events, DOM/text/screenshot reads, and a short whitelist of CDP methods. `Target.*`, `Browser.*`, `Storage.*` and `DOM.setFileInputFiles` are refused. This matches PRIVACY.md line for line.
 
 **Data usage** — the extension itself collects and transmits nothing; it reads page content locally and hands it to the locally running agent the user installed. Tick the data types the extension *accesses* (website content, browsing activity) and answer "no" to selling/transferring for unrelated purposes; the privacy policy above states exactly that.
 
 ## Test instructions tab (for the reviewer)
 
-The dashboard box ("其他说明") takes **500 characters max**; this is the text that is in it now (2026-11-17):
+The dashboard box ("其他说明") takes **500 characters max**. The block below is 493 characters.
 
 ```
-Needs a local helper; without it the panel shows "not connected" (expected). No login needed.
-On macOS with Node.js 18+:
+No local helper → panel says "not connected" (expected).
+Needs Node.js 18+ (macOS, Linux or Windows):
 git clone https://github.com/OrderG-X/dsh-chrome-bridge
-cd dsh-chrome-bridge && ./install.sh
-Open the toolbar panel: it turns green (press reconnect if not). Then:
-~/.dsh/bin/cb open https://example.com --front
-~/.dsh/bin/cb click-text active "Learn more"
-You will see the on-page cursor click, a tab group and the debug banner.
-More: see store/listing.md in the repo.
+cd dsh-chrome-bridge
+node -e "import('./plugin/setup.js').then(m=>m.ensureInstalled())"
+Press Reconnect in the panel; it turns green. Then (cb = ~/.dsh/bin/cb, Windows: %USERPROFILE%\.dsh\bin\cb.cmd):
+cb open https://example.com --front
+cb click active 100 100
+Expect the cursor click, a tab group, the debug bar. Alt+Shift+X stops it.
 ```
 
-## After the item is created
-
-The dashboard URL contains the store item ID:
-
-```
-https://chrome.google.com/webstore/devconsole/<account>/<slug>/<32-char-ITEM-ID>/edit
-```
-
-Send that 32-character ID back: the plugin needs it in the native-messaging registration
-(`allowed_origins`), because the Web Store assigns the extension its own ID.
-Until that lands, a store-installed extension will be refused by the host.
+The setup command registers the local helper for the existing store extension. The coordinate click on example.com shows the on-page cursor, the "DSH at work" tab group and Chrome's debugging bar. On Windows, use Command Prompt and replace `cb` with the path shown above.

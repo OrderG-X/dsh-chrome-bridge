@@ -5,7 +5,8 @@
  *   三个开关：允许 DSH 控制浏览器（这里只能关）、页面里显示 DSH 光标、新页开在单独窗口
  *   没连上时：差哪一步、一键帮你打开安装页
  *
- * 数据全走插件自己挂在 DSH webServer 上的路由（plugin/panel.js），每 2.5 秒刷一次。
+ * 数据全走插件自己挂在 DSH webServer 上的路由（plugin/panel.js），每 2.5 秒刷一次；
+ * 行卡片的概要和设置页同时挂着也只跑一份轮询（模块级共享，按订阅数开关）。
  * 走官方客户端插件机制：window.__ModuleLoader__.load({ id, factory })，factory 里 apply(ctx)
  * → 注册到 plugins.bundle.config（包详情页）和 plugins.row.config（行详情页）两个 keyed slot。
  * 拿不到 react 或 DSH 的组件就安静退出 / 用最朴素的替身，别把宿主页面搞崩。
@@ -25,7 +26,7 @@ window.__ModuleLoader__.load({
     }
     const UI = opt('@deepseek-ai/dsh-client-ui-primitives') || {}
     const h = React.createElement
-    const { useState, useEffect, useCallback, useRef } = React
+    const { useState, useEffect } = React
 
     const PKG = 'dsh-chrome-bridge'
     const ROW = 'chrome-bridge'
@@ -45,6 +46,11 @@ window.__ModuleLoader__.load({
       summaryIdle: '已连接，没有在控制的标签页',
       summaryOff: '还没连上 Chrome，点开看怎么装',
       summaryPaused: '已暂停：DSH 暂时不能操作浏览器',
+      summaryCanceled: '已暂停：你在 Chrome 调试条上点了取消',
+      summaryHandoff: 'DSH 在等你：去 Chrome 里处理一下',
+      handoffWaiting: 'DSH 停下来等你在 Chrome 里处理一下',
+      handoffHow: '弄好后点页面顶部浮条上的完成按钮（或 Chrome 工具栏的 DSH Bridge 里），DSH 会接着干。',
+      pausedCanceled: '你点了 Chrome 调试提示条上的「取消」，所以自动暂停了。',
       storeBuild: '商店版',
       localBuild: '本地版',
       controlling: '正在控制 %n 个标签页',
@@ -90,6 +96,11 @@ window.__ModuleLoader__.load({
       summaryIdle: 'Connected, no tabs under control',
       summaryOff: 'Not connected to Chrome yet — open for setup steps',
       summaryPaused: 'Paused: DSH cannot operate the browser',
+      summaryCanceled: 'Paused: you clicked Cancel on Chrome\'s debugging bar',
+      summaryHandoff: 'DSH is waiting for you in Chrome',
+      handoffWaiting: 'DSH paused to let you do something in Chrome',
+      handoffHow: 'When you are done, click the finish button in the bar at the top of the page (or in DSH Bridge on Chrome\'s toolbar) and DSH carries on.',
+      pausedCanceled: 'You clicked Cancel on Chrome\'s debugging bar, so control was paused automatically.',
       storeBuild: 'Web Store',
       localBuild: 'Local',
       controlling: 'Controlling %n tab(s)',
@@ -136,6 +147,11 @@ window.__ModuleLoader__.load({
       summaryIdle: 'Подключено, вкладок под управлением нет',
       summaryOff: 'Chrome ещё не подключён — откройте, чтобы увидеть шаги',
       summaryPaused: 'Пауза: DSH не может работать с браузером',
+      summaryCanceled: 'Пауза: вы нажали «Отмена» на панели отладки Chrome',
+      summaryHandoff: 'DSH ждёт вас в Chrome',
+      handoffWaiting: 'DSH остановился и ждёт, пока вы сделаете шаг в Chrome',
+      handoffHow: 'Когда закончите, нажмите кнопку завершения на панели вверху страницы (или в DSH Bridge на панели инструментов Chrome) — DSH продолжит.',
+      pausedCanceled: 'Вы нажали «Отмена» на панели отладки Chrome, поэтому включилась пауза.',
       storeBuild: 'Из магазина',
       localBuild: 'Локальная',
       controlling: 'Вкладок под управлением: %n',
@@ -186,6 +202,10 @@ window.__ModuleLoader__.load({
 .dcb-dot[data-s=on]{background:var(--dsw-alias-state-success-primary,#34c759);box-shadow:0 0 0 3px color-mix(in srgb,var(--dsw-alias-state-success-primary,#34c759) 22%,transparent)}
 .dcb-dot[data-s=paused]{background:var(--dsw-alias-state-warn-primary,#ff9f0a)}
 .dcb-dot[data-s=off]{background:var(--dsw-alias-state-error-primary,#ff453a)}
+.dcb-dot[data-s=handoff]{background:#4d6bfe;box-shadow:0 0 0 3px color-mix(in srgb,#4d6bfe 24%,transparent)}
+.dcb-ask{margin-top:6px;padding:8px 10px;border-radius:10px;display:grid;gap:2px;background:color-mix(in srgb,#4d6bfe 10%,transparent)}
+.dcb-ask b{font-weight:600}
+.dcb-ask q{color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}
 .dcb-tabs{margin:6px 0 0;padding:0;list-style:none;display:grid;gap:2px}
 .dcb-tabs li{color:var(--dsw-alias-label-secondary);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dcb-steps{margin:6px 0 0;padding-left:18px;display:grid;gap:4px;color:var(--dsw-alias-label-secondary)}
@@ -229,33 +249,77 @@ window.__ModuleLoader__.load({
       return res.json()
     }
 
-    /** 2.5 秒刷一次；页面藏起来时不刷。 */
-    function useBridgeState() {
-      const [state, setState] = useState(null)
-      const [error, setError] = useState('')
-      const alive = useRef(true)
-      const load = useCallback(async () => {
-        try {
-          const s = await fetchState()
-          if (alive.current) { setState(s); setError('') }
-        } catch (e) {
-          if (alive.current) setError(String((e && e.message) || e))
-        }
-      }, [])
-      useEffect(() => {
-        alive.current = true
+    /*
+     * 共享轮询：行卡片的一句话概要（Summary）和设置页（Page）常常同时挂着，各跑各的就是两倍请求。
+     * 这里按订阅数开关一个 2.5 秒的定时器，结果推给所有订阅者；页面藏起来时不刷，切回前台立刻刷一次。
+     * 两道防线，免得旧结果盖掉新结果：
+     *   seq：每次请求带个序号，晚回来的旧序号不收；
+     *   gen：写操作（act）开始和结束时各加一，期间发出或还没回来的读（load）一律作废 ——
+     *        不然一个赶在 POST 生效前被服务端处理的 GET，回来会把刚点成功的「已暂停」又盖回去。
+     */
+    const shared = { state: null, error: '', subs: new Set(), timer: 0, inflight: null, inflightGen: -1, seq: 0, applied: 0, gen: 0, acting: 0 }
+    function emit() { for (const fn of shared.subs) fn(shared.state, shared.error) }
+    function take(my, s) {
+      if (my < shared.applied) return
+      shared.applied = my
+      shared.state = s
+      shared.error = ''
+      emit()
+    }
+    function load() {
+      if (shared.inflight && shared.inflightGen === shared.gen) return shared.inflight
+      const my = ++shared.seq
+      const g = shared.gen
+      const stale = () => g !== shared.gen || shared.acting > 0
+      const p = fetchState().then((s) => { if (!stale()) take(my, s) }, (e) => {
+        if (stale() || my < shared.applied) return
+        shared.error = String((e && e.message) || e)
+        emit()
+      }).finally(() => { if (shared.inflight === p) shared.inflight = null })
+      shared.inflight = p
+      shared.inflightGen = g
+      return p
+    }
+    function onVisible() {
+      if (document.visibilityState === 'visible') load()
+    }
+    function subscribe(fn) {
+      shared.subs.add(fn)
+      if (shared.subs.size === 1) {
         load()
-        const timer = setInterval(() => {
+        shared.timer = setInterval(() => {
           if (typeof document === 'undefined' || document.visibilityState !== 'hidden') load()
         }, 2500)
-        return () => { alive.current = false; clearInterval(timer) }
-      }, [load])
-      const act = useCallback(async (action) => {
-        const s = await fetchState(action)
-        if (alive.current) setState(s)
-        return s
-      }, [])
-      return { state, error, act }
+        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible)
+      }
+      return () => {
+        if (!shared.subs.delete(fn)) return
+        if (!shared.subs.size) {
+          clearInterval(shared.timer)
+          shared.timer = 0
+          if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible)
+        }
+      }
+    }
+    async function act(action) {
+      const my = ++shared.seq
+      shared.gen++
+      shared.acting++
+      let s
+      try {
+        s = await fetchState(action)
+      } finally {
+        shared.acting--
+        shared.gen++
+      }
+      take(my, s)
+      return s
+    }
+
+    function useBridgeState() {
+      const [snap, setSnap] = useState(() => ({ state: shared.state, error: shared.error }))
+      useEffect(() => subscribe((state, error) => setSnap({ state, error })), [])
+      return { state: snap.state, error: snap.error, act }
     }
 
     function phaseOf(s) {
@@ -272,7 +336,8 @@ window.__ModuleLoader__.load({
       if (p === 'checking') return t('checking')
       if (p === 'unsupported') return t('unsupported')
       if (p === 'off') return t('summaryOff')
-      if (p === 'paused') return t('summaryPaused')
+      if (p === 'paused') return state.pauseReason === 'canceled_by_user' ? t('summaryCanceled') : t('summaryPaused')
+      if (state.handoff) return t('summaryHandoff')
       return state.attachedCount ? fmt(t('summaryOn'), { n: state.attachedCount }) : t('summaryIdle')
     }
 
@@ -299,9 +364,12 @@ window.__ModuleLoader__.load({
 
       const statusTitle = { checking: t('checking'), on: t('connected'), paused: t('paused'), off: t('disconnected'), unsupported: t('unsupported') }[p]
       const ext = state && state.ext
+      // 老扩展没有 handoff / pauseReason：都当没有，什么也不多显示
+      const handoff = p === 'on' && state.handoff ? state.handoff : null
+      const canceled = p === 'paused' && state.pauseReason === 'canceled_by_user'
       const status = h('div', { className: 'dcb-card' },
         h('div', { className: 'dcb-row' },
-          h('span', { className: 'dcb-dot', 'data-s': p === 'unsupported' ? 'off' : p }),
+          h('span', { className: 'dcb-dot', 'data-s': p === 'unsupported' ? 'off' : handoff ? 'handoff' : p }),
           h('div', { className: 'dcb-main' },
             h('div', { className: 'dcb-title' }, statusTitle,
               ext ? h('span', { className: 'dcb-tag' }, `${ext.store ? t('storeBuild') : t('localBuild')} v${ext.version}`) : null),
@@ -311,6 +379,13 @@ window.__ModuleLoader__.load({
             state && state.tabs && state.tabs.length
               ? h('ul', { className: 'dcb-tabs' }, state.tabs.map((tab, i) => h('li', { key: i, title: tab.url }, tab.title || tab.url)))
               : null,
+            handoff
+              ? h('div', { className: 'dcb-ask', role: 'status' },
+                h('b', null, t('handoffWaiting')),
+                handoff.reason ? h('q', null, String(handoff.reason)) : null,
+                h('span', { className: 'dcb-hint' }, t('handoffHow')))
+              : null,
+            canceled ? h('p', { className: 'dcb-hint' }, t('pausedCanceled')) : null,
             p === 'paused' ? h('p', { className: 'dcb-hint' }, t('resumeInChrome')) : null),
           state && state.connected
             ? h(Btn, { disabled: !can || !state.attachedCount, onClick: () => run({ action: 'releaseAll' }, t('released')) }, t('releaseAll'))

@@ -1,0 +1,57 @@
+# DSH Chrome Bridge (dsh-chrome-bridge)
+
+> DeepSeek Harness (DSH) plugin that puts the agent inside the Chrome you already use: real clicks and typing, form filling, screenshots and multi-tab work, with your existing logins. Native messaging + `chrome.debugger` — no WebSocket, no listening port, no Connect button.
+
+- Repository: https://github.com/OrderG-X/dsh-chrome-bridge
+- npm package: https://www.npmjs.com/package/dsh-chrome-bridge
+- Latest release: https://github.com/OrderG-X/dsh-chrome-bridge/releases/latest
+- Chrome Web Store: https://chromewebstore.google.com/detail/bippcbbbipppmhjkjomgdnjbooecbimo
+- License: MIT · Author: OrderG-X (https://github.com/OrderG-X)
+
+## What it is
+
+A DSH plugin (插件) that registers native `browser_*` tools (原生工具), plus a Chrome MV3 extension and a small local host (宿主). The extension drives Chrome over `chrome.debugger` (CDP); the host reaches it through Chrome native messaging (原生消息) and a local token-guarded socket. Pages it opens go into a separate work window (干活窗口) and never take over the tab you are reading.
+
+## Quick install (安装)
+
+1. DSH → Plugins (插件) → Add plugin (添加插件) → enter `dsh-chrome-bridge` → restart DSH.
+2. Add the DSH Bridge extension from the Chrome Web Store, or load `~/dsh-bridge-extension` unpacked once.
+3. Verify: `cb status` shows "扩展连接: ✅".
+
+Requirements: macOS / Windows / Linux, Chrome 116+, Node.js 18+. From a source checkout `./install.sh` is macOS only; on Windows / Linux let the plugin install the host itself.
+
+## The 14 native tools
+
+| Tool | Purpose |
+|---|---|
+| `browser_tabs` | list / find / open / close / activate tabs |
+| `browser_read` | numbered snapshot of clickable & fillable elements (`ref`) — `scope=viewport`, `diff`, `query`, `limit` / `cursor` paging — plus text, Markdown, tables, HTML, attributes, page info |
+| `browser_click` | click by `ref`, selector, visible text or coordinates; `button` left/right/middle, `count` for double-click; reports occlusion and a `window.open` tab id |
+| `browser_input` | type, press keys, select, upload, focus, hover, scroll |
+| `browser_fill` | fill many fields in one call: `fields: [{ ref, value }]` (checkboxes `{ ref, action: "check", checked }`, dropdowns `action: "select"`), optional `submitRef` |
+| `browser_nav` | go / back / forward / reload, waiting for load |
+| `browser_screenshot` | viewport / full / element screenshot, JPEG by default |
+| `browser_eval` | run JS in the page (no user gesture) |
+| `browser_wait` | wait for element / text / URL / `responseUrl`, `network: "idle"`, `newTab: true`, or `gone` |
+| `browser_dialog` | accept or dismiss alert / confirm / prompt |
+| `browser_drag` | HTML5 drag-and-drop and mouse-driven widgets |
+| `browser_download` | download a file with your Chrome login, no overwrite; `click: true` catches POST-form and Blob exports |
+| `browser_devtools` | console + JS errors, network requests, response bodies |
+| `browser_handoff` | hand login / captcha / 2FA / payment confirmation to the user and wait for "I'm done" |
+
+## Key points (核心特点)
+
+- No listening port: native messaging plus a `0600` token-guarded local socket.
+- Real CDP `Input.*` events, not synthetic `el.click()` — popups and focus behave normally.
+- Visible on-page cursor (页内光标) that also appears in screenshots.
+- Separate work window, blue "DSH at work" tab group, one-click pause/resume.
+- Emergency stop `Alt+Shift+X`; clicking Chrome's debugging-bar Cancel pauses and only the panel can resume.
+- `browser_handoff` pauses for sign-in / captcha / 2FA / payment; the agent also steps aside when you use the page yourself.
+- Tool text in Chinese (default), English or Russian via `config.locale`.
+
+## Docs
+
+- 中文 README: https://github.com/OrderG-X/dsh-chrome-bridge/blob/main/README.zh.md
+- English README: https://github.com/OrderG-X/dsh-chrome-bridge/blob/main/README.md
+- Development notes (踩坑记录): https://github.com/OrderG-X/dsh-chrome-bridge/blob/main/docs/NOTES.zh.md
+- Privacy: https://github.com/OrderG-X/dsh-chrome-bridge/blob/main/PRIVACY.md

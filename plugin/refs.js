@@ -6,10 +6,9 @@
  * （改扩展得让用户去 chrome://extensions 重新加载；插件改了重启 DSH 就行。）
  *
  * 编号怎么记：
- *   · 元素上打 data-dsh-ref="N" → 编号本身就是选择器 [data-dsh-ref="N"]，
- *     现成的 clickEl / type / select / upload / hover / shot 全都直接能用
- *   · 开放 shadow root 里的元素、同源 iframe 里的元素 document.querySelector 够不着，另记一份 WeakRef
- *     在 window.__dshSnap.shadow，动作时退回按坐标操作（框架里的坐标加上框架在页面上的位置）
+ *   · 用 window.__dshSnap.refs 的 WeakRef 和 ids 的反向记录核对元素身份
+ *   · 仅当 [data-dsh-ref="N"] 命中同一元素时，才把它当作动作的选择器
+ *   · shadow root、同源 iframe 或属性被替换时，按元素的整页视口坐标定位
  *   · 跨站的 iframe 读不到里面（浏览器不让），只列一行提示
  *   · 同一个元素再快照沿用旧编号（模型手里的旧编号继续有效）；页面跳转后全部失效
  */
@@ -18,15 +17,30 @@ import { tt } from './i18n/index.js'
 
 const ATTR = 'data-dsh-ref'
 
+const SENSITIVE_FN = `(el, style) => {
+  if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA' && !el.isContentEditable) return false;
+  const value = String(el.isContentEditable ? el.innerText || '' : el.value || '');
+  const fields = ['name', 'id', 'autocomplete'].map(attr => el.getAttribute(attr) || '').join(' ');
+  return ['password', 'tel'].includes(el.type) ||
+    (style.webkitTextSecurity && style.webkitTextSecurity !== 'none') ||
+    (/^numeric$/i.test(el.getAttribute('inputmode') || '') && !!value) ||
+    /(?:^|[\\s_-])pin(?:$|[\\s_-])|otp|passcode|verif|2fa|mfa|sms[_-]?code|auth[_-]?code|cvv|cvc|card|secret|token|api[_-]?key|pwd|pass(?:word|wd)?/i.test(fields) ||
+    /(?:^|\\s)(?:one-time-code|cc-number|cc-csc)(?:\\s|$)/i.test(fields) ||
+    (/(?:^|[\\s_-])code(?:$|[\\s_-])/i.test(fields) && /^[a-z0-9]{4,10}$/i.test(value.trim())) ||
+    /(?:\\d[\\s-]?){11}\\d/.test(value);
+}`
+
 /** 在页面里跑：扫一遍可操作元素，打编号，返回一行一个的清单。 */
-const SNAPSHOT_JS = (scope, maxItems) => `(() => {
-  const S = window.__dshSnap || (window.__dshSnap = { next: 1, shadow: new Map() });
+const SNAPSHOT_JS = (selector, scope, query) => `(() => {
+  const S = window.__dshSnap || (window.__dshSnap = { next: 1, shadow: new Map(), ids: new WeakMap() });
   const ATTR = ${JSON.stringify(ATTR)};
   const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim();
   const cut = (s, n) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
   const q = (s) => JSON.stringify(s);
 
-  const root = ${scope ? `document.querySelector(${JSON.stringify(scope)})` : 'document.body'};
+  const root = ${selector ? `document.querySelector(${JSON.stringify(selector)})` : 'document.body'};
+  const query = ${JSON.stringify(query)};
+  const viewport = ${scope === 'viewport'};
   if (!root) return { error: 'scope' };
 
   const TAGS = new Set(['A', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY']);
@@ -86,7 +100,7 @@ const SNAPSHOT_JS = (scope, maxItems) => `(() => {
     const r = el.getRootNode();
     return (r.getElementById && r.getElementById(id)) || document.getElementById(id);
   };
-  const nameOf = (el) => {
+  const nameOf = (el, masked) => {
     const aria = norm(el.getAttribute('aria-label'));
     if (aria) return aria;
     const lb = el.getAttribute('aria-labelledby');
@@ -98,9 +112,9 @@ const SNAPSHOT_JS = (scope, maxItems) => `(() => {
       const t = norm([...el.labels].map((l) => l.innerText).join(' '));
       if (t) return t;
     }
-    if (el.tagName === 'INPUT' && ['button', 'submit', 'reset'].includes(el.type)) return norm(el.value || el.type);
+    if (el.tagName === 'INPUT' && ['button', 'submit', 'reset'].includes(el.type)) return masked ? '••••' : norm(el.value || el.type);
     if (el.tagName === 'INPUT' && el.type === 'image') return norm(el.alt || el.title || 'image');
-    if (!FORM.has(el.tagName)) {
+    if (!FORM.has(el.tagName) && !masked) {
       const t = norm(el.innerText);
       if (t) return t;
       const img = el.querySelector('img[alt]');
@@ -118,7 +132,8 @@ const SNAPSHOT_JS = (scope, maxItems) => `(() => {
       return u.origin === location.origin ? (u.pathname + u.search + u.hash) : (u.host + u.pathname);
     } catch { return h; }
   };
-  const stateOf = (el, role) => {
+  const sensitive = ${SENSITIVE_FN};
+  const stateOf = (el, role, masked) => {
     const out = [];
     const tag = el.tagName;
     if (tag === 'INPUT' && ['checkbox', 'radio'].includes(el.type)) { if (el.checked) out.push('已勾选'); }
@@ -132,8 +147,8 @@ const SNAPSHOT_JS = (scope, maxItems) => `(() => {
     if (tag === 'SELECT') {
       const o = el.selectedOptions && el.selectedOptions[0];
       extra = ' = ' + q(cut(norm(o ? o.textContent : ''), 40)) + '（' + el.options.length + ' 个选项）';
-    } else if (tag === 'INPUT' && el.type === 'password') {
-      if (el.value) extra = ' = ••••';
+    } else if (masked) {
+      if (el.isContentEditable ? norm(el.innerText) : el.value) extra = ' = ••••';
     } else if ((tag === 'INPUT' && !['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'file'].includes(el.type)) || tag === 'TEXTAREA') {
       if (el.value) extra = ' = ' + q(cut(norm(el.value), 60));
     } else if (role === 'textbox' && el.isContentEditable) {
@@ -146,80 +161,130 @@ const SNAPSHOT_JS = (scope, maxItems) => `(() => {
     return extra + (out.length ? ' (' + out.join('，') + ')' : '');
   };
 
-  const seen = new Set();
+  S.ids ||= new WeakMap();
+  S.refs ||= new Map();
+  for (const [ref, weak] of S.refs) {
+    if (!weak.deref()?.isConnected) { S.refs.delete(ref); S.shadow.delete(ref); }
+  }
   const assign = (el) => {
-    let n = Number(el.getAttribute(ATTR)) || 0;
-    if (n && seen.has(n)) n = 0;            // cloneNode 会把属性一起抄过去 —— 撞号就重新发
-    if (!n) { n = S.next++; el.setAttribute(ATTR, String(n)); }
-    seen.add(n);
-    if (el.getRootNode() !== document) S.shadow.set(n, new WeakRef(el));
+    let n = S.ids.get(el);
+    if (!n) { n = S.next++; S.ids.set(el, n); }
+    if (el.getAttribute(ATTR) !== String(n)) el.setAttribute(ATTR, String(n));
+    if (!S.refs.has(n)) S.refs.set(n, new WeakRef(el));
+    if (el.getRootNode() !== document) S.shadow.set(n, S.refs.get(n));
     return n;
   };
-
-  const lines = [];
-  let count = 0, more = 0, scanned = 0;
-  const MAX = ${Number(maxItems) || 300};
-  const walk = (parent, depth = 0) => {
-    for (const el of parent.children) {
-      if (++scanned > 30000) return;
-      if (SKIP.has(el.tagName) || el.id === '__dsh_cursor__') continue;
-      let st;
-      try { st = css(el); } catch { continue; }
-      if (st.display === 'none') continue;
-      if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
-        if (!shown(el, st)) continue;
-        const label = '[iframe] ' + cut(el.getAttribute('src') || el.getAttribute('title') || el.getAttribute('name') || '', 80);
-        let doc = null;
-        try { doc = el.contentDocument; } catch {}
-        if (doc && doc.body && depth < 5) {
-          lines.push(label + ' ↓');
-          walk(doc.body, depth + 1);
-          lines.push('[/iframe]');
-        } else {
-          lines.push(label + '（跨站框架，读不到里面：browser_screenshot 看，按坐标 x/y 点）');
+  const inViewport = (el) => {
+    const rect = el.getBoundingClientRect();
+    let left = rect.left, top = rect.top, right = rect.right, bottom = rect.bottom;
+    const parentOf = (node) => node.parentElement || node.getRootNode().host;
+    let node = el;
+    for (let view = el.ownerDocument.defaultView; view;) {
+      for (let parent = parentOf(node); parent; parent = parentOf(parent)) {
+        const { overflowX, overflowY } = css(parent);
+        const clips = (overflow) => /^(hidden|auto|clip|scroll)$/.test(overflow);
+        if (!clips(overflowX) && !clips(overflowY)) continue;
+        const bounds = parent.getBoundingClientRect();
+        if (clips(overflowX)) {
+          left = Math.max(left, bounds.left + parent.clientLeft);
+          right = Math.min(right, bounds.left + parent.clientLeft + parent.clientWidth);
         }
-        continue;
-      }
-      const hm = /^H([1-3])$/.exec(el.tagName);
-      if (hm && shown(el, st)) {
-        const t = norm(el.innerText);
-        if (t) lines.push('#'.repeat(Number(hm[1])) + ' ' + cut(t, 80));
-      } else if (interactive(el, st) && shown(el, st)) {
-        if (count >= MAX) { more++; }
-        else {
-          const role = roleOf(el);
-          const name = nameOf(el);
-          lines.push('[' + assign(el) + '] ' + role + (name ? ' ' + q(cut(name, 80)) : '') + stateOf(el, role));
-          count++;
+        if (clips(overflowY)) {
+          top = Math.max(top, bounds.top + parent.clientTop);
+          bottom = Math.min(bottom, bounds.top + parent.clientTop + parent.clientHeight);
         }
       }
-      if (el.tagName === 'SELECT' || el.tagName === 'svg') continue;
-      walk(el, depth);
-      if (el.shadowRoot) walk(el.shadowRoot, depth);
+      left = Math.max(0, left);
+      top = Math.max(0, top);
+      right = Math.min(view.innerWidth, right);
+      bottom = Math.min(view.innerHeight, bottom);
+      if (right <= left || bottom <= top) return false;
+      if (view === window) return true;
+      const frame = view.frameElement;
+      if (!frame) return false;
+      const bounds = frame.getBoundingClientRect();
+      const x = bounds.left + frame.clientLeft, y = bounds.top + frame.clientTop;
+      left += x; right += x; top += y; bottom += y;
+      view = view.parent;
+      node = frame;
     }
+    return false;
+  };
+
+  const rows = [];
+  let count = 0, outside = 0, scanned = 0;
+  const scanLimit = 30000;
+  const walk = (el, depth = 0) => {
+    if (scanned >= scanLimit || SKIP.has(el.tagName) || el.id === '__dsh_cursor__') return;
+    scanned++;
+    let st;
+    try { st = css(el); } catch { return; }
+    if (st.display === 'none') return;
+    if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
+      if (!shown(el, st)) return;
+      const label = '[iframe] ' + cut(el.getAttribute('src') || el.getAttribute('title') || el.getAttribute('name') || '', 80);
+      const context = !query && (!viewport || inViewport(el));
+      let doc = null;
+      try { doc = el.contentDocument; } catch {}
+      if (doc?.body && depth < 5) {
+        if (context) rows.push({ line: label + ' ↓' });
+        walk(doc.body, depth + 1);
+        if (context) rows.push({ line: '[/iframe]' });
+      } else if (context) {
+        rows.push({ line: label + '（跨站框架，读不到里面：browser_screenshot 看，按坐标 x/y 点）' });
+      }
+      return;
+    }
+    const masked = sensitive(el, st);
+    if (shown(el, st)) {
+      const heading = /^H([1-3])$/.exec(el.tagName);
+      if (heading && !masked && !query && (!viewport || inViewport(el))) {
+        const title = norm(el.innerText);
+        if (title) rows.push({ line: '#'.repeat(Number(heading[1])) + ' ' + cut(title, 80) });
+      }
+      if (interactive(el, st)) {
+        const role = roleOf(el);
+        const name = nameOf(el, masked);
+        const state = stateOf(el, role, masked);
+        const value = masked ? '' : norm(String(el.value || ''));
+        if (!query || (role + ' ' + name + ' ' + value + ' ' + state).toLowerCase().includes(query)) {
+          if (viewport && !inViewport(el)) outside++;
+          else {
+            const ref = assign(el);
+            rows.push({ ref, line: '[' + ref + '] ' + role + (name ? ' ' + q(cut(name, 80)) : '') + state });
+            count++;
+          }
+        }
+      }
+    }
+    if (el.tagName === 'SELECT' || el.tagName === 'svg' || (masked && el.isContentEditable)) return;
+    for (const child of el.children) walk(child, depth);
+    if (el.shadowRoot) for (const child of el.shadowRoot.children) walk(child, depth);
   };
   walk(root);
-  if (root.shadowRoot) walk(root.shadowRoot);
-  return { lines, count, more, scanned, title: document.title, url: location.href };
+  return { rows, count, outside, capped: scanned >= scanLimit, title: document.title, url: location.href, documentId: S.documentId ||= Math.random().toString(36).slice(2) };
 })()`
 
 /** 在页面里跑：编号 → 元素。普通元素给选择器；shadow 里的给坐标（顺带滚进视口）。 */
-const LOCATE_JS = (ref, wantPoint) => `(async () => {
+const LOCATE_JS = (ref, wantPoint, expectedDocId) => `(async () => {
   const sel = ${JSON.stringify(`[${ATTR}="${ref}"]`)};
-  let el = document.querySelector(sel);
-  let shadow = false;
-  if (!el) {
-    const w = window.__dshSnap && window.__dshSnap.shadow.get(${Number(ref)});
-    el = w && w.deref();
-    shadow = true;
-  }
+  const getRef = () => ${refElementJs(ref, expectedDocId)};
+  const el = getRef();
   // 框架跳转过的话，旧元素还「连着」它那份已经作废的文档：defaultView 没了就算失效
   if (!el || !el.isConnected || !el.ownerDocument.defaultView) return { gone: true };
-  // 密码框的 value 绝不拿出来（会进工具结果、上光标名牌）
+  const shadow = el.getRootNode() !== document || document.querySelector(sel) !== el;
+  // 敏感输入不进入工具结果或光标名牌。
+  const masked = (${SENSITIVE_FN})(el, el.ownerDocument.defaultView.getComputedStyle(el));
   const out = { shadow, selector: shadow ? null : sel, tag: el.tagName.toLowerCase(),
-    text: (el.innerText || (el.type === 'password' ? '' : el.value) || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 60) };
+    text: (masked ? '••••' : el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 60) };
   if (!${wantPoint ? 'true' : 'false'} && !shadow) return out;
-  return { ...out, ...(await ${BOX_FN}(el)) };
+  const point = await ${BOX_FN}(el);
+  if (getRef() !== el) return { gone: true };
+  if (!out.shadow && document.querySelector(sel) !== el) {
+    out.shadow = true;
+    out.selector = null;
+  }
+  return { ...out, ...point };
 })()`
 
 /**
@@ -244,12 +309,18 @@ const BOX_FN = `(async (el) => {
     box: { x: left, y: top, width: r.width, height: r.height } };
 })`
 
-/** 页内表达式：编号 → 元素（找不到是 null）。普通元素按属性找，shadow / 框架里的查 WeakRef 表。 */
-export const refElementJs = (ref) => `(document.querySelector(${JSON.stringify(`[${ATTR}="${Number(ref)}"]`)}) || (() => {
-  const w = window.__dshSnap && window.__dshSnap.shadow.get(${Number(ref)});
-  const el = w && w.deref();
-  return el && el.isConnected && el.ownerDocument.defaultView ? el : null;
-})())`
+/** 页内表达式：只信快照登记的元素，不从 DOM 属性反查编号。 */
+export const refElementJs = (ref, expectedDocId) => `(() => {
+  const number = ${Number(ref)};
+  const state = window.__dshSnap;
+  if (${expectedDocId !== undefined} && state?.documentId !== ${JSON.stringify(expectedDocId)}) return null;
+  const el = state?.refs?.get(number)?.deref();
+  if (!el || !el.isConnected || !el.ownerDocument.defaultView || state.ids?.get(el) !== number) return null;
+  return el;
+})()`
+
+const tabDocs = new Map()
+export const tabRefElementJs = (tabId, ref) => refElementJs(ref, tabDocs.get(tabId))
 
 const goneError = (ref) => new Error(tt('err.refGone', { ref }))
 
@@ -257,20 +328,69 @@ const goneError = (ref) => new Error(tt('err.refGone', { ref }))
  * 拍快照：返回给模型看的文本。
  * @param call  与宿主通话的函数（index.js 的 call）
  */
-export async function snapshot(call, tabId, { selector, limit = 8000, maxItems = 300 } = {}) {
-  const r = await call('eval', { tabId, expression: SNAPSHOT_JS(selector, maxItems), userGesture: false })
+const snapshotHistory = new Map()
+const SNAPSHOT_CHARS = 8000
+
+export async function snapshot(call, tabId, { selector, scope = 'all', diff = false, query = '', cursor = 0, limit = 300, maxItems } = {}) {
+  const key = JSON.stringify([tabId, selector || '', scope, query.trim().toLowerCase()])
+  const previous = snapshotHistory.get(key)
+  const r = await call('eval', { tabId, expression: SNAPSHOT_JS(selector, scope, query.trim().toLowerCase()), userGesture: false })
   const v = r.value
   if (!v) throw new Error(tt('err.snapshotFailed'))
   if (v.error === 'scope') throw new Error(tt('err.noElement', { sel: selector }))
 
-  const head = `${v.title || ''}\n${v.url}\n${tt('res.snap.head', { count: v.count })}`
-  const body = v.lines.join('\n') || tt('res.snap.nothing')
-  let text = `${head}\n\n${body}`
-  if (v.more) text += tt('res.snap.more', { more: v.more })
-  if (text.length > limit) {
-    const cutAt = text.lastIndexOf('\n', limit)
-    text = text.slice(0, cutAt > 0 ? cutAt : limit) + tt('res.snap.truncated', { n: text.length })
+  tabDocs.delete(tabId)
+  tabDocs.set(tabId, v.documentId)
+  if (tabDocs.size > 256) tabDocs.delete(tabDocs.keys().next().value)
+
+  const old = previous?.url === v.url && previous.documentId === v.documentId ? previous : null
+  const lines = new Map(v.rows.filter(({ ref }) => ref !== undefined).map(({ ref, line }) => [ref, line]))
+  let rows = v.rows.map(({ line }) => line)
+  let mode = ''
+  if (diff) {
+    if (old && cursor > 0 && old.diffPage) {
+      ({ rows, mode } = old.diffPage)
+    } else if (old) {
+      rows = []
+      for (const [ref, line] of lines) {
+        if (!old.lines.has(ref)) rows.push(`[+] ${line}`)
+        else if (old.lines.get(ref) !== line) rows.push(`[~] ${line}`)
+      }
+      for (const [ref, line] of old.lines) if (!lines.has(ref)) rows.push(`[-] ${line}`)
+      mode = tt('res.snap.diff', { count: rows.length })
+    } else {
+      mode = tt('res.snap.full')
+    }
   }
+
+  const head = [v.title, v.url, tt('res.snap.head', { count: v.count }), mode].filter(Boolean).join('\n')
+  const page = []
+  let chars = head.length
+  const end = Math.min(rows.length, cursor + (maxItems ?? limit))
+  for (let i = cursor; i < end; i++) {
+    if (page.length && chars + rows[i].length + 1 > SNAPSHOT_CHARS) break
+    page.push(rows[i])
+    chars += rows[i].length + 1
+  }
+  const next = cursor + page.length
+  snapshotHistory.delete(key)
+  snapshotHistory.set(key, {
+    url: v.url,
+    documentId: v.documentId,
+    lines: cursor > 0 && old ? old.lines : lines,
+    diffPage: diff && next < rows.length ? { rows, mode } : null,
+  })
+  let cachedRows = [...snapshotHistory.values()].reduce((sum, entry) => sum + entry.lines.size + (entry.diffPage?.rows.length || 0), 0)
+  for (const [view, entry] of snapshotHistory) {
+    if (snapshotHistory.size === 1 || snapshotHistory.size <= 16 && cachedRows <= 60_000) break
+    cachedRows -= entry.lines.size + (entry.diffPage?.rows.length || 0)
+    snapshotHistory.delete(view)
+  }
+  const empty = diff && old ? tt('res.snap.noChanges') : tt('res.snap.nothing')
+  let text = `${head}\n\n${page.join('\n') || empty}`
+  if (next < rows.length) text += tt('res.snap.more', { more: rows.length - next, cursor: next })
+  if (v.outside) text += tt('res.snap.outside', { count: v.outside })
+  if (v.capped) text += tt('res.snap.scanCap')
   return text
 }
 
@@ -282,7 +402,7 @@ export async function snapshot(call, tabId, { selector, limit = 8000, maxItems =
 export async function locate(call, tabId, ref, { wantPoint = false } = {}) {
   const n = Number(ref)
   if (!Number.isInteger(n) || n < 1) throw new Error(tt('err.refNotInt', { ref }))
-  const r = await call('eval', { tabId, expression: LOCATE_JS(n, wantPoint), userGesture: false })
+  const r = await call('eval', { tabId, expression: LOCATE_JS(n, wantPoint, tabDocs.get(tabId)), userGesture: false })
   const v = r.value
   if (!v || v.gone) throw goneError(n)
   return v
@@ -309,15 +429,14 @@ export async function elementBox(call, tabId, { ref, selector }) {
   return r.value
 }
 
-/** shadow DOM 里的元素：直接在页面里聚焦（document.querySelector 够不着它）。 */
+/** 选择器无法定位时，直接聚焦快照记录的元素。 */
 export async function focusShadow(call, tabId, ref) {
   const n = Number(ref)
   const r = await call('eval', {
     tabId,
     expression: `(() => {
-      const w = window.__dshSnap && window.__dshSnap.shadow.get(${n});
-      const el = w && w.deref();
-      if (!el || !el.isConnected || !el.ownerDocument.defaultView) return null;
+      const el = ${tabRefElementJs(tabId, n)};
+      if (!el) return null;
       el.focus();
       return el.getRootNode().activeElement === el;
     })()`,
@@ -332,12 +451,16 @@ export async function selectInPage(call, tabId, ref, value) {
   const r = await call('eval', {
     tabId,
     expression: `(() => {
-      const el = ${refElementJs(n)};
+      const el = ${tabRefElementJs(tabId, n)};
       if (!el) return null;
       if (el.tagName !== 'SELECT') return { ok: false, why: ${JSON.stringify(tt('err.selectNotSelect'))} };
       const v = ${JSON.stringify(String(value))};
       const opts = [...el.options];
+      if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') {
+        return { ok: false, why: ${JSON.stringify(tt('err.fieldDisabled'))} };
+      }
       const hit = opts.find((o) => o.value === v) || opts.find((o) => (o.textContent || '').trim() === v);
+      if (hit?.disabled || hit?.parentElement?.disabled) return { ok: false, why: ${JSON.stringify(tt('err.fieldDisabled'))} };
       if (!hit) return { ok: false, why: ${JSON.stringify(tt('err.selectNoOption'))}, options: opts.map((o) => o.value).slice(0, 20) };
       el.value = hit.value;
       el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -383,4 +506,163 @@ export async function frameTexts(call, tabId) {
     userGesture: false,
   })
   return Array.isArray(r.value) ? r.value : []
+}
+
+const elementFor = (tabId, { ref, selector }) => ref != null ? tabRefElementJs(tabId, ref)
+  : selector ? `document.querySelector(${JSON.stringify(selector)})` : 'document.activeElement'
+
+function missingTarget({ ref, selector }) {
+  return ref != null ? goneError(ref) : new Error(tt('err.noElement', { sel: selector || tt('res.input.active') }))
+}
+
+export async function setField(call, tabId, args) {
+  const { action, checked, value } = args
+  if (action === 'select') return selectInPage(call, tabId, args.ref, value)
+  const { value: result } = await call('eval', {
+    tabId,
+    userGesture: false,
+    expression: `(async () => {
+      const el = ${elementFor(tabId, args)};
+      if (!el || !el.isConnected) return null;
+      if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') return 'disabled';
+      if (${action === 'check'}) {
+        const desired = ${checked === true};
+        const native = el.tagName === 'INPUT' && ['checkbox', 'radio'].includes(el.type);
+        const custom = ['checkbox', 'switch', 'radio'].includes(el.getAttribute('role'));
+        if (!native && !custom) return 'wrong';
+        const state = () => native ? el.checked && !el.indeterminate : el.getAttribute('aria-checked') === 'true';
+        const mixed = native ? el.indeterminate : el.getAttribute('aria-checked') === 'mixed';
+        if (!mixed && state() === desired) return 'ok';
+        if (native && el.type === 'radio' && !desired) return 'wrong';
+        el.click();
+        await Promise.resolve();
+        return state() === desired && !(native && el.indeterminate) && el.getAttribute('aria-checked') !== 'mixed' ? 'ok' : 'rejected';
+      }
+      const view = el.ownerDocument.defaultView;
+      if (el.isContentEditable) return 'wrong';
+      const proto = el.tagName === 'TEXTAREA' ? view.HTMLTextAreaElement.prototype
+        : el.tagName === 'INPUT' && ['text', 'search', 'password', 'email', 'tel', 'url', 'number'].includes(el.type)
+          ? view.HTMLInputElement.prototype : null;
+      if (!proto || el.readOnly || el.getAttribute('aria-readonly') === 'true') return 'wrong';
+      el.focus();
+      if (!el.isConnected) return null;
+      if (el.getRootNode().activeElement !== el) return 'wrong';
+      const value = ${JSON.stringify(String(value ?? ''))};
+      el.select();
+      Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value);
+      el.dispatchEvent(new view.Event('input', { bubbles: true, composed: true }));
+      el.dispatchEvent(new view.Event('change', { bubbles: true }));
+      await Promise.resolve();
+      if (!el.isConnected) return null;
+      if (el.value !== value) return 'rejected';
+      return 'ok';
+    })()`,
+  })
+  if (result == null) throw missingTarget(args)
+  if (result === 'disabled') throw new Error(tt('err.fieldDisabled'))
+  if (result === 'wrong') throw new Error(tt('err.fieldWrong'))
+  if (result !== 'ok') throw new Error(tt('err.fieldRejected'))
+}
+
+export async function scrollElement(call, tabId, args) {
+  const dx = Number.isFinite(Number(args.dx)) ? Number(args.dx) : 0
+  const dy = Number.isFinite(Number(args.dy)) ? Number(args.dy) : 600
+  const r = await call('eval', {
+    tabId,
+    userGesture: false,
+    expression: `(() => {
+      const el = ${elementFor(tabId, args)};
+      if (!el) return null;
+      const view = el.ownerDocument.defaultView || window;
+      const scrollable = (n) => {
+        if (!n || n.nodeType !== 1) return false;
+        const canY = n.scrollHeight > n.clientHeight + 1;
+        const canX = n.scrollWidth > n.clientWidth + 1;
+        if (!canY && !canX) return false;
+        const st = view.getComputedStyle(n);
+        if (!st || (st.overflowY === undefined && st.overflowX === undefined)) return n === el;
+        return (canY && /auto|scroll|overlay/.test(st.overflowY)) || (canX && /auto|scroll|overlay/.test(st.overflowX));
+      };
+      let target = el;
+      if (!scrollable(target)) {
+        let cur = el.parentElement;
+        while (cur && !scrollable(cur)) cur = cur.parentElement;
+        target = cur || el.ownerDocument.scrollingElement || el.ownerDocument.documentElement || el;
+      }
+      target.scrollBy({ left: ${dx}, top: ${dy}, behavior: 'instant' });
+      return { scrollTop: Math.round(target.scrollTop), scrollHeight: target.scrollHeight };
+    })()`,
+  })
+  if (!r.value) throw missingTarget(args)
+  return r.value
+}
+
+export async function readStructured(call, tabId, { what, selector, limit }) {
+  const { value } = await call('eval', {
+    tabId,
+    userGesture: false,
+    expression: `(() => {
+      const root = ${selector ? `document.querySelector(${JSON.stringify(selector)})`
+        : what === 'table' ? 'document.body' : "document.querySelector('main, [role=main]') || document.querySelector('article') || document.body"};
+      if (!root) return null;
+      const clean = (text) => String(text || '').replace(/\\s+/g, ' ').trim();
+      const visible = (el) => {
+        if (el.closest('script, style, noscript, template, [hidden], [aria-hidden=true]')) return false;
+        const style = el.ownerDocument.defaultView.getComputedStyle(el);
+        return style.visibility !== 'hidden' && (el.getClientRects().length > 0 || style.display === 'contents');
+      };
+      const max = ${Math.max(1, limit) + 1};
+      let out = '';
+      if (${what === 'table'}) {
+        const tables = root.tagName === 'TABLE' ? [root] : root.querySelectorAll('table');
+        for (const table of tables) {
+          if (!visible(table)) continue;
+          if (out) out += '\\n';
+          for (const row of table.rows) {
+            if (!visible(row)) continue;
+            out += Array.from(row.cells, (cell) => clean(cell.innerText || cell.textContent)).join('\\t') + '\\n';
+            if (out.length >= max) return out.slice(0, max);
+          }
+        }
+        return out.replace(/\\n+$/, '');
+      }
+      const escape = (s) => s.replace(/[\\\\*_\`\\[\\]<>]/g, (char) => '\\\\' + char);
+      const inline = (node) => {
+        if (node.nodeType === 3) return escape(node.nodeValue.replace(/\\s+/g, ' '));
+        if (node.nodeType !== 1 || !visible(node)) return '';
+        if (node.tagName === 'BR') return ' ';
+        const body = Array.from(node.childNodes, inline).join('');
+        if (node.tagName !== 'A' || !body.trim() || !node.hasAttribute('href')) return body;
+        try {
+          const url = new URL(node.getAttribute('href'), node.baseURI);
+          if (!['https:', 'http:', 'mailto:'].includes(url.protocol)) return body;
+          return '[' + body.trim() + '](<' + url.href.replace(/>/g, '%3E') + '>)';
+        } catch { return body; }
+      };
+      const append = (line) => { if (line && out.length < max) out += (out ? '\\n' : '') + line; };
+      const walk = (el, depth = 0) => {
+        if (out.length >= max || depth > 30 || !visible(el)) return;
+        if (/^H[1-6]$/.test(el.tagName)) append('#'.repeat(Number(el.tagName[1])) + ' ' + clean(inline(el)) + '\\n');
+        else if (['P', 'BLOCKQUOTE', 'A', 'PRE'].includes(el.tagName)) append(clean(inline(el)) + '\\n');
+        else if (['OL', 'UL'].includes(el.tagName)) {
+          let index = el.start || 1;
+          for (const item of el.children) {
+            if (out.length >= max) break;
+            if (item.tagName !== 'LI' || !visible(item)) continue;
+            const nodes = Array.from(item.childNodes);
+            const text = clean(nodes.filter((node) => !['OL', 'UL'].includes(node.tagName)).map(inline).join(''));
+            if (text) append('  '.repeat(depth) + (el.tagName === 'OL' ? index++ + '. ' : '- ') + text);
+            for (const node of nodes) if (['OL', 'UL'].includes(node.tagName)) walk(node, depth + 1);
+          }
+          if (!depth && out) out += '\\n';
+        } else {
+          for (const child of el.children) walk(child, depth);
+        }
+      };
+      walk(root);
+      return (out.trim() || clean(inline(root))).slice(0, max);
+    })()`,
+  })
+  if (value === null && selector) throw new Error(tt('err.noElement', { sel: selector }))
+  return value || ''
 }

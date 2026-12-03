@@ -1,5 +1,8 @@
 {
   "extDescription": {
     "message": "讓 DSH 直接操作你正在用的 Chrome：真點擊、真輸入，頁面裡看得到它的游標，你的登入狀態都在。"
+  },
+  "cmdEmergencyStop": {
+    "message": "立即暫停瀏覽器控制"
   }
 }
