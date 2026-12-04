@@ -28,6 +28,7 @@ const TESTS = [
   ['scratch/test-download.mjs', '下载落盘与命名'],
   ['scratch/test-host-protocol.mjs', '宿主协议、日志轮转与升级排空'],
   ['scratch/test-security-tools.mjs', '工具参数校验与越权拦截'],
+  ['scratch/test-panel-auth.mjs', '设置页 HTTP 路由双代宿主鉴权与跨站围栏'],
   ['scratch/test-cb.mjs', 'cb 命令行：doctor、上传 / 截图守卫、eval --file'],
   ['scratch/test-ext-core.mjs', '扩展核心引擎：写队列、白名单、黄条暂停、handoff 与下载'],
   ['scratch/test-oopif.mjs', '跨站 iframe（OOPIF）穿透与隔离 Ref'],

@@ -5,8 +5,9 @@
  *   POST /dsh-chrome-bridge/panel {action}   → pause（只能暂停）/ cursor / window / releaseAll / install，回新状态
  *
  * 页面（client.js）跑在 DSH 的网页端，只能走 HTTP；这里再转成 socket 上的 `panel` 操作。
- * webServer 本身不做鉴权，而用户的 Chrome 里随便哪个网页都摸得到 127.0.0.1，所以自己把门：
- * 只收本机来的连接、跨站的 Origin 一律拒、POST 必须是 JSON（跨站发不出来，会先被预检挡住）。
+ * 路由同时接 DSH 宿主双代鉴权：DSH 0.2.3+ 走 webServer auth='required' 与第三参数 peer（仅放行 owner），
+ * DSH 0.2.2 走 connection.requestRejection(req) 验登录态，无 connection 的老宿主退回本机围栏；
+ * 同时对所有 POST / 跨站请求强制校 Sec-Fetch-Site、Origin 和 application/json。
  * 「恢复控制」故意不开放 —— 这条路模型也摸得到，那一下只能用户在 Chrome 的扩展面板里点。
  */
 
@@ -62,22 +63,56 @@ function handoffOf(ho) {
   return { id: ho.id ?? null, tabId: ho.tabId ?? null, reason: str(ho.reason), title: str(ho.title), url: str(ho.url), at: Number(ho.at) || 0 }
 }
 
-/** 跨站请求一律拒：没带 Origin（同源 GET、curl）放行；带了就必须是 DSH 自己。 */
-function allowed(req, origin) {
-  if (!LOOPBACK.has(req.socket.remoteAddress)) return false
-  if (!LOOPBACK_HOST.test(req.headers.host || '')) return false
+/** 校验来源头：允许省略 Origin（同源 GET、原生客户端），带了就必须是 DSH 自己、同 Host 或桌面壳 dsh-app://app（限本机）。 */
+function originAllowed(req, origin) {
+  const site = String(req.headers['sec-fetch-site'] || '').toLowerCase()
+  if (site === 'cross-site' || site === 'same-site') return false
   const from = req.headers.origin
   if (!from) return true
   if (from === 'null') return false
+  if (from === 'dsh-app://app') return LOOPBACK.has(req.socket.remoteAddress)
+  const host = String(req.headers.host || '')
+  if (host && (from === `http://${host}` || from === `https://${host}`)) return true
   let own
   try { own = origin() } catch { own = '' }
-  if (from === own) return true
+  if (own && from === own) return true
   try {
     const a = new URL(from), b = new URL(own)
     return LOOPBACK_HOST.test(a.host) && a.port === b.port && a.protocol === b.protocol
   } catch {
     return false
   }
+}
+
+/** 无 DSH connection 服务时的兜底本机围栏：仅本机连接、本机 Host、同源 Origin。 */
+function allowed(req, origin) {
+  if (!LOOPBACK.has(req.socket.remoteAddress)) return false
+  if (!LOOPBACK_HOST.test(req.headers.host || '')) return false
+  return originAllowed(req, origin)
+}
+
+/**
+ * 双代 DSH 宿主准入检查：
+ * - DSH 0.2.3+：webServer 传第 3 参数 peer，仅放行 owner 主体；
+ * - DSH 0.2.2：调用 connection.requestRejection(req) 校验登录态与跨站围栏；
+ * - 若 connection 服务存在但缺失 requestRejection（版本形态不符）：默认拒绝（fail-closed）；
+ * - 无 connection 的老宿主 / 本地单测：退回本机围栏 allowed()。
+ * 返回 0 表示放行，否则返回 HTTP 错误码（401 / 403）。
+ */
+function admissionStatus(req, peer, connection, origin) {
+  if (peer !== undefined) {
+    if (peer?.principal?.kind !== 'owner') return 403
+    return originAllowed(req, origin) ? 0 : 403
+  }
+  let conn = null
+  try { conn = typeof connection === 'function' ? connection() : connection } catch { conn = null }
+  if (conn && typeof conn.requestRejection === 'function') {
+    const rej = conn.requestRejection(req)
+    if (rej) return rej
+    return originAllowed(req, origin) ? 0 : 403
+  }
+  if (conn) return 403
+  return allowed(req, origin) ? 0 : 403
 }
 
 function readJson(req, limit = 4096) {
@@ -99,17 +134,19 @@ function readJson(req, limit = 4096) {
  * @param deps.call - socket 调用
  * @param deps.sock - 宿主在不在的判断函数（或 socket 路径）
  * @param deps.origin - DSH 网页端自己的 origin（webServer.getOrigin）
+ * @param deps.connection - 可选：返回 DSH connection 服务（ctx.get('connection')）
  * @param deps.trace - 日志
  */
-export function panelHandler({ call, sock, origin, trace = () => {} }) {
-  return async (req, res) => {
+export function panelHandler({ call, sock, origin, connection = null, trace = () => {} }) {
+  return async (req, res, peer) => {
     const send = (code, body) => {
       res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
       res.end(JSON.stringify(body))
     }
-    if (!allowed(req, origin)) {
-      trace(`设置页路由拒绝了一个请求：${req.socket.remoteAddress} host=${req.headers.host} origin=${req.headers.origin}`)
-      return send(403, { error: 'forbidden' })
+    const denied = admissionStatus(req, peer, connection, origin)
+    if (denied) {
+      trace(`设置页路由拒绝了一个请求（${denied}）：${req.socket.remoteAddress} host=${req.headers.host} origin=${req.headers.origin}`)
+      return send(denied, { error: denied === 401 ? 'unauthorized' : 'forbidden' })
     }
     if (req.method === 'GET') return send(200, await panelState(call, sock))
     if (req.method !== 'POST') return send(405, { error: 'method not allowed' })

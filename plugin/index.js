@@ -59,10 +59,12 @@ export function apply(ctx, config) {
     if (typeof ctx.inject === 'function') {
       ctx.inject(['webServer'], (sub) => {
         if (!sub || typeof sub.effect !== 'function' || !sub.webServer) return
+        const getConnection = () => (typeof ctx.get === 'function' ? ctx.get('connection') : typeof sub.get === 'function' ? sub.get('connection') : null)
         sub.effect(() => sub.webServer.register({
           kind: 'exact',
           path: PANEL_ROUTE,
-          handler: panelHandler({ call, sock: hostUp, origin: () => sub.webServer.getOrigin(), trace }),
+          auth: 'required',
+          handler: panelHandler({ call, sock: hostUp, origin: () => sub.webServer.getOrigin(), connection: getConnection, trace }),
         }), 'chrome-bridge: settings panel route')
         trace(`设置页路由已挂上 ${PANEL_ROUTE}`)
       })
