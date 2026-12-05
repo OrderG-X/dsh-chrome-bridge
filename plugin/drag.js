@@ -48,9 +48,9 @@ const elementJs = (end) =>
 
 const isElementEnd = (end) => hasRef(end) || !!end.selector || !!end.text
 const describe = (end) =>
-  hasRef(end)
+  end.label || (hasRef(end)
     ? `[${end.ref}]`
-    : end.selector || (end.text ? tt('res.drag.quotedText', { text: end.text }) : `(${end.x}, ${end.y})`)
+    : end.selector || (end.text ? tt('res.drag.quotedText', { text: end.text }) : `(${end.x}, ${end.y})`))
 
 /** 一次 eval 算出两端的视口坐标，顺带判断是不是原生拖放。 */
 const PLAN_JS = (from, to) => `(async () => {
@@ -59,31 +59,93 @@ const PLAN_JS = (from, to) => `(async () => {
   if (${isElementEnd(from)} && !src) return { missing: 'from' };
   if (${isElementEnd(to)} && !dst) return { missing: 'to' };
   if (src && src === dst) return { same: true };
+  const sx0 = window.scrollX || 0, sy0 = window.scrollY || 0;
+  const scrollWithFrames = (el) => {
+    const frames = [];
+    for (let w = el.ownerDocument && el.ownerDocument.defaultView; w && w !== window && w.frameElement; w = w.parent) frames.push(w.frameElement);
+    for (let i = frames.length - 1; i >= 0; i--) frames[i].scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+    el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+  };
   if (src) {
-    src.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+    scrollWithFrames(src);
     // 后台标签页会暂停 rAF，定时器兜底
     await new Promise((res) => { requestAnimationFrame(() => requestAnimationFrame(res)); setTimeout(res, 120); });
   }
-  const mid = (el) => { const r = el.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; };
-  const a = src ? mid(src) : { x: ${Number(from.x) || 0}, y: ${Number(from.y) || 0} };
-  const b = dst ? mid(dst) : { x: ${Number(to.x) || 0}, y: ${Number(to.y) || 0} };
-  const hit = src || document.elementFromPoint(a.x, a.y);
+  const mid = (el) => {
+    const r = el.getBoundingClientRect();
+    let left = r.left, top = r.top;
+    for (let w = el.ownerDocument && el.ownerDocument.defaultView; w && w !== window && w.frameElement; w = w.parent) {
+      const f = w.frameElement;
+      const fr = f.getBoundingClientRect();
+      const fs = f.ownerDocument.defaultView.getComputedStyle(f);
+      left += fr.left + f.clientLeft + (parseFloat(fs.paddingLeft) || 0);
+      top += fr.top + f.clientTop + (parseFloat(fs.paddingTop) || 0);
+    }
+    return { x: left + r.width / 2, y: top + r.height / 2 };
+  };
+  const deepHit = (doc, px, py) => {
+    let curDoc = doc, cx = px, cy = py, el = null;
+    for (let depth = 0; depth < 8 && curDoc; depth++) {
+      el = curDoc.elementFromPoint ? curDoc.elementFromPoint(cx, cy) : null;
+      if (!el || (el.tagName !== 'IFRAME' && el.tagName !== 'FRAME')) break;
+      let childDoc = null;
+      try { childDoc = el.contentDocument; } catch {}
+      if (!childDoc) break;
+      const fr = el.getBoundingClientRect();
+      const fs = (el.ownerDocument && el.ownerDocument.defaultView ? el.ownerDocument.defaultView : window).getComputedStyle(el);
+      cx -= fr.left + (el.clientLeft || 0) + (parseFloat(fs && fs.paddingLeft) || 0);
+      cy -= fr.top + (el.clientTop || 0) + (parseFloat(fs && fs.paddingTop) || 0);
+      curDoc = childDoc;
+    }
+    return el;
+  };
+  const dx = (window.scrollX || 0) - sx0, dy = (window.scrollY || 0) - sy0;
+  const a = src ? mid(src) : { x: ${Number(from.x) || 0} - (${Boolean(from.crossFrame)} ? dx : 0), y: ${Number(from.y) || 0} - (${Boolean(from.crossFrame)} ? dy : 0) };
+  const b = dst ? mid(dst) : { x: ${Number(to.x) || 0} - (${Boolean(to.crossFrame)} ? dx : 0), y: ${Number(to.y) || 0} - (${Boolean(to.crossFrame)} ? dy : 0) };
+  const hit = src || deepHit(document, a.x, a.y);
   const native = !!(hit && hit.closest && hit.closest('[draggable="true"]'));
-  const inView = (p) => p.x >= 0 && p.y >= 0 && p.x <= innerWidth && p.y <= innerHeight;
+  const inView = (p) => p.x >= 0 && p.y >= 0 && p.x < innerWidth && p.y < innerHeight;
   return { a, b, native, aIn: inView(a), bIn: inView(b) };
 })()`
 
-/** HTML5 原生拖放：页面里合成整套 DragEvent。 */
+/** HTML5 原生拖放：页面里合成整套 DragEvent（支持同源 iframe 与 shadow DOM 目标）。 */
 const NATIVE_JS = (from, to, a, b) => `(() => {
-  const start = ${elementJs(from)} || document.elementFromPoint(${a.x}, ${a.y});
-  const src = start.closest('[draggable="true"]') || start;
-  const tgt = ${elementJs(to)} || document.elementFromPoint(${b.x}, ${b.y});
-  if (!tgt) return { error: 'no-target' };
+  const deepHit = (doc, px, py) => {
+    let curDoc = doc, cx = px, cy = py, el = null;
+    for (let depth = 0; depth < 8 && curDoc; depth++) {
+      el = curDoc.elementFromPoint ? curDoc.elementFromPoint(cx, cy) : null;
+      if (!el || (el.tagName !== 'IFRAME' && el.tagName !== 'FRAME')) break;
+      let childDoc = null;
+      try { childDoc = el.contentDocument; } catch {}
+      if (!childDoc) break;
+      const fr = el.getBoundingClientRect();
+      const fs = (el.ownerDocument && el.ownerDocument.defaultView ? el.ownerDocument.defaultView : window).getComputedStyle(el);
+      cx -= fr.left + (el.clientLeft || 0) + (parseFloat(fs && fs.paddingLeft) || 0);
+      cy -= fr.top + (el.clientTop || 0) + (parseFloat(fs && fs.paddingTop) || 0);
+      curDoc = childDoc;
+    }
+    return { el, pt: { x: cx, y: cy } };
+  };
+  const startHit = ${isElementEnd(from)} ? { el: ${elementJs(from)}, pt: null } : deepHit(document, ${a.x}, ${a.y});
+  const start = startHit.el || document.elementFromPoint(${a.x}, ${a.y});
+  const src = start && start.closest ? (start.closest('[draggable="true"]') || start) : start;
+  const endHit = ${isElementEnd(to)} ? { el: ${elementJs(to)}, pt: null } : deepHit(document, ${b.x}, ${b.y});
+  const tgt = endHit.el || document.elementFromPoint(${b.x}, ${b.y});
+  if (!src || !tgt) return { error: 'no-target' };
   const dt = new DataTransfer();
-  const fire = (el, type, p) => el.dispatchEvent(new DragEvent(type, {
-    bubbles: true, cancelable: true, composed: true, clientX: p.x, clientY: p.y, dataTransfer: dt,
-  }));
-  const A = { x: ${a.x}, y: ${a.y} }, B = { x: ${b.x}, y: ${b.y} };
+  const ptOf = (el, fallback) => {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return fallback;
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  };
+  const fire = (el, type, p) => {
+    const ViewDragEvent = (el.ownerDocument && el.ownerDocument.defaultView && el.ownerDocument.defaultView.DragEvent) || DragEvent;
+    return el.dispatchEvent(new ViewDragEvent(type, {
+      bubbles: true, cancelable: true, composed: true, clientX: p.x, clientY: p.y, dataTransfer: dt,
+    }));
+  };
+  const A = ${isElementEnd(from)} ? ptOf(src, { x: ${a.x}, y: ${a.y} }) : (startHit.pt || { x: ${a.x}, y: ${a.y} });
+  const B = ${isElementEnd(to)} ? ptOf(tgt, { x: ${b.x}, y: ${b.y} }) : (endHit.pt || { x: ${b.x}, y: ${b.y} });
   try {
     fire(src, 'dragstart', A);
     fire(tgt, 'dragenter', B);
@@ -101,7 +163,9 @@ const NATIVE_JS = (from, to, a, b) => `(() => {
  *                 让用户看得见在拖什么；任何一步出错都不影响真实拖拽
  */
 export async function drag(call, tabId, from, to, { steps = 12, cursor } = {}) {
-  const plan = (await call('eval', { tabId, expression: PLAN_JS(from, to), userGesture: false })).value
+  const planRes = await call('eval', { tabId, expression: PLAN_JS(from, to), userGesture: false, requireControl: true })
+  const plan = planRes && planRes.value
+  const epochArg = Number.isInteger(planRes && planRes.controlEpoch) ? { controlEpoch: planRes.controlEpoch } : {}
   if (!plan) throw new Error(tt('err.dragNoAnswer'))
   if (plan.missing) {
     const end = plan.missing === 'from' ? from : to
@@ -116,23 +180,27 @@ export async function drag(call, tabId, from, to, { steps = 12, cursor } = {}) {
     throw new Error(tt('err.dragSame', { from: describe(from), to: describe(to) }))
   }
   const { a, b } = plan
+  if (plan.aIn === false) throw new Error(tt('err.dragStartOffscreen', { from: describe(from) }))
   if (!plan.bIn) throw new Error(tt('err.dragOffscreen', { to: describe(to) }))
+  if ((from.crossFrame && to.crossFrame) || ((plan.native || from.draggable) && (from.crossFrame || to.crossFrame))) {
+    throw new Error(tt('err.dragCrossFrameUnsupported'))
+  }
 
   const cur = async (fn) => {
     if (!cursor) return 0
     try { return Number(await fn(cursor)) || 0 } catch { return 0 }
   }
   // 光标先滑到起点亮名牌，到位了再按下
-  if (cursor) await sleep(Math.min(700, await cur((c) => c.move(a.x, a.y, { label: tt('res.drag.label', { from: describe(from), to: describe(to) }) }))) + 60)
+  if (cursor) await sleep(Math.min(700, await cur((c) => c.move(a.x, a.y, { label: tt('res.drag.label', { from: describe(from), to: describe(to) }), ...epochArg }))) + 60)
 
   if (plan.native) {
     let r
     try {
-      await cur((c) => c.down())
-      await sleep(await cur((c) => c.move(b.x, b.y, { duration: 420, straight: true })))
-      r = (await call('eval', { tabId, expression: NATIVE_JS(from, to, a, b) })).value
+      await cur((c) => c.down(epochArg))
+      await sleep(await cur((c) => c.move(b.x, b.y, { duration: 420, straight: true, ...epochArg })))
+      r = (await call('eval', { tabId, expression: NATIVE_JS(from, to, a, b), requireControl: true, ...epochArg })).value
     } finally {
-      await cur((c) => c.up())
+      await cur((c) => c.up(epochArg))
     }
     if (r && r.error) throw new Error(tt('err.dragNoTarget'))
     return tt('res.drag.doneHtml5', {
@@ -146,15 +214,20 @@ export async function drag(call, tabId, from, to, { steps = 12, cursor } = {}) {
     tabId,
     method: 'Input.dispatchMouseEvent',
     params: { type, x: Math.round(p.x), y: Math.round(p.y), ...extra },
+    ...epochArg,
   })
   await mouse('mouseMoved', a, { button: 'none', buttons: 0 })
   let point = a
+  let pressed = false
+  let pressAttachSeq = null
   let moved = false
   try {
-    await cur((c) => c.down())
-    await mouse('mousePressed', a, { button: 'left', buttons: 1, clickCount: 1 })
+    await cur((c) => c.down(epochArg))
+    const pressRes = await mouse('mousePressed', a, { button: 'left', buttons: 1, clickCount: 1 })
+    pressed = true
+    if (Number.isInteger(pressRes && pressRes.attachSeq)) pressAttachSeq = pressRes.attachSeq
     const n = Math.max(2, Math.min(60, Number(steps) || 12))
-    await cur((c) => c.move(b.x, b.y, { duration: n * 24, straight: true }))
+    await cur((c) => c.move(b.x, b.y, { duration: n * 24, straight: true, ...epochArg }))
     for (let i = 1; i <= n; i++) {
       point = { x: a.x + ((b.x - a.x) * i) / n, y: a.y + ((b.y - a.y) * i) / n }
       await mouse('mouseMoved', point, { button: 'left', buttons: 1 })
@@ -163,11 +236,20 @@ export async function drag(call, tabId, from, to, { steps = 12, cursor } = {}) {
     moved = true
   } finally {
     try {
-      await mouse('mouseReleased', point, { button: 'left', buttons: 0, clickCount: 1 })
+      if (pressed) {
+        const releaseArg = Number.isInteger(pressAttachSeq) ? { releaseOnlyForAttachSeq: pressAttachSeq } : epochArg
+        const rel = await call('cdp', {
+          tabId,
+          method: 'Input.dispatchMouseEvent',
+          params: { type: 'mouseReleased', x: Math.round(point.x), y: Math.round(point.y), button: 'left', buttons: 0, clickCount: 1 },
+          ...releaseArg,
+        })
+        if (moved && rel && rel.skipped) throw new Error(tt('err.dragAborted'))
+      }
     } catch (error) {
       if (moved) throw error
     } finally {
-      await cur((c) => c.up())
+      await cur((c) => c.up(epochArg))
     }
   }
   return tt('res.drag.doneCoords', {

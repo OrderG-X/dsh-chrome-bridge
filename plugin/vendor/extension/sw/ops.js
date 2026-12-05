@@ -7,11 +7,12 @@ import {
   withChooser,
 } from './chooser.js'
 import {
-  agentInput, clickPoint, cursorDo, cursorFx, cursorMove, markCursor, mountHandoff, pressKey,
-  settle, unmountHandoff,
+  agentInput, agentInputKinds, bumpControlEpoch, clickPoint, cursorDo, cursorFx, cursorMove, injectCursor,
+  makeClickGuard, markCursor, mountHandoff, pressKey, RELEASED_MSG, settle, unmountHandoff,
 } from './cursor.js'
 import { areAllFramesAllowed, ensureUrlAllowed, hasProtectedSites, isUrlAllowed, loadProtectedSites } from './confirm.js'
 import { clickAndDownload } from './download.js'
+import { isSensitiveField } from './frames.js'
 import { buildState, diagnostics, releaseAllTabs, setOwnWindow, setPaused, setShowCursor } from './popup-api.js'
 import { CHOOSER_TTL_MS, PAUSED_MSG, S } from './state.js'
 import { labels, unmarkTab } from './tabui.js'
@@ -246,6 +247,7 @@ const OPS = {
 
   /** 第二个参数只给扩展内部用（dispatch 只传 args）：空闲自动断开传 reason 'idle'，受保护网站的放行就不跟着作废 */
   async detach({ tabId }, { reason = 'detached' } = {}) {
+    if (reason !== 'idle') bumpControlEpoch(tabId)
     if (S.activeDownload?.tabId === Number(tabId)) {
       S.activeDownload.interrupt()
       await S.activeDownload.cleaned
@@ -286,26 +288,47 @@ const OPS = {
     return { closed: Number(tabId) }
   },
 
-  async eval({ tabId, expression, userGesture = false, timeoutMs }) {
-    return { value: await evaluate(tabId, expression, userGesture === true, timeoutMs) }
+  async eval({ tabId, expression, userGesture = false, timeoutMs, controlEpoch, requireControl = false }) {
+    const id = Number(tabId)
+    const startEpoch = S.controlEpoch.get(id) || 0
+    const dl = timeoutMs != null ? Date.now() + timeoutMs : undefined
+    const check = (Number.isInteger(controlEpoch) || requireControl)
+      ? makeClickGuard(tabId, dl, () => {
+        if (Number.isInteger(controlEpoch) && (S.controlEpoch.get(id) || 0) !== controlEpoch) throw new Error(RELEASED_MSG)
+        if (requireControl && (S.controlEpoch.get(id) || 0) !== startEpoch) throw new Error(RELEASED_MSG)
+      })
+      : undefined
+    if (check) check()
+    const value = await evaluate(tabId, expression, userGesture === true, timeoutMs, check)
+    if (requireControl && check) check()
+    return { value, controlEpoch: startEpoch }
   },
 
-  async cdp({ tabId, method, params, timeoutMs }) {
+  async cdp({ tabId, method, params, timeoutMs, controlEpoch, releaseOnlyForAttachSeq }) {
+    const id = Number(tabId)
+    if (Number.isInteger(releaseOnlyForAttachSeq) && method === 'Input.dispatchMouseEvent' && params?.type === 'mouseReleased') {
+      if (!S.attached.has(id) || S.attachSeq.get(id) !== releaseOnlyForAttachSeq) return { result: {}, skipped: true }
+      const r = await chrome.debugger.sendCommand({ tabId: id }, method, params || {})
+      return { result: r, attachSeq: S.attachSeq.get(id) || 0 }
+    }
+    const check = Number.isInteger(controlEpoch)
+      ? () => { if ((S.controlEpoch.get(id) || 0) !== controlEpoch) throw new Error(RELEASED_MSG) }
+      : undefined
+    if (check) check()
     checkCdp(method, params)
     if (method === 'Network.getCookies') {
-      const current = new URL((await chrome.tabs.get(Number(tabId))).url)
+      const current = new URL((await chrome.tabs.get(id)).url)
       if (!['http:', 'https:'].includes(current.protocol) || params.urls.some(url => new URL(url).hostname !== current.hostname))
         throw new Error('Network.getCookies urls 必须与当前页同主机')
     }
     if (method === 'Page.navigateToHistoryEntry') {
       // 后退 / 前进到历史里的扩展页面也算「导航到扩展页面」
-      const h = await send(tabId, 'Page.getNavigationHistory', {}, timeoutMs)
+      const h = await send(tabId, 'Page.getNavigationHistory', {}, timeoutMs, check)
       const e = (h.entries || []).find((x) => x.id === (params || {}).entryId)
       if (e && isExtUrl(e.url)) throw new Error('扩展页面（chrome-extension://）不能被自动化操作')
     }
     if (method === 'Network.getResponseBody' && hasProtectedSites()) {
       // 响应体可能是别的标签页 / 别的网站 / 受保护站重定向到 CDN 的接口：核对整条重定向链 + 发起页面来源
-      const id = Number(tabId)
       const rid = params?.requestId
       const rec = rid == null ? null
         : S.netPending.get(`${id}/${rid}`) || S.NET.findLast((n) => n.tabId === id && n.id === rid)
@@ -316,8 +339,8 @@ const OPS = {
         if (!isUrlAllowed(id, u)) await ensureUrlAllowed(id, u, { op: 'cdp' })
       }
     }
-    const run = () => send(tabId, method, params || {}, timeoutMs)
-    return { result: method.startsWith('Input.') ? await agentInput(tabId, run) : await run() }
+    const meta = {}
+    return { result: await send(tabId, method, params || {}, timeoutMs, check, meta), attachSeq: meta.attachSeq || 0 }
   },
 
   async nav({ tabId, url, wait = true, timeoutMs = 30000 }) {
@@ -361,11 +384,18 @@ const OPS = {
     return { url: finalUrl, title: t && t.title, frameId: r.frameId, waited: !!wait, loaded }
   },
 
-  async click({ tabId, x, y, clickCount, button, chooser }) {
-    return clickPoint(tabId, x, y, { clickCount, button, chooser, cursor: { label: `${labels[S.UI_LANG].click} (${Math.round(x)}, ${Math.round(y)})` } })
+  async click({ tabId, x, y, clickCount, button, chooser, noCursor, timeoutMs }) {
+    const dl = timeoutMs != null ? Date.now() + timeoutMs : undefined
+    const guard = makeClickGuard(tabId, dl)
+    return clickPoint(tabId, x, y, {
+      deadline: dl, check: guard, clickCount, button, chooser,
+      cursor: noCursor ? null : { label: `${labels[S.UI_LANG].click} (${Math.round(x)}, ${Math.round(y)})` },
+    })
   },
 
-  async clickEl({ tabId, selector, chooser, clickCount, button }, { deadline, check } = {}) {
+  async clickEl({ tabId, selector, chooser, clickCount, button, noCursor, timeoutMs }, { deadline, check } = {}) {
+    const dl = deadline ?? (timeoutMs != null ? Date.now() + timeoutMs : undefined)
+    const guard = makeClickGuard(tabId, dl, check)
     const pt = await pointOf(tabId, `
       const el = document.querySelector(${JSON.stringify(selector)});
       if (!el) return null;
@@ -377,12 +407,17 @@ const OPS = {
       }
       if (!__dsh_visible(target) && !target.getBoundingClientRect().width) return null;
       return __dsh_point(target);
-    `, deadline)
-    const hit = await clickPoint(tabId, pt.x, pt.y, { deadline, check, clickCount, button, chooser, cursor: { label: `${labels[S.UI_LANG].click} ${pt.text || pt.tag}` } })
+    `, dl)
+    const hit = await clickPoint(tabId, pt.x, pt.y, {
+      deadline: dl, check: guard, clickCount, button, chooser,
+      cursor: noCursor ? null : { label: `${labels[S.UI_LANG].click} ${pt.text || pt.tag}` },
+    })
     return { ...hit, target: pt, ...(pt.occluded && { occluded: pt.occluded }) }
   },
 
-  async clickText({ tabId, text, exact = true, index = 0, chooser, clickCount, button }) {
+  async clickText({ tabId, text, exact = true, index = 0, chooser, clickCount, button, noCursor, timeoutMs }) {
+    const dl = timeoutMs != null ? Date.now() + timeoutMs : undefined
+    const guard = makeClickGuard(tabId, dl)
     const pt = await pointOf(tabId, `
       const want = __dsh_norm(${JSON.stringify(text)});
       const SEL = 'a,button,input,textarea,select,label,summary,[role=button],[role=link],[role=tab],[role=menuitem],[onclick],[contenteditable=true],li,td,th,h1,h2,h3,h4,span,div,p';
@@ -394,8 +429,8 @@ const OPS = {
       hit.sort((a, b) => { const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect(); return ra.width * ra.height - rb.width * rb.height; });
       const el = hit[Math.min(${Number(index) || 0}, hit.length - 1)];
       // 元素框常常比可见按钮大得多（<a> 里塞满空白），点框中心会落在按钮外面。
-      // 所以先找承载这段文字的文本节点，用 Range 拿它的**精确**位置。
-      const textRect = (root, needle) => {
+      // 先找承载这段文字的文本节点，把对应元素滚进视口后再用 Range 拿它的精确视口坐标。
+      const findTextNode = (root, needle) => {
         const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
         let n;
         while ((n = w.nextNode())) {
@@ -405,51 +440,185 @@ const OPS = {
             const rg = document.createRange();
             rg.selectNodeContents(n);
             const rc = rg.getBoundingClientRect();
-            if (rc.width > 0 && rc.height > 0) return rc;
+            if (rc.width > 0 && rc.height > 0) return n;
           }
         }
         return null;
       };
-      const tr = textRect(el, want);
-      if (tr) {
-        const pr = el.getBoundingClientRect();
-        return { ...__dsh_cover(el, Math.round(tr.x + tr.width / 2), Math.round(tr.y + tr.height / 2)), x: Math.round(tr.x + tr.width / 2), y: Math.round(tr.y + tr.height / 2),
+      const textNode = findTextNode(el, want);
+      await __dsh_scroll_wait((textNode && textNode.parentElement) || el);
+      if (el.isConnected === false) return null;
+      const pr = el.getBoundingClientRect();
+      if (pr.width < 1 || pr.height < 1) return null;
+      // 虚拟列表滚后可能复用原 DOM / 文本节点并换掉文字，必须按原始 exact 条件重新校验
+      const afterLabel = label(el);
+      const labelOk = afterLabel === want || (${exact ? 'false' : 'true'} && afterLabel.includes(want));
+      if (!labelOk) return null;
+      if (textNode) {
+        const nodeText = __dsh_norm(textNode.nodeValue || '');
+        const nodeStillMatches = textNode.isConnected !== false &&
+          (typeof el.contains !== 'function' || el.contains(textNode)) &&
+          (nodeText === want || nodeText.includes(want));
+        const liveNode = nodeStillMatches ? textNode : findTextNode(el, want);
+        if (!liveNode) return null;
+        const rg = document.createRange();
+        rg.selectNodeContents(liveNode);
+        const tr = rg.getBoundingClientRect();
+        if (tr.width < 1 || tr.height < 1) return null;
+        const tl = tr.left != null ? tr.left : tr.x, tt = tr.top != null ? tr.top : tr.y;
+        const cx = Math.round(tl + tr.width / 2), cy = Math.round(tt + tr.height / 2);
+        const pl = pr.left != null ? pr.left : pr.x, pt0 = pr.top != null ? pr.top : pr.y;
+        const cov = __dsh_cover(el, cx, cy);
+        const covHit = cov.occluded && typeof document.elementFromPoint === 'function' ? document.elementFromPoint(cx, cy) : null;
+        window.__dshClickTextTarget = {
+          el: typeof WeakRef === 'function' ? new WeakRef(el) : el,
+          textNode: typeof WeakRef === 'function' ? new WeakRef(liveNode) : liveNode,
+          cover: covHit ? (typeof WeakRef === 'function' ? new WeakRef(covHit) : covHit) : null,
+        };
+        return { ...cov, x: cx, y: cy,
                  text: (el.innerText || '').trim().slice(0, 60), tag: el.tagName.toLowerCase(),
-                 rect: [Math.round(pr.x), Math.round(pr.y), Math.round(pr.width), Math.round(pr.height)],
-                 textRect: [Math.round(tr.x), Math.round(tr.y), Math.round(tr.width), Math.round(tr.height)] };
+                 rect: [Math.round(pl), Math.round(pt0), Math.round(pr.width), Math.round(pr.height)],
+                 textRect: [Math.round(tl), Math.round(tt), Math.round(tr.width), Math.round(tr.height)] };
       }
-      return __dsh_point(el);
-    `)
-    const hit = await clickPoint(tabId, pt.x, pt.y, { clickCount, button, chooser, cursor: { label: `${labels[S.UI_LANG].click} ${pt.text || pt.tag}` } })
+      const ex = pr.left + pr.width / 2, ey = pr.top + pr.height / 2;
+      const cov = __dsh_cover(el, ex, ey);
+      const covHit = cov.occluded && typeof document.elementFromPoint === 'function' ? document.elementFromPoint(ex, ey) : null;
+      window.__dshClickTextTarget = {
+        el: typeof WeakRef === 'function' ? new WeakRef(el) : el,
+        textNode: null,
+        cover: covHit ? (typeof WeakRef === 'function' ? new WeakRef(covHit) : covHit) : null,
+      };
+      return { ...cov, x: ex, y: ey, tag: el.tagName.toLowerCase(),
+               text: __dsh_norm(el.innerText || (['button', 'submit', 'reset'].includes(el.type) ? el.value : '') || el.getAttribute('aria-label') ||
+                 el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || '').slice(0, 80) };
+    `, dl)
+    // mouseMoved 后、mousePressed 前始终核对坐标命中元素，防止遮挡消失或悬停重排后误点同行/邻行同名按钮
+    const beforePress = async () => {
+      const ok = await evaluate(tabId, `(() => {
+        const ref = window.__dshClickTextTarget;
+        delete window.__dshClickTextTarget;
+        const want = ${JSON.stringify(String(text || '').replace(/\s+/g, ' ').trim())};
+        const exact = ${Boolean(exact)};
+        const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+        const label = (el) => norm(el && (el.innerText || (['button', 'submit', 'reset'].includes(el.type) ? el.value : '') ||
+          (typeof el.getAttribute === 'function' ? (el.getAttribute('aria-label') || el.getAttribute('placeholder') || '') : '')));
+        const match = (s) => s === want || (!exact && s.includes(want));
+        const inside = (node, ancestor) => {
+          while (node) {
+            if (ancestor && typeof ancestor.contains === 'function' && ancestor.contains(node)) return true;
+            if (node === ancestor) return true;
+            node = node.getRootNode ? node.getRootNode().host : null;
+          }
+          return false;
+        };
+        const deref = (r) => (r && typeof r.deref === 'function' ? r.deref() : r);
+        const el = deref(ref && ref.el);
+        const cov = deref(ref && ref.cover);
+        if (!el || el.isConnected === false) return false;
+        if (!match(label(el))) return false;
+        if (ref.textNode) {
+          const tn = deref(ref.textNode);
+          const nt = norm((tn && tn.nodeValue) || '');
+          if (!tn || tn.isConnected === false || (typeof el.contains === 'function' && !el.contains(tn) && tn.parentElement !== el) || !(nt === want || nt.includes(want))) {
+            return false;
+          }
+        }
+        if (typeof document.elementFromPoint === 'function') {
+          const hit = document.elementFromPoint(${Math.round(pt.x)}, ${Math.round(pt.y)});
+          if (!hit) return false;
+          const onTarget = inside(hit, el) || inside(el, hit);
+          const onSameCover = Boolean(cov) && inside(hit, cov);
+          if (!onTarget && !onSameCover) return false;
+        }
+        return true;
+      })()`, false, dl && timeLeft(dl), guard)
+      if (!ok) throw new Error('目标文字在点击前已变化，已中止点击')
+    }
+    const hit = await clickPoint(tabId, pt.x, pt.y, {
+      deadline: dl, check: guard, beforePress, clickCount, button, chooser,
+      cursor: noCursor ? null : { label: `${labels[S.UI_LANG].click} ${pt.text || pt.tag}` },
+    })
     return { ...hit, target: pt, ...(pt.occluded && { occluded: pt.occluded }) }
   },
 
-  async type({ tabId, text, selector }) {
-    if (selector) await getOps().clickEl({ tabId, selector })
-    await ensure(tabId)
+  async type({ tabId, text, selector, noCursor, timeoutMs }) {
+    const id = Number(tabId)
+    const dl = timeoutMs != null ? Date.now() + timeoutMs : undefined
+    const guard = makeClickGuard(tabId, dl)
+    const budget = () => (dl !== undefined ? timeLeft(dl) : undefined)
+    const cursorDeadline = () => (dl !== undefined ? dl : Date.now() + 1500)
+    if (selector) await getOps().clickEl({ tabId, selector, noCursor, timeoutMs }, { deadline: dl, check: guard })
+    guard()
+    await (dl !== undefined ? within(ensure(tabId), budget(), '等待调试器超时') : ensure(tabId))
+    guard()
     // 名牌写上在输什么。只有确认焦点落在普通（非密码）输入框里才亮原文：焦点在 shadow DOM / 同源 iframe 里
-    // 就往里找真正的焦点元素；找不到（跨域 iframe、关闭的 shadow root……）或者是密码样式的框，一律打码
+    // 就往里找真正的焦点元素；找不到（跨域 iframe、关闭的 shadow root……）或者是密码/验证码样式的框，一律打码
     const sensitive = /^\d{4,}$/.test(text) || /(?:\d\s*){6}|(?:bearer\s+|sk[-_]|gh[pousr]_|eyJ|AKIA)[\w./+=-]{6,}/i.test(text) ||
       (text.match(/[\w+/-]{24,}/g) || []).some(word => /[a-z]/i.test(word) && /\d/.test(word))
     const shown = sensitive ? 'null' : JSON.stringify(text.length > 24 ? text.slice(0, 24) + '…' : text)
-    await cursorFx(tabId, `(() => {
-      let a = document.activeElement;
-      for (let i = 0; a && i < 32; i++) {
-        if (a.shadowRoot && a.shadowRoot.activeElement) { a = a.shadowRoot.activeElement; continue; }
-        if (a.tagName === 'IFRAME' || a.tagName === 'FRAME') { let d = null; try { d = a.contentDocument; } catch {} a = d && d.activeElement; continue; }
-        break;
+    if (!noCursor && S.showCursor) {
+      if (!S.cursorReady.has(id)) {
+        const cdl = cursorDeadline()
+        const box = await evaluate(tabId, `(() => {
+          let a = document.activeElement;
+          for (let i = 0; a && i < 32; i++) {
+            if (a.shadowRoot && a.shadowRoot.activeElement) { a = a.shadowRoot.activeElement; continue; }
+            break;
+          }
+          if (!a || typeof a.getBoundingClientRect !== 'function') return null;
+          const r = a.getBoundingClientRect();
+          if (r.width < 1 || r.height < 1) return null;
+          return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+        })()`, false, timeLeft(cdl)).catch((e) => {
+          if (dl !== undefined && Date.now() >= dl) throw e
+          return null
+        })
+        guard()
+        if (box) {
+          await cursorMove(tabId, box.x, box.y, { duration: 0, agentMs: 1500, deadline: cursorDeadline() }).catch((e) => {
+            if (dl !== undefined) throw e
+            return null
+          })
+        } else if (S.cursorPos.has(id)) {
+          await injectCursor(tabId, cursorDeadline()).catch((e) => {
+            if (dl !== undefined) throw e
+            return false
+          })
+        }
       }
-      let plain = false;
-      try {
-        const sec = (a.ownerDocument.defaultView || window).getComputedStyle(a).webkitTextSecurity || 'none';
-        plain = ((a.tagName === 'INPUT' && a.type !== 'password') || a.tagName === 'TEXTAREA' || a.isContentEditable) && sec === 'none' &&
-          a.type !== 'tel' && !/one-time-code|current-password|new-password|cc-number|cc-csc/i.test(a.autocomplete || '') &&
-          a.inputMode !== 'numeric' && !/code|verif|2fa|mfa|pin|otp|cvv|cvc|card|secret|token|pwd|pass|api[_-]?key/i.test([a.name, a.id].join(' '));
-      } catch {}
-      window.__dshCursor.label(${JSON.stringify(labels[S.UI_LANG].type + ' ')} + (plain && ${!sensitive} ? ${shown} : '••••••'));
-      return 1;
-    })()`)
-    await agentInput(tabId, () => send(tabId, 'Input.insertText', { text }))
+      guard()
+      if (S.cursorReady.has(id)) {
+        await cursorFx(tabId, `(() => {
+          let a = document.activeElement;
+          for (let i = 0; a && i < 32; i++) {
+            if (a.shadowRoot && a.shadowRoot.activeElement) { a = a.shadowRoot.activeElement; continue; }
+            if (a.tagName === 'IFRAME' || a.tagName === 'FRAME') { let d = null; try { d = a.contentDocument; } catch {} a = d && d.activeElement; continue; }
+            break;
+          }
+          let plain = false;
+          try {
+            const st = (a.ownerDocument.defaultView || window).getComputedStyle(a);
+            const sec = st.webkitTextSecurity || 'none';
+            const ga = (k) => (typeof a.getAttribute === 'function' ? a.getAttribute(k) || '' : '');
+            const fields = [a.name, a.id, a.autocomplete, ga('name'), ga('id'), ga('autocomplete'), ga('aria-label'), ga('placeholder'), ga('title')].filter(Boolean).join(' ');
+            const masked = typeof a.getAttribute === 'function' && (${isSensitiveField})(a, st, true);
+            plain = !masked && ((a.tagName === 'INPUT' && a.type !== 'password') || a.tagName === 'TEXTAREA' || a.isContentEditable) && sec === 'none' &&
+              a.type !== 'tel' && !/one-time-code|current-password|new-password|cc-number|cc-csc/i.test(fields) &&
+              a.inputMode !== 'numeric' && !/^numeric$/i.test(ga('inputmode')) &&
+              !/code|verif|2fa|mfa|pin|otp|cvv|cvc|card|secret|token|pwd|pass|api[_-]?key|验证码|校验码|动态码|安全码|口令|密码|密钥|银行卡|卡号|令牌|парол|код\s*(?:подтвержд|доступа|безопасн|проверк)|смс[- ]?код|пин[- ]?код|секрет|токен|номер\s*карт/i.test(fields);
+          } catch {}
+          window.__dshCursor.beginAgent && window.__dshCursor.beginAgent(1500);
+          window.__dshCursor.label(${JSON.stringify(labels[S.UI_LANG].type + ' ')} + (plain && ${!sensitive} ? ${shown} : '••••••'));
+          return 1;
+        })()`, cursorDeadline()).catch((e) => {
+          if (dl !== undefined) throw e
+          return undefined
+        })
+        if (S.cursorReady.has(id)) S.pageAgentUntil.set(id, Date.now() + 1500)
+      }
+    }
+    guard()
+    await send(tabId, 'Input.insertText', { text }, budget(), guard)
     return { typed: text.length, selector: selector || null }
   },
 
@@ -516,33 +685,66 @@ const OPS = {
 
   // ── 输入类 ───────────────────────────────────────────────────────────────
 
-  async hover({ tabId, x, y, selector }) {
+  async hover({ tabId, x, y, selector, noCursor, timeoutMs }) {
+    const dl = timeoutMs != null ? Date.now() + timeoutMs : undefined
+    const guard = makeClickGuard(tabId, dl)
     let px = Number(x) || 0, py = Number(y) || 0, target = null
     if (selector) {
-      const pt = await pointOf(tabId, `const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return null; return __dsh_point(el);`)
+      const pt = await pointOf(tabId, `const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return null; return __dsh_point(el);`, dl)
       px = pt.x; py = pt.y; target = pt
     }
-    if (S.showCursor) {
-      const d = await cursorMove(tabId, px, py, { label: `${labels[S.UI_LANG].hover} ${target ? target.text || target.tag : `(${Math.round(px)}, ${Math.round(py)})`}` })
-      if (d !== null) await settle(d)
+    guard()
+    if (!noCursor && S.showCursor) {
+      const d = await cursorMove(tabId, px, py, {
+        label: `${labels[S.UI_LANG].hover} ${target ? target.text || target.tag : `(${Math.round(px)}, ${Math.round(py)})`}`,
+        deadline: dl,
+        agentMs: 1500,
+      })
+      if (d !== null) await (dl !== undefined ? within(settle(d), timeLeft(dl), '等待光标超时') : settle(d))
     }
-    await agentInput(tabId, () => send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: Math.round(px), y: Math.round(py), buttons: 0 }))
+    guard()
+    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: Math.round(px), y: Math.round(py), buttons: 0 }, dl && timeLeft(dl), guard)
     return { x: Math.round(px), y: Math.round(py), target }
   },
 
-  async scroll({ tabId, x = 200, y = 200, deltaY = 600, deltaX = 0 }) {
-    const before = await evaluate(tabId, 'Math.round(window.scrollY)')
-    await cursorFx(tabId, `(window.__dshCursor.label(${JSON.stringify(deltaY < 0 ? labels[S.UI_LANG].up : labels[S.UI_LANG].down)}, 1400), window.__dshCursor.scroll(${deltaY < 0 ? -1 : 1}), 1)`)
+  async scroll({ tabId, x = 200, y = 200, deltaY = 600, deltaX = 0, noCursor, timeoutMs }) {
+    const id = Number(tabId)
+    const dl = timeoutMs != null ? Date.now() + timeoutMs : undefined
+    const guard = makeClickGuard(tabId, dl)
+    const budget = () => (dl !== undefined ? timeLeft(dl) : undefined)
+    const cursorDeadline = () => (dl !== undefined ? dl : Date.now() + 1500)
+    guard()
+    const before = await evaluate(tabId, 'Math.round(window.scrollY)', false, budget())
+    guard()
+    if (!noCursor && S.showCursor) {
+      if (!S.cursorReady.has(id)) {
+        await cursorMove(tabId, x, y, { duration: 0, agentMs: 1500, deadline: cursorDeadline() }).catch((e) => {
+          if (dl !== undefined) throw e
+          return null
+        })
+      }
+      guard()
+      if (S.cursorReady.has(id)) {
+        await cursorFx(tabId, `(window.__dshCursor.beginAgent && window.__dshCursor.beginAgent(1500), window.__dshCursor.label(${JSON.stringify(deltaY < 0 ? labels[S.UI_LANG].up : labels[S.UI_LANG].down)}, 1400), window.__dshCursor.scroll(${deltaY < 0 ? -1 : 1}), 1)`, cursorDeadline()).catch((e) => {
+          if (dl !== undefined) throw e
+          return undefined
+        })
+        if (S.cursorReady.has(id)) S.pageAgentUntil.set(id, Date.now() + 1500)
+      }
+    }
+    guard()
     await sendNoReply(tabId, 'Input.dispatchMouseEvent', {
       type: 'mouseWheel', x: Math.round(x), y: Math.round(y),
       deltaX: Math.round(deltaX), deltaY: Math.round(deltaY),
-    })
-    let after = await evaluate(tabId, '({ scrollY: Math.round(window.scrollY), pageHeight: Math.round(document.documentElement.scrollHeight) })')
+    }, 1500, guard)
+    guard()
+    let after = await evaluate(tabId, '({ scrollY: Math.round(window.scrollY), pageHeight: Math.round(document.documentElement.scrollHeight) })', false, budget(), guard)
     let via = 'wheel'
     if (after.scrollY === before) {
+      guard()
       // 后台/不可见标签页里 Chrome 不会为滚轮合成帧（实测 mouseWheel 事件发了但页面不动），
       // 退回 JS 滚动 —— 想要的效果是"页面滚下去"，不是"必须是合成事件"。
-      after = await evaluate(tabId, `(() => { window.scrollBy(0, ${Math.round(deltaY)}); return { scrollY: Math.round(window.scrollY), pageHeight: Math.round(document.documentElement.scrollHeight) } })()`)
+      after = await evaluate(tabId, `(() => { window.scrollBy(0, ${Math.round(deltaY)}); return { scrollY: Math.round(window.scrollY), pageHeight: Math.round(document.documentElement.scrollHeight) } })()`, false, budget(), guard)
       via = 'js'
     }
     return { deltaY, via, ...after }
@@ -642,12 +844,19 @@ const OPS = {
     return { action: accept ? 'accept' : 'dismiss' }
   },
 
-  async key({ tabId, key, times = 1, chooser }) {
-    await ensure(tabId)
+  async key({ tabId, key, times = 1, chooser, timeoutMs }) {
+    const dl = timeoutMs != null ? Date.now() + timeoutMs : undefined
+    const guard = makeClickGuard(tabId, dl)
+    guard()
+    await (dl !== undefined ? within(ensure(tabId), timeLeft(dl), '等待调试器超时') : ensure(tabId))
+    guard()
     // 焦点在「上传」按钮上按回车 / 空格也会弹选文件窗口
     return withChooser(tabId, chooser, async () => {
       const out = []
-      for (let i = 0; i < times; i++) out.push(await pressKey(tabId, key))
+      for (let i = 0; i < times; i++) {
+        guard()
+        out.push(await pressKey(tabId, key, { deadline: dl, check: guard }))
+      }
       return { pressed: key, times, modifiers: out[0] && out[0].modifiers }
     })
   },
@@ -663,13 +872,17 @@ const OPS = {
         if (!el) return null;
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         // 后台标签页会暂停 rAF —— 只等 rAF 会卡满 15 秒，定时器兜底（同 __dsh_point）
-        return new Promise((res) => {
+        return new Promise((res, rej) => {
           let done = false;
           const finish = () => {
             if (done) return;
             done = true;
-            const r = el.getBoundingClientRect();
-            res({ ...__dsh_cover(el, r.left + r.width / 2, r.top + r.height / 2), x: r.left, y: r.top, width: r.width, height: r.height });
+            try {
+              const r = el.getBoundingClientRect();
+              const sx = typeof window !== 'undefined' ? (Number(window.scrollX || window.pageXOffset) || 0) : 0;
+              const sy = typeof window !== 'undefined' ? (Number(window.scrollY || window.pageYOffset) || 0) : 0;
+              res({ x: r.left + sx, y: r.top + sy, width: r.width, height: r.height });
+            } catch (err) { rej(err); }
           };
           requestAnimationFrame(() => requestAnimationFrame(finish));
           setTimeout(finish, 120);
@@ -791,11 +1004,15 @@ const OPS = {
   },
 
   /** 页内光标只加载包内资源。script 字段仅兼容旧协议。 */
-  async cursor({ tabId, action, x, y, duration, straight, text }) {
+  async cursor({ tabId, action, x, y, duration, straight, text, controlEpoch }) {
     const id = Number(tabId)
+    const check = Number.isInteger(controlEpoch)
+      ? () => { if ((S.controlEpoch.get(id) || 0) !== controlEpoch) throw new Error(RELEASED_MSG) }
+      : undefined
+    if (check) check()
     if (action === 'hide' || action === 'clear') {
       try { await evaluate(tabId, 'window.__dshCursor && window.__dshCursor.hide()') }
-      finally { S.cursorReady.delete(id); S.cursorPos.delete(id); await markCursor(tabId, false) }
+      finally { S.cursorReady.delete(id); S.cursorPos.delete(id); S.pageAgentUntil.delete(id); await markCursor(tabId, false) }
       return { action }
     }
     if (!S.showCursor) return { action, skipped: '用户在弹窗里关了页内光标', duration: 0 }
@@ -805,6 +1022,7 @@ const OPS = {
       if (d === null) throw missing()
       if (action === 'click') {
         await settle(d)
+        if (check) check()
         await cursorDo(tabId, `(window.__dshCursor.click(${Math.round(x)}, ${Math.round(y)}), 1)`)
       }
       return { action, x, y, duration: d }

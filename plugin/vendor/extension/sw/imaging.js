@@ -77,10 +77,10 @@ function canvasSupported() {
   return typeof createImageBitmap === 'function' && typeof OffscreenCanvas === 'function' && typeof Blob === 'function'
 }
 
-async function decodeImage(base64, mime) {
+async function decodeImage(base64, mime, bytes = null) {
   if (!canvasSupported()) return null
   try {
-    return await createImageBitmap(new Blob([base64ToBytes(base64)], { type: mime }))
+    return await createImageBitmap(new Blob([bytes || base64ToBytes(base64)], { type: mime }))
   } catch {
     return null
   }
@@ -105,33 +105,51 @@ async function encodeCanvas(canvas, mime, quality) {
   }
 }
 
-function passthrough(base64, mime, format) {
-  let width = 0, height = 0
-  try {
-    const bytes = base64ToBytes(base64)
-    const size = imageDimensions(bytes, mime)
-    if (size) ({ width, height } = size)
-  } catch {}
+function passthrough(base64, mime, format, knownSize = null) {
+  let width = Number(knownSize?.width) || 0
+  let height = Number(knownSize?.height) || 0
+  if (!(width > 0 && height > 0)) {
+    try {
+      const bytes = base64ToBytes(base64)
+      const size = imageDimensions(bytes, mime)
+      if (size) ({ width, height } = size)
+    } catch {}
+  }
   return { data: base64, width, height, mime, format: formatOf(format || mime) }
 }
 
-async function downscaleBitmap(base64, mime = 'image/jpeg', maxWidth = 1280, format, quality = 75) {
+async function downscaleBitmap(base64, mime = 'image/jpeg', maxWidth = 1280, format, quality = 75, knownSize = null) {
   const sourceMime = mimeOf(formatOf(mime), mime)
   const targetMime = mimeOf(format || formatOf(sourceMime), sourceMime)
   const limit = Math.floor(Number(maxWidth))
-  const original = passthrough(base64, sourceMime, formatOf(targetMime))
+  const knownW = Number(knownSize?.width) || 0
+  const knownH = Number(knownSize?.height) || 0
+  if (knownW > 0 && knownW <= limit && sourceMime === targetMime) {
+    return { data: base64, width: knownW, height: knownH, mime: sourceMime, format: formatOf(targetMime) }
+  }
+  let bytes = knownSize?.bytes || null
+  let width = knownW
+  let height = knownH
+  if (!(width > 0 && height > 0)) {
+    try {
+      bytes = bytes || base64ToBytes(base64)
+      const size = imageDimensions(bytes, sourceMime)
+      if (size) ({ width, height } = size)
+    } catch {}
+  }
+  const original = { data: base64, width, height, mime: sourceMime, format: formatOf(targetMime) }
   if (!Number.isFinite(limit) || limit <= 0 || !canvasSupported()) return original
-  const bitmap = await decodeImage(base64, sourceMime)
+  const bitmap = await decodeImage(base64, sourceMime, bytes)
   if (!bitmap) return original
   try {
-    if (bitmap.width <= limit) return { ...original, width: bitmap.width, height: bitmap.height }
-    const width = Math.max(1, Math.round(limit))
-    const height = Math.max(1, Math.round(bitmap.height * width / bitmap.width))
-    const target = canvas2d(width, height)
+    if (bitmap.width <= limit && sourceMime === targetMime) return { ...original, width: bitmap.width, height: bitmap.height }
+    const targetWidth = bitmap.width <= limit ? bitmap.width : Math.max(1, Math.round(limit))
+    const targetHeight = bitmap.width <= limit ? bitmap.height : Math.max(1, Math.round(bitmap.height * targetWidth / bitmap.width))
+    const target = canvas2d(targetWidth, targetHeight)
     if (!target) return { ...original, width: bitmap.width, height: bitmap.height }
     target.ctx.imageSmoothingEnabled = true
     target.ctx.imageSmoothingQuality = 'high'
-    target.ctx.drawImage(bitmap, 0, 0, width, height)
+    target.ctx.drawImage(bitmap, 0, 0, targetWidth, targetHeight)
     return await encodeCanvas(target.canvas, targetMime, quality)
   } finally {
     bitmap.close?.()

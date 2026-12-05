@@ -2,6 +2,7 @@ import { t } from '../core/locale.js'
 import { call } from '../core/transport.js'
 import { defineTool, present, textOutput } from '../core/tooldef.js'
 import { cursorReady, emulateFocus, withCursor, hasBuiltinCursor } from '../core/ext.js'
+import { isFrameRef } from '../features/frames.js'
 import { locate } from '../refs.js'
 import { drag } from '../drag.js'
 
@@ -43,16 +44,32 @@ export function buildDrag({ resolveTab, TAB, REF }) {
       const from = end('from')
       const to = end('to')
       await emulateFocus(tabId)
-      for (const target of [from, to]) if (target.ref != null) await locate(call, tabId, target.ref)
+      for (const target of [from, to]) {
+        if (target.ref != null && isFrameRef(target.ref)) {
+          const located = await locate(call, tabId, target.ref)
+          target.label = `[${target.ref}]`
+          target.crossFrame = true
+          target.frameId = located.frameId
+          target.draggable = Boolean(located.draggable)
+          delete target.ref
+          target.x = located.x
+          target.y = located.y
+        }
+      }
+      if (from.crossFrame && to.crossFrame) {
+        throw new Error(t('err.dragCrossFrameUnsupported'))
+      }
       await cursorReady()
       const cursorArgs = withCursor()
       const cursor = hasBuiltinCursor() || cursorArgs.script
         ? {
           move: async (x, y, o = {}) => (await call('cursor', {
-            tabId, action: 'move', x: Math.round(x), y: Math.round(y), duration: o.duration, straight: o.straight, text: o.label, ...cursorArgs,
+            tabId, action: 'move', x: Math.round(x), y: Math.round(y), duration: o.duration, straight: o.straight, text: o.label,
+            ...(Number.isInteger(o.controlEpoch) ? { controlEpoch: o.controlEpoch } : {}),
+            ...cursorArgs,
           })).duration,
-          down: () => call('cursor', { tabId, action: 'down', ...cursorArgs }),
-          up: () => call('cursor', { tabId, action: 'up', ...cursorArgs }),
+          down: (o = {}) => call('cursor', { tabId, action: 'down', ...(Number.isInteger(o.controlEpoch) ? { controlEpoch: o.controlEpoch } : {}), ...cursorArgs }),
+          up: (o = {}) => call('cursor', { tabId, action: 'up', ...(Number.isInteger(o.controlEpoch) ? { controlEpoch: o.controlEpoch } : {}), ...cursorArgs }),
         }
         : undefined
       return { text: await drag(call, tabId, from, to, { steps: args.steps, cursor }) }

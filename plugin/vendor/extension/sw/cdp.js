@@ -1,5 +1,5 @@
 import { dropChooser, inspectChooser, releaseHold } from './chooser.js'
-import { beginAgentInput, installInputListener, markCursor, refreshControls } from './cursor.js'
+import { agentInputSpec, beginAgentInput, bumpControlEpoch, cancelAgentInput, endAgentInput, installInputListener, markCursor, refreshControls, RELEASED_MSG } from './cursor.js'
 import { getOps } from './ops.js'
 import { setPaused } from './popup-api.js'
 import { CDP_VERSION, CHOOSER_TTL_MS, DETACH_IDLE_MS, NET_MAX, PAUSED_MSG, S } from './state.js'
@@ -15,6 +15,7 @@ function shouldKeepAlive(fn) { return subscribe(S.keepAlive, fn) }
 function rememberAttached(id) {
   if (S.attached.has(id)) return
   S.attached.add(id)
+  S.attachSeq.set(id, (S.attachSeq.get(id) || 0) + 1)
   notify(S.tabAttached, id)
 }
 
@@ -79,28 +80,65 @@ async function ensure(tabId) {
 /** 慢的 CDP 命令单独放宽：整页 / 大页面截图 15 秒常常不够 */
 const CDP_TIMEOUT_MS = { 'Page.captureScreenshot': 60_000 }
 
-async function send(tabId, method, params, timeoutMs = CDP_TIMEOUT_MS[method] || 15000) {
+async function send(tabId, method, params, timeoutMs = CDP_TIMEOUT_MS[method] || 15000, check, meta) {
   const id = Number(tabId)
-  // 每条命令前都重查暂停：用户中途按了暂停，进行中的点击 / 输入不再往下发
+  const epoch = S.controlEpoch.get(id) || 0
+  // 每条命令前都重查暂停与放开守卫：用户中途暂停或放开，进行中的点击 / 输入不再往下发
   if (S.paused) throw new Error(PAUSED_MSG)
+  if (typeof check === 'function') check()
   // 必修：以前只有 evaluate 之前才 ensure，key/hover/scroll/dialog 这些直接 send 的 op
   // 在空闲松手后永远失败。统一在这里 ensure：既能自动重连，也顺带刷新 lastUsed。
   const deadline = Date.now() + timeoutMs
   await within(ensure(id), timeoutMs, '等待调试器超时')
   timeoutMs = timeLeft(deadline)
   if (S.paused) throw new Error(PAUSED_MSG)
+  if (typeof check === 'function') check()
+  if (method.startsWith('Input.') && (S.controlEpoch.get(id) || 0) !== epoch) throw new Error(RELEASED_MSG)
   S.inflight.set(id, (S.inflight.get(id) || 0) + 1)
   let timer
+  let armedTokens = null
+  let dispatchedOk = false
   try {
-    if (method.startsWith('Input.')) beginAgentInput(id)
+    if (method.startsWith('Input.')) {
+      if (S.cursorReady.has(id) && (S.pageAgentUntil.get(id) || 0) < Date.now() + 400) {
+        const syncMs = Math.min(500, Math.max(50, timeLeft(deadline)))
+        let synced = false
+        try {
+          const res = await within(
+            chrome.debugger.sendCommand({ tabId: id }, 'Runtime.evaluate', {
+              expression: '(window.__dshCursor && window.__dshCursor.beginAgent ? (window.__dshCursor.beginAgent(1500), true) : false)',
+              returnByValue: true,
+            }),
+            syncMs,
+            '同步光标窗口超时',
+          )
+          synced = res?.result?.value === true && !res?.exceptionDetails
+        } catch {}
+        if (synced) S.pageAgentUntil.set(id, Date.now() + 1500)
+        if (S.paused) throw new Error(PAUSED_MSG)
+        if (typeof check === 'function') check()
+        if ((S.controlEpoch.get(id) || 0) !== epoch) throw new Error(RELEASED_MSG)
+        timeoutMs = timeLeft(deadline)
+      }
+      // 仅在真正派发对应事件前才发放单次事件配额，避免同步光标或窗口期吞掉真人输入
+      const specs = agentInputSpec(method, params)
+      if (specs.length) armedTokens = beginAgentInput(id, 1500, specs)
+    }
+    if (meta && typeof meta === 'object') meta.attachSeq = S.attachSeq.get(id) || 0
     const p = chrome.debugger.sendCommand({ tabId: id }, method, params || {})
     // 兜底：任何 CDP 命令都不该把 op 挂死（历史上 mouseWheel 就不回包）
-    return await Promise.race([
+    const res = await Promise.race([
       p,
       new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`CDP ${method} ${Math.round(timeoutMs / 1000)} 秒没回应`)), timeoutMs) }),
     ])
+    dispatchedOk = true
+    return res
   } finally {
     clearTimeout(timer)
+    if (armedTokens && armedTokens.length) {
+      if (dispatchedOk) endAgentInput(id, 150, armedTokens)
+      else cancelAgentInput(id, armedTokens)
+    }
     const n = (S.inflight.get(id) || 1) - 1
     if (n <= 0) S.inflight.delete(id); else S.inflight.set(id, n)
   }
@@ -111,11 +149,15 @@ async function send(tabId, method, params, timeoutMs = CDP_TIMEOUT_MS[method] ||
  * 实测：Input.dispatchMouseEvent 的 mouseWheel 在 Chrome 155 上**事件生效但不回包**，
  * 用 send() 等回复会把 scroll 挂死（客户端 45 秒超时）。这里等一小会儿就走。
  */
-async function sendNoReply(tabId, method, params, graceMs = 1500) {
+async function sendNoReply(tabId, method, params, graceMs = 1500, check) {
   const id = Number(tabId)
+  const epoch = S.controlEpoch.get(id) || 0
   if (S.paused) throw new Error(PAUSED_MSG)
+  if (typeof check === 'function') check()
   await ensure(id)
   if (S.paused) throw new Error(PAUSED_MSG)
+  if (typeof check === 'function') check()
+  if ((S.controlEpoch.get(id) || 0) !== epoch) throw new Error(RELEASED_MSG)
   S.inflight.set(id, (S.inflight.get(id) || 0) + 1)
   let timer
   try {
@@ -137,6 +179,7 @@ function failLoadWaiter(tabId, why) {
 
 function handleDetach(src, reason) {
   if (src && src.tabId != null) {
+    if (reason !== 'idle') bumpControlEpoch(src.tabId)
     failLoadWaiter(src.tabId, reason === 'target_closed' ? '标签页在加载中被关掉了' : '等页面加载时调试器被断开了（多半是点掉了 Chrome 的调试提示条）')
     S.ensureInflight.delete(src.tabId)
     if (S.activeDownload?.tabId === src.tabId) S.activeDownload.interrupt()
@@ -154,6 +197,7 @@ function handleCdpEvent(src, method, params) {
   if (method === 'Page.loadEventFired') {
     refreshControls(src.tabId)
     S.cursorReady.delete(src.tabId)
+    S.pageAgentUntil.delete(src.tabId)
     markCursor(src.tabId, false).catch(() => {})   // 导航后页内光标没了，标签上的小鼠标跟着灭
     for (const entry of S.loadWaiters.get(src.tabId) || []) entry.finish(true)
   }
@@ -257,10 +301,16 @@ function handleCdpEvent(src, method, params) {
 
 /** console 参数 → 一段字。对象/数组用 V8 带的预览拼成 {a: 1, b: "x"}，不然只看得到 "Object"。 */
 function clearPending(tabId) {
-  S.userTakeover.delete(tabId)
-  S.agentInputUntil.delete(tabId)
-  for (const [key, req] of S.netPending) if (req.tabId === tabId) S.netPending.delete(key)
-  S.netChanged.delete(tabId)
+  const id = Number(tabId)
+  S.userTakeover.delete(id)
+  S.agentInputUntil.delete(id)
+  S.agentInputKindUntil.delete(`${id}:pointerdown`)
+  S.agentInputKindUntil.delete(`${id}:keydown`)
+  S.agentInputEvents.delete(id)
+  S.pageAgentUntil.delete(id)
+  S.postReleaseAt.delete(id)
+  for (const [key, req] of S.netPending) if (req.tabId === id) S.netPending.delete(key)
+  S.netChanged.delete(id)
 }
 
 function fmtArg(a) {
@@ -321,13 +371,13 @@ function pushConsole(item) {
  * 注入表达式并取值（有异常就抛，别把 undefined 当成功）。
  * userGesture 仅在调用方显式要求时启用：读页面、找元素、画光标都不带，不白送页面一次「用户激活」。
  */
-async function evaluate(tabId, expression, userGesture = false, timeoutMs) {
+async function evaluate(tabId, expression, userGesture = false, timeoutMs, check) {
   const r = await send(tabId, 'Runtime.evaluate', {
     expression,
     returnByValue: true,
     awaitPromise: true,
     userGesture: !!userGesture,
-  }, timeoutMs)
+  }, timeoutMs, check)
   if (r.exceptionDetails) {
     const d = r.exceptionDetails
     throw new Error((d.exception && (d.exception.description || d.exception.value)) || d.text || '页面 JS 抛异常')
@@ -345,7 +395,12 @@ const __dsh_visible = (el) => {
   if (st.visibility === 'hidden' || st.display === 'none' || Number(st.opacity) === 0) return false;
   return true;
 };
+const __dsh_in_view = (x, y) => {
+  const vw = Number(window.innerWidth) || 0, vh = Number(window.innerHeight) || 0;
+  return (!vw || (x >= 0 && x < vw)) && (!vh || (y >= 0 && y < vh));
+};
 const __dsh_cover = (el, x, y) => {
+  if (!__dsh_in_view(x, y)) return { offscreen: true, vw: Number(window.innerWidth) || 0, vh: Number(window.innerHeight) || 0 };
   const hit = document.elementFromPoint(x, y);
   const inside = (node, ancestor) => {
     while (node) {
@@ -358,20 +413,11 @@ const __dsh_cover = (el, x, y) => {
   return { occluded: { tag: hit.tagName.toLowerCase(), text: __dsh_norm(hit.innerText).slice(0, 80),
     id: hit.id, className: hit.getAttribute('class') || '' } };
 };
-const __dsh_point = (el) => {
+const __dsh_scroll_wait = (el) => {
   el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
   return new Promise((res) => {
     let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      const r = el.getBoundingClientRect();
-      res({ ...__dsh_cover(el, r.left + r.width / 2, r.top + r.height / 2), x: r.left + r.width / 2, y: r.top + r.height / 2,
-            tag: el.tagName.toLowerCase(),
-            // 输入框没 innerText，退到 aria-label / placeholder；密码框的 value 绝不拿出来（会上名牌、进工具结果）
-            text: __dsh_norm(el.innerText || (['button', 'submit', 'reset'].includes(el.type) ? el.value : '') || el.getAttribute('aria-label') ||
-              el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || '').slice(0, 80) });
-    };
+    const finish = () => { if (!done) { done = true; res(); } };
     // 后台标签页里 Chrome 会暂停 requestAnimationFrame —— 只等 rAF 的话这个 Promise
     // 永远不 resolve，整个 click-el / click-text 就卡死（45 秒超时、还不回话）。
     // 所以 rAF 之外再挂一个定时器兜底。
@@ -379,11 +425,23 @@ const __dsh_point = (el) => {
     setTimeout(finish, 120);
   });
 };
+const __dsh_point = async (el) => {
+  await __dsh_scroll_wait(el);
+  if (el.isConnected === false) return null;
+  const r = el.getBoundingClientRect();
+  if (r.width < 1 || r.height < 1) return null;
+  return { ...__dsh_cover(el, r.left + r.width / 2, r.top + r.height / 2), x: r.left + r.width / 2, y: r.top + r.height / 2,
+    tag: el.tagName.toLowerCase(),
+    // 输入框没 innerText，退到 aria-label / placeholder；密码框的 value 绝不拿出来（会上名牌、进工具结果）
+    text: __dsh_norm(el.innerText || (['button', 'submit', 'reset'].includes(el.type) ? el.value : '') || el.getAttribute('aria-label') ||
+      el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || '').slice(0, 80) };
+};
 `
 
 async function pointOf(tabId, finderJs, deadline) {
   const pt = await evaluate(tabId, `(async () => { ${POINT_HELPER} ${finderJs} })()`, false, deadline && timeLeft(deadline))
   if (!pt) throw new Error('没找到目标元素（可能不可见或文字不匹配）')
+  if (pt.offscreen) throw new Error(`目标元素在视口外（(${Math.round(pt.x)}, ${Math.round(pt.y)}) 超出 ${pt.vw}×${pt.vh}），请先滚动页面或容器`)
   return pt
 }
 
