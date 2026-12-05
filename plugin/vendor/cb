@@ -451,7 +451,7 @@ function cursorScript() {
 }
 
 async function cursorArg() {
-  if (flags['no-cursor']) return {}
+  if (flags['no-cursor']) return { noCursor: true }
   // v1.16.0 起由扩展加载包内的光标，旧版仍需要脚本。
   const { version } = await call('version', {}, 1200).catch(() => ({}))
   if (/^\d+(?:\.\d+){2,3}$/.test(version || '')) {
@@ -939,7 +939,7 @@ async function main() {
     case 'hover': {
       const [tabSpec, x, y] = rest
       const tabId = await resolveTab(tabSpec)
-      const r = await call('hover', { tabId, x: Number(x), y: Number(y), selector: flags.sel || undefined })
+      const r = await call('hover', { tabId, x: Number(x), y: Number(y), selector: flags.sel || undefined, ...await cursorArg() })
       out(`悬停到 (${r.x}, ${r.y})${r.target ? ` ${r.target.tag}「${r.target.text}」` : ''}`, r)
       return
     }
@@ -948,6 +948,7 @@ async function main() {
       const r = await call('scroll', {
         tabId, x: Number(flags.x || 200), y: Number(flags.y || 200),
         deltaY: Number(flags.dy || 600), deltaX: Number(flags.dx || 0),
+        ...(flags['no-cursor'] ? { noCursor: true } : {}),
       })
       out(`滚了 ${r.deltaY}px，现在 scrollY=${r.scrollY} / 页高 ${r.pageHeight}`, r)
       return

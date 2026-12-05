@@ -481,7 +481,7 @@ test('isolated trusted input is idempotent in every frame, even with cursor off,
       handlers.set(type, fn)
     } }, chrome: { runtime: { sendMessage: async msg => { messages.push(msg); w.bridge(msg) } } } })
   for (const injection of inputScripts()) vm.runInContext('(' + injection.func + ')()', ctx)
-  const fire = (type, trusted = true) => handlers.get(type)({ type, isTrusted: trusted })
+  const fire = (type, trusted = true, extra = {}) => handlers.get(type)({ type, isTrusted: trusted, ...extra })
   fire('keydown', false)
   assert.equal(messages.length, 0)
   w.command = async method => {
@@ -492,10 +492,16 @@ test('isolated trusted input is idempotent in every frame, even with cursor off,
   assert.equal(messages.length, 1)
   assert.equal(S.userTakeover.size, 0)
   S.agentInputUntil.set(1, 0)
-  fire('keydown')
-  assert.equal(messages.length, 1)
+  fire('keydown', true, { key: 'a', code: 'KeyA' })
+  assert.equal(messages.length, 2)
+  assert.equal(S.userTakeover.get(1).type, 'keydown')
+  fire('keydown', true, { key: 'a', code: 'KeyA', repeat: true })
+  assert.equal(messages.length, 3)
+  fire('keydown', true, { key: 'a', code: 'KeyA', repeat: true })
+  assert.equal(messages.length, 3)
   now += 201
-  fire('keydown')
+  fire('keydown', true, { key: 'a', code: 'KeyA', repeat: true })
+  assert.equal(messages.length, 4)
   assert.equal(S.userTakeover.get(1).type, 'keydown')
   await assert.rejects(w.request('key', { tabId: 1, key: 'Enter' }), /USER_ACTIVE/)
   S.userTakeover.get(1).at -= 12001

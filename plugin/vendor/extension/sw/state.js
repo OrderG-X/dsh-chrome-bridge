@@ -73,6 +73,13 @@ function freshState() {
     inboxSweep: undefined,
 
     agentInputUntil: new Map(),
+    agentInputKindUntil: new Map(),
+    agentInputEvents: new Map(),
+    pageAgentUntil: new Map(),
+    postReleaseAt: new Map(),
+    controlEpoch: new Map(),
+    releaseAllEpoch: 0,
+    attachSeq: new Map(),
     userTakeover: new Map(),
 
     tabQueues: new Map(),
@@ -126,6 +133,7 @@ function freshState() {
     /** 页内光标：注入过一次就记住，导航后失效要重注；位置按标签页记着，换了页面从原处接着出现 */
     cursorReady: new Set(),
     cursorPos: new Map(),
+    cursorInjectSeq: new Map(),
 
     activeDownload: null,
 

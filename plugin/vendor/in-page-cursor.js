@@ -1,4 +1,4 @@
-// 页内光标浮层（v5）—— 让用户一眼看出 DSH 在页面里干什么，人一伸手它就让路
+// 页内光标浮层（v6）—— 让用户一眼看出 DSH 在页面里干什么，人一伸手它就让路
 //
 // 不是系统光标，是注进页面的一层 DOM。扩展用 Runtime.evaluate 或
 // chrome.scripting.executeScript({ files: ['in-page-cursor.js'], world: 'MAIN' }) 注入一次，之后调：
@@ -40,7 +40,7 @@
 //   * 系统开了「减少动态效果」就不做动画
 
 (() => {
-  const VERSION = 5;
+  const VERSION = 6;
   const TAG = 'dsh-cursor';
   const BAR_TAG = 'dsh-handoff';
   const prev = window.__dshCursor;
@@ -190,9 +190,13 @@
   let x = keep ? keep.x : null;
   let y = keep ? keep.y : null;
   let shown = false;
+  let hiding = false;
   let idleTimer = 0;
   let dormantTimer = 0;
   let labelTimer = 0;
+  let hideTimer = 0;
+  let hideAnim = null;
+  let nearTimer = 0;
   let glide = null;
   let agentUntil = carry && carry.agentUntil > Date.now() ? carry.agentUntil : 0;
   let taken = carry && carry.taken ? carry.taken : null;           // { at, type }：人最近一次接手
@@ -235,10 +239,23 @@
     tag.classList.toggle('fy', py > vh() - 56);
     wheel.classList.toggle('low', py < 34);
   };
-  /** 人的鼠标凑到 72px 以内：几乎透明，别挡人看字 */
+  /** 人的鼠标凑到 72px 以内：几乎透明，别挡人看字；4 秒过期后自动恢复 */
   const near = () => {
-    const on = !!lastUser && x !== null && Date.now() - lastUser.at < 4000 && Math.hypot(lastUser.x - x, lastUser.y - y) < 72;
+    clearTimeout(nearTimer);
+    nearTimer = 0;
+    const left = lastUser ? 4000 - (Date.now() - lastUser.at) : 0;
+    const on = left > 0 && x !== null && Math.hypot(lastUser.x - x, lastUser.y - y) < 72;
     cur.classList.toggle('near', on);
+    if (on) nearTimer = setTimeout(() => { nearTimer = 0; cur.classList.remove('near'); }, left + 20);
+  };
+  const cancelHide = () => {
+    hiding = false;
+    clearTimeout(hideTimer);
+    hideTimer = 0;
+    if (hideAnim) {
+      try { hideAnim.cancel(); } catch {}
+      hideAnim = null;
+    }
   };
   const wake = () => {
     cur.classList.remove('idle', 'dormant', 'yield');
@@ -268,6 +285,7 @@
   };
 
   const place = (px, py) => {
+    cancelHide();
     raise();
     if (glide) { glide.cancel(); glide = null; }
     x = Math.round(px); y = Math.round(py);
@@ -292,6 +310,7 @@
 
   const move = (px, py, opts = {}) => {
     px = Math.round(px); py = Math.round(py);
+    cancelHide();
     raise();
     wake();
     if (x === null) { place(px, py); return 0; }
@@ -305,7 +324,7 @@
     const dx = px - from.x, dy = py - from.y;
     const dist = Math.hypot(dx, dy);
     if (dist < 2 || reduce()) return 0;
-    const duration = Math.round(opts.duration != null ? opts.duration : Math.min(620, 240 + dist * 0.42));
+    const duration = Math.round(opts.duration != null ? opts.duration : Math.min(260, 110 + dist * 0.18));
     if (opts.straight) {                // 拖拽：匀速直线，跟真实的拖动步子对齐
       glide = cur.animate([{ transform: at(from.x, from.y) }, { transform: at(px, py) }], { duration, easing: 'linear' });
       return duration;
@@ -350,6 +369,7 @@
   };
 
   const press = () => {
+    if (hiding || !shown) return;
     wake();
     if (reduce()) return;
     arrow.animate([
@@ -375,16 +395,18 @@
   };
 
   const click = (px, py, count = 1) => {
+    if (hiding || !shown) return;
     if (px == null) { px = x; py = y; }
     press();
     const n = Math.max(1, Math.min(3, Number(count) || 1));
     for (let i = 0; i < n; i++) ripple(Math.round(px), Math.round(py), i * 130);
   };
 
-  const down = () => { wake(); cur.classList.add('down'); if (!reduce()) arrow.animate([{ transform: 'scale(1)' }, { transform: 'scale(.88)' }], { duration: 120, fill: 'forwards' }); };
-  const up = () => { wake(); cur.classList.remove('down'); arrow.getAnimations().forEach((a) => a.cancel()); };
+  const down = () => { if (hiding || !shown) return; wake(); cur.classList.add('down'); if (!reduce()) arrow.animate([{ transform: 'scale(1)' }, { transform: 'scale(.88)' }], { duration: 120, fill: 'forwards' }); };
+  const up = () => { if (hiding || !shown) return; wake(); cur.classList.remove('down'); arrow.getAnimations().forEach((a) => a.cancel()); };
 
   const label = (text, ms = 2600) => {
+    if (hiding) return;
     wake();
     what.textContent = text == null ? '' : String(text);
     tag.classList.toggle('open', !!what.textContent);
@@ -394,6 +416,7 @@
   };
 
   const scroll = (dy = 1) => {
+    if (hiding || !shown) return;
     wake();
     wheelPath.setAttribute('d', dy < 0 ? 'M3 7.5 6 4.5 9 7.5' : 'M3 4.5 6 7.5 9 4.5');
     if (reduce()) return;
@@ -410,9 +433,22 @@
     clearTimeout(idleTimer);
     clearTimeout(dormantTimer);
     clearTimeout(labelTimer);
-    if (reduce() || !shown) { host.remove(); return; }
-    cur.animate([{ opacity: getComputedStyle(cur).opacity }, { opacity: 0 }], { duration: 180, fill: 'forwards' });
-    setTimeout(() => host.remove(), 200);
+    clearTimeout(nearTimer);
+    nearTimer = 0;
+    cancelHide();
+    hiding = true;
+    const wasShown = shown;
+    shown = false;
+    if (reduce() || !wasShown || !host.isConnected) { host.remove(); return; }
+    hideAnim = cur.animate([{ opacity: getComputedStyle(cur).opacity }, { opacity: 0 }], { duration: 180, fill: 'forwards' });
+    hideTimer = setTimeout(() => {
+      hideTimer = 0;
+      if (hideAnim) {
+        try { hideAnim.cancel(); } catch {}
+        hideAnim = null;
+      }
+      host.remove();
+    }, 200);
   };
 
   const pos = () => (x === null ? null : { x, y });
@@ -583,6 +619,8 @@
     clearTimeout(idleTimer);
     clearTimeout(dormantTimer);
     clearTimeout(labelTimer);
+    clearTimeout(nearTimer);
+    cancelHide();
     removeBar(false);
     host.remove();
   };

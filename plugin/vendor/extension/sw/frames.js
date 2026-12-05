@@ -4,16 +4,90 @@ import { registerOps } from './ops.js'
 import { HANDOFF_LOCKED, PAUSED_MSG, QUEUED, S, TAKEOVER_OPS } from './state.js'
 import { timeLeft } from './util.js'
 
+// Standalone helper serialized by refs.js locate() and ops.js type().
+export function isSensitiveField(el, style, frame) {
+  if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA' && !el.isContentEditable) return false;
+  const value = String(el.isContentEditable ? el.innerText || '' : el.value || '');
+  const doc = el.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  const root = typeof el.getRootNode === 'function' ? el.getRootNode() : null;
+  const getById = (id) => (root && typeof root.getElementById === 'function' && root.getElementById(id)) ||
+    (doc && typeof doc.getElementById === 'function' && doc.getElementById(id)) || null;
+  const labelParts = [];
+  if (el.labels && el.labels.length) {
+    for (const l of el.labels) labelParts.push((l && (l.innerText || l.textContent)) || '');
+  } else {
+    const id = el.id || (typeof el.getAttribute === 'function' ? el.getAttribute('id') || '' : '');
+    const qRoot = (root && typeof root.querySelectorAll === 'function' ? root : null) ||
+      (doc && typeof doc.querySelectorAll === 'function' ? doc : null);
+    if (id && qRoot) {
+      try {
+        const esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(id) : String(id).replace(/["\\]/g, '\\$&');
+        for (const l of qRoot.querySelectorAll(`label[for="${esc}"]`)) labelParts.push(l.innerText || l.textContent || '');
+      } catch {}
+    }
+    const wrap = typeof el.closest === 'function' ? el.closest('label') : null;
+    if (wrap) labelParts.push(wrap.innerText || wrap.textContent || '');
+  }
+  const by = typeof el.getAttribute === 'function' ? el.getAttribute('aria-labelledby') || '' : '';
+  if (by) {
+    for (const refId of by.trim().split(/\s+/)) {
+      const n = refId && getById(refId);
+      if (n) labelParts.push(n.innerText || n.textContent || '');
+    }
+  }
+  const fields = [
+    ...['name', 'id', 'autocomplete', 'aria-label', 'placeholder', 'title'].map(attr => el.getAttribute(attr) || ''),
+    ...labelParts,
+  ].join(' ');
+  return ['password', 'tel'].includes(el.type) ||
+    (style.webkitTextSecurity && style.webkitTextSecurity !== 'none') ||
+    (/^numeric$/i.test(el.getAttribute('inputmode') || '') && !!value) ||
+    /(?:^|[\s_-])pin(?:$|[\s_-])|otp|passcode|verif|2fa|mfa|sms[_-]?code|auth[_-]?code|cvv|cvc|card|secret|token|api[_-]?key|pwd|pass(?:word|wd)?|验证码|校验码|动态码|安全码|口令|密码|密钥|银行卡|卡号|令牌|парол|код\s*(?:подтвержд|доступа|безопасн|проверк)|смс[- ]?код|пин[- ]?код|секрет|токен|номер\s*карт/i.test(fields) ||
+    /(?:^|\s)(?:one-time-code|cc-number|cc-csc)(?:\s|$)/i.test(fields) ||
+    (/(?:^|[\s_-])code(?:$|[\s_-])/i.test(fields) && (Boolean(frame) || /^[a-z0-9]{4,10}$/i.test(value.trim()))) ||
+    /(?:\d[\s-]?){11}\d/.test(value);
+}
+
 // Serialized by Chrome for isolated frames and by refs.js for the main snapshot.
 export function scanPage(selector, scope, query, frame) {
   const sensitive = (el, style) => {
     if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA' && !el.isContentEditable) return false;
     const value = String(el.isContentEditable ? el.innerText || '' : el.value || '');
-    const fields = ['name', 'id', 'autocomplete', 'aria-label', 'placeholder', 'title'].map(attr => el.getAttribute(attr) || '').join(' ');
+    const doc = el.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    const root = typeof el.getRootNode === 'function' ? el.getRootNode() : null;
+    const getById = (id) => (root && typeof root.getElementById === 'function' && root.getElementById(id)) ||
+      (doc && typeof doc.getElementById === 'function' && doc.getElementById(id)) || null;
+    const labelParts = [];
+    if (el.labels && el.labels.length) {
+      for (const l of el.labels) labelParts.push((l && (l.innerText || l.textContent)) || '');
+    } else {
+      const id = el.id || (typeof el.getAttribute === 'function' ? el.getAttribute('id') || '' : '');
+      const qRoot = (root && typeof root.querySelectorAll === 'function' ? root : null) ||
+        (doc && typeof doc.querySelectorAll === 'function' ? doc : null);
+      if (id && qRoot) {
+        try {
+          const esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(id) : String(id).replace(/["\\]/g, '\\$&');
+          for (const l of qRoot.querySelectorAll(`label[for="${esc}"]`)) labelParts.push(l.innerText || l.textContent || '');
+        } catch {}
+      }
+      const wrap = typeof el.closest === 'function' ? el.closest('label') : null;
+      if (wrap) labelParts.push(wrap.innerText || wrap.textContent || '');
+    }
+    const by = typeof el.getAttribute === 'function' ? el.getAttribute('aria-labelledby') || '' : '';
+    if (by) {
+      for (const refId of by.trim().split(/\s+/)) {
+        const n = refId && getById(refId);
+        if (n) labelParts.push(n.innerText || n.textContent || '');
+      }
+    }
+    const fields = [
+      ...['name', 'id', 'autocomplete', 'aria-label', 'placeholder', 'title'].map(attr => el.getAttribute(attr) || ''),
+      ...labelParts,
+    ].join(' ');
     return ['password', 'tel'].includes(el.type) ||
       (style.webkitTextSecurity && style.webkitTextSecurity !== 'none') ||
       (/^numeric$/i.test(el.getAttribute('inputmode') || '') && !!value) ||
-      /(?:^|[\s_-])pin(?:$|[\s_-])|otp|passcode|verif|2fa|mfa|sms[_-]?code|auth[_-]?code|cvv|cvc|card|secret|token|api[_-]?key|pwd|pass(?:word|wd)?/i.test(fields) ||
+      /(?:^|[\s_-])pin(?:$|[\s_-])|otp|passcode|verif|2fa|mfa|sms[_-]?code|auth[_-]?code|cvv|cvc|card|secret|token|api[_-]?key|pwd|pass(?:word|wd)?|验证码|校验码|动态码|安全码|口令|密码|密钥|银行卡|卡号|令牌|парол|код\s*(?:подтвержд|доступа|безопасн|проверк)|смс[- ]?код|пин[- ]?код|секрет|токен|номер\s*карт/i.test(fields) ||
       /(?:^|\s)(?:one-time-code|cc-number|cc-csc)(?:\s|$)/i.test(fields) ||
       (/(?:^|[\s_-])code(?:$|[\s_-])/i.test(fields) && (Boolean(frame) || /^[a-z0-9]{4,10}$/i.test(value.trim()))) ||
       /(?:\d[\s-]?){11}\d/.test(value);
@@ -393,7 +467,30 @@ async function frameAction(local, action, args) {
     el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' })
     const r = el.getBoundingClientRect()
     return { tag: el.tagName.toLowerCase(), text: store.label(el),
+      draggable: Boolean(el.closest && el.closest('[draggable="true"]')),
       box: { x: r.left, y: r.top, width: r.width, height: r.height } }
+  }
+  if (action === 'scroll') {
+    const dx = Number.isFinite(Number(args.dx)) ? Number(args.dx) : 0
+    const dy = Number.isFinite(Number(args.dy)) ? Number(args.dy) : 600
+    const scrollable = (n) => {
+      if (!n || n.nodeType !== 1) return false
+      const canY = n.scrollHeight > n.clientHeight + 1
+      const canX = n.scrollWidth > n.clientWidth + 1
+      if (!canY && !canX) return false
+      const st = getComputedStyle(n)
+      if (!st || (st.overflowY === undefined && st.overflowX === undefined)) return n === el
+      return (canY && /auto|scroll|overlay/.test(st.overflowY)) || (canX && /auto|scroll|overlay/.test(st.overflowX))
+    }
+    const parentOf = (n) => n.parentElement || (n.getRootNode && n.getRootNode().host) || null
+    let target = el
+    if (!scrollable(target)) {
+      let cur = parentOf(el)
+      while (cur && !scrollable(cur)) cur = parentOf(cur)
+      target = cur || document.scrollingElement || document.documentElement || el
+    }
+    target.scrollBy({ left: dx, top: dy, behavior: 'instant' })
+    return { scrollTop: Math.round(target.scrollTop), scrollHeight: target.scrollHeight }
   }
   if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') return 'disabled'
   if (action === 'focus') {
@@ -580,7 +677,7 @@ async function act({ tabId, ref, timeoutMs, ...args }, action) {
   const entry = tabSlots.get(tabId)?.get(slot)
   if (!entry || !Number.isSafeInteger(ref) || !(ref % 10000)) return { gone: true }
 
-  const op = action === 'locate' ? 'frameLocate' : action === 'select' ? 'frameSelect' : 'frameSetField'
+  const op = action === 'locate' ? 'frameLocate' : action === 'select' ? 'frameSelect' : action === 'scroll' ? 'frameScroll' : 'frameSetField'
   const allow = frameGate(tabId, op, timeoutMs)
   let frames = await tree(tabId)
   const frame = [...frames.values()].find(f => f.documentId === entry.documentId && f.frameId === entry.frameId)
@@ -635,13 +732,14 @@ export function initFrames() {
     frameSnapshot: args => collect(args, false),
     frameTexts: args => collect(args, true),
     frameLocate: args => act(args, 'locate'),
+    frameScroll: args => act(args, 'scroll'),
     frameSetField: args => act(args, ['focus', 'fill', 'check'].includes(args.action) ? args.action : 'invalid'),
     frameSelect: args => act(args, 'select'),
   }
   for (const name of Object.keys(ops)) {
     QUEUED.add(name)
     HANDOFF_LOCKED.add(name)
-    if (['frameLocate', 'frameSetField', 'frameSelect'].includes(name)) TAKEOVER_OPS.add(name)
+    if (['frameLocate', 'frameScroll', 'frameSetField', 'frameSelect'].includes(name)) TAKEOVER_OPS.add(name)
   }
   registerOps(ops)
   onTabDetached((id, reason) => {

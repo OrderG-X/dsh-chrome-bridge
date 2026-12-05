@@ -31,6 +31,7 @@ const TESTS = [
   ['scratch/test-panel-auth.mjs', '设置页 HTTP 路由双代宿主鉴权与跨站围栏'],
   ['scratch/test-cb.mjs', 'cb 命令行：doctor、上传 / 截图守卫、eval --file'],
   ['scratch/test-ext-core.mjs', '扩展核心引擎：写队列、白名单、黄条暂停、handoff 与下载'],
+  ['scratch/test-cursor-perf.mjs', '光标不自杀、人工接管恢复、屏外 clickText、过期点击拦截与性能瘦身'],
   ['scratch/test-oopif.mjs', '跨站 iframe（OOPIF）穿透与隔离 Ref'],
   ['scratch/test-mock-har.mjs', 'Fetch 中枢、网络 Mock 与脱敏 HAR 导出'],
   ['scratch/test-gif-record.mjs', 'Set-of-Mark 截图与零依赖 GIF 录屏'],

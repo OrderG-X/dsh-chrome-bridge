@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { paths, extensionId } from '../setup.js'
-import { call, hostUp, nudgeLegacyHost, trace } from './transport.js'
+import { call, hostUp, nudgeLegacyHost, resolveEndpoint, trace } from './transport.js'
 
 /**
  * 后台标签页（或者 Chrome 窗口被别的窗口挡住）时页面是 hidden，CDP 发的鼠标/键盘事件
@@ -17,6 +17,8 @@ const FATAL_CODES = new Set(['USER_ACTIVE', 'USER_DENIED_SENSITIVE', 'CONFIRM_LA
 const FATAL_TEXT = /超时|timed out|closed|关掉|ECONNREFUSED|ECONNRESET|EPIPE|not connected|未连接|没在跑|not running|连不上|cannot reach|已退出|refused|истекло время|закрыто|не запущен|не удаётся подключиться|отклонил/i
 
 export async function emulateFocus(tabId) {
+  await cursorReady()
+  if (hasBuiltinCursor()) return
   try {
     await call('cdp', { tabId, method: 'Emulation.setFocusEmulationEnabled', params: { enabled: true } })
   } catch (e) {
@@ -34,21 +36,38 @@ export async function emulateFocus(tabId) {
  * 只管解压版（ID 和 ~/dsh-bridge-extension 推导出来的一致）。商店版的代码由商店自己更新，
  * reload 只会白白掐断宿主一下；而商店版本号常常落后本地，不跳过就会每次启动都重载。
  */
-let extVersion
-let versionProbe
-let lastVersionProbe = 0
+const hostVersions = new Map()
+function currentHostKey() {
+  try {
+    const ep = resolveEndpoint()
+    return ep?.socket || ep?.tokenFile || ep?.dir || 'default'
+  } catch {
+    return 'default'
+  }
+}
+function hostEntry(key = currentHostKey()) {
+  let entry = hostVersions.get(key)
+  if (!entry) {
+    entry = { version: undefined, probe: undefined, lastProbe: 0 }
+    hostVersions.set(key, entry)
+    if (hostVersions.size > 32) hostVersions.delete(hostVersions.keys().next().value)
+  }
+  return entry
+}
 function checkExtensionVersion() {
-  if (versionProbe) return versionProbe
-  lastVersionProbe = Date.now()
-  versionProbe = call('version', {}, 1200, true).then((r) => {
-    extVersion = r?.version
+  const key = currentHostKey()
+  const entry = hostEntry(key)
+  if (entry.probe) return entry.probe
+  entry.lastProbe = Date.now()
+  entry.probe = call('version', {}, 1200, true).then((r) => {
+    entry.version = r?.version
     return r || {}
-  }).catch(() => ({})).finally(() => { versionProbe = undefined })
-  return versionProbe
+  }).catch(() => ({})).finally(() => { entry.probe = undefined })
+  return entry.probe
 }
 
 export function getExtVersion() {
-  return extVersion
+  return hostVersions.get(currentHostKey())?.version
 }
 
 export function isExtAtLeast(requiredMajor, requiredMinor, requiredPatch = 0, requiredBuild = 0) {
@@ -64,8 +83,9 @@ export function isExtAtLeast(requiredMajor, requiredMinor, requiredPatch = 0, re
 export const hasBuiltinCursor = () => isExtAtLeast(1, 16)
 
 export async function cursorReady() {
-  if (versionProbe) await versionProbe
-  else if (!extVersion && Date.now() - lastVersionProbe > 2000) await checkExtensionVersion()
+  const entry = hostEntry()
+  if (entry.probe) await entry.probe
+  else if (!entry.version && Date.now() - entry.lastProbe > 2000) await checkExtensionVersion()
 }
 
 export async function refreshExtension() {
@@ -73,6 +93,8 @@ export async function refreshExtension() {
     if (!process.env.DSH_BRIDGE_SOCK) nudgeLegacyHost()
     return
   }
+  const key = currentHostKey()
+  const entry = hostEntry(key)
   const { version, id } = await checkExtensionVersion()
   if (!version) return
   let want, localId
@@ -90,8 +112,8 @@ export async function refreshExtension() {
     }
     if (version === want) return
     await call('reload', {}, 5000)
-    extVersion = undefined
-    lastVersionProbe = 0
+    entry.version = undefined
+    entry.lastProbe = 0
     trace(`扩展 ${version} → ${want}：已让它重载`)
   } catch (e) {
     trace(`检查扩展版本失败（忽略）: ${e && e.message}`)

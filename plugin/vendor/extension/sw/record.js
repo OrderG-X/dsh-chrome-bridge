@@ -70,13 +70,17 @@ async function shotMarked({ tabId, format = 'jpeg', quality = 75, full = false, 
       const el = document.querySelector(${JSON.stringify(selector)});
       if (!el) return null;
       el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-      return new Promise((res) => {
+      return new Promise((res, rej) => {
         let done = false;
         const finish = () => {
           if (done) return;
           done = true;
-          const r = el.getBoundingClientRect();
-          res({ x: r.left, y: r.top, width: r.width, height: r.height });
+          try {
+            const r = el.getBoundingClientRect();
+            const sx = typeof window !== 'undefined' ? (Number(window.scrollX || window.pageXOffset) || 0) : 0;
+            const sy = typeof window !== 'undefined' ? (Number(window.scrollY || window.pageYOffset) || 0) : 0;
+            res({ x: r.left + sx, y: r.top + sy, width: r.width, height: r.height });
+          } catch (err) { rej(err); }
         };
         requestAnimationFrame(() => requestAnimationFrame(finish));
         setTimeout(finish, 120);
@@ -106,8 +110,10 @@ async function shotMarked({ tabId, format = 'jpeg', quality = 75, full = false, 
   const r = await send(tabId, 'Page.captureScreenshot', params, deadline && timeLeft(deadline))
   const mime = type === 'png' ? 'image/png' : 'image/jpeg'
   const original = { data: r.data, width: 0, height: 0, mime, format: type }
+  let rawBytes = null
   try {
-    const size = imageDimensions(base64ToBytes(r.data), mime)
+    rawBytes = base64ToBytes(r.data)
+    const size = imageDimensions(rawBytes, mime)
     if (size) {
       original.width = size.width
       original.height = size.height
@@ -121,7 +127,18 @@ async function shotMarked({ tabId, format = 'jpeg', quality = 75, full = false, 
       marked = image.marked === true
     }
     const limit = Math.floor(Number(maxWidth))
-    image = await downscaleBitmap(image.data, image.mime || mime, Number.isFinite(limit) ? limit : 0, type, params.quality || 82)
+    const needScale = Number.isFinite(limit) && limit > 0 && !(image.width > 0 && image.width <= limit && (image.mime || mime) === mime)
+    if (needScale) {
+      image = await downscaleBitmap(
+        image.data,
+        image.mime || mime,
+        limit,
+        type,
+        params.quality || 82,
+        image === original ? { width: original.width, height: original.height, bytes: rawBytes }
+          : (image.width > 0 && image.height > 0 ? { width: image.width, height: image.height } : null),
+      )
+    }
   } catch {
     image = original
     marked = false

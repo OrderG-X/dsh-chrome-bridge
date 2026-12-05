@@ -10,7 +10,7 @@
  *   · 同一个元素再快照沿用旧编号（模型手里的旧编号继续有效）；页面跳转后全部失效
  */
 
-import { scanPage } from './vendor/extension/sw/frames.js'
+import { isSensitiveField, scanPage } from './vendor/extension/sw/frames.js'
 import { frameField, isFrameRef, locateFrame, mergeFrameSnapshot, mergeFrameTexts } from './features/frames.js'
 import { tt } from './i18n/index.js'
 
@@ -28,7 +28,7 @@ const LOCATE_JS = (ref, wantPoint, expectedDocId) => `(async () => {
   if (!el || !el.isConnected || !el.ownerDocument.defaultView) return { gone: true };
   const shadow = el.getRootNode() !== document || document.querySelector(sel) !== el;
   // 敏感输入不进入工具结果或光标名牌。
-  const masked = (${scanPage})(el, 'mask', el.ownerDocument.defaultView.getComputedStyle(el));
+  const masked = (${isSensitiveField})(el, el.ownerDocument.defaultView.getComputedStyle(el));
   const out = { shadow, selector: shadow ? null : sel, tag: el.tagName.toLowerCase(),
     text: (masked ? '••••' : el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 60) };
   if (!${wantPoint ? 'true' : 'false'} && !shadow) return out;
@@ -330,6 +330,9 @@ export async function setField(call, tabId, args) {
 export async function scrollElement(call, tabId, args) {
   const dx = Number.isFinite(Number(args.dx)) ? Number(args.dx) : 0
   const dy = Number.isFinite(Number(args.dy)) ? Number(args.dy) : 600
+  if (args.ref != null && isFrameRef(args.ref)) {
+    return frameField(call, tabId, 'frameScroll', { ref: args.ref, dx, dy })
+  }
   const r = await call('eval', {
     tabId,
     userGesture: false,
@@ -346,10 +349,11 @@ export async function scrollElement(call, tabId, args) {
         if (!st || (st.overflowY === undefined && st.overflowX === undefined)) return n === el;
         return (canY && /auto|scroll|overlay/.test(st.overflowY)) || (canX && /auto|scroll|overlay/.test(st.overflowX));
       };
+      const parentOf = (n) => n.parentElement || (n.getRootNode && n.getRootNode().host) || null;
       let target = el;
       if (!scrollable(target)) {
-        let cur = el.parentElement;
-        while (cur && !scrollable(cur)) cur = cur.parentElement;
+        let cur = parentOf(el);
+        while (cur && !scrollable(cur)) cur = parentOf(cur);
         target = cur || el.ownerDocument.scrollingElement || el.ownerDocument.documentElement || el;
       }
       target.scrollBy({ left: ${dx}, top: ${dy}, behavior: 'instant' });

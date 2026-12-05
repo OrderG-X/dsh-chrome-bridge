@@ -164,6 +164,7 @@ async function unmarkTab(tabId) {
   updateBadge()
   S.cursorReady.delete(id)      // 必修：不清的话，松手后小鼠标灭了就再也不亮（页面里的光标其实还在）
   S.cursorPos.delete(id)        // 松手后再接手，光标从新目标处冒出来，不从老地方飞
+  S.pageAgentUntil.delete(id)
   await hidePageCursor(id)    // 尽力把页内光标收掉（松手不留痕）
   await markCursor(id, false)
   if ((S.tabEpoch.get(id) || 0) !== epoch) return   // 期间又被 mark 了，别拆

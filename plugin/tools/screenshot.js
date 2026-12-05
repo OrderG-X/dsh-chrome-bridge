@@ -106,8 +106,17 @@ async function captureViewportLegacy(call, tabId, encoding, maxWidth) {
 async function captureElementLegacy(call, tabId, box, encoding, maxWidth) {
   const dpr = maxWidth > 0 ? await devicePixelRatio(call, tabId) : 1
   const scale = maxWidth > 0 ? Math.min(1, maxWidth / (Math.max(1, box.width) * dpr)) : 1
+  let ox = 0
+  let oy = 0
+  try {
+    const metrics = (await call('cdp', { tabId, method: 'Page.getLayoutMetrics', params: {} }, 5000)).result
+    const view = metrics?.cssVisualViewport || metrics?.visualViewport
+    ox = Number(view?.pageX) || 0
+    oy = Number(view?.pageY) || 0
+  } catch {}
+  const clip = { ...box, x: box.x + ox, y: box.y + oy, scale }
   const capture = () => call('cdp', {
-    tabId, method: 'Page.captureScreenshot', params: { ...encoding, clip: { ...box, scale } },
+    tabId, method: 'Page.captureScreenshot', params: { ...encoding, clip },
   }, 90000)
   const first = capture()
   first.catch(() => {})

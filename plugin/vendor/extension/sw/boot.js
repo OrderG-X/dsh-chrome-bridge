@@ -91,6 +91,11 @@ export function boot() {
     S.groupedTabs.delete(tabId)   // 标签页都没了，组也轮不到我们拆
     S.cursorReady.delete(tabId)
     S.cursorPos.delete(tabId)
+    S.cursorInjectSeq.delete(tabId)
+    S.pageAgentUntil.delete(tabId)
+    S.postReleaseAt.delete(tabId)
+    S.controlEpoch.delete(tabId)
+    S.attachSeq.delete(tabId)
     S.tabEpoch.delete(tabId)
     S.dialogs.delete(tabId)
     S.choosers.delete(tabId)

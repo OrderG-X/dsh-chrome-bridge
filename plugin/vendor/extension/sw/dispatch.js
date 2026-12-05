@@ -1,4 +1,5 @@
 import { hasProtectedSites, isUrlAllowed } from './confirm.js'
+import { RELEASED_MSG } from './cursor.js'
 import { post } from './native.js'
 import { getOps } from './ops.js'
 import {
@@ -15,13 +16,17 @@ function enqueue(id, run) {
   return next.finally(() => { if (S.tabQueues.get(id) === next) S.tabQueues.delete(id) })
 }
 
-async function trackOpened(id, run) {
+async function trackOpened(id, run, hasChooser = false) {
   const created = []
   const listener = t => { if (t.openerTabId === id) created.push(t) }
   S.tabCreated.add(listener)
+  S.postReleaseAt.delete(id)
   try {
     const result = await run()
-    await sleep(80)
+    const releasedAt = S.postReleaseAt.get(id)
+    const waitWindow = hasChooser ? 180 : 80
+    const remaining = releasedAt ? Math.max(0, waitWindow - (Date.now() - releasedAt)) : 80
+    if (remaining > 0) await sleep(remaining)
     if (created.length) result.openedTabs = await Promise.all(created.map(async t => {
       const tab = await chrome.tabs.get(t.id).catch(() => t)
       const url = tab.url || tab.pendingUrl || ''
@@ -33,7 +38,10 @@ async function trackOpened(id, run) {
       return { id: t.id, url, title: tab.title || '' }
     }))
     return result
-  } finally { S.tabCreated.delete(listener) }
+  } finally {
+    S.tabCreated.delete(listener)
+    S.postReleaseAt.delete(id)
+  }
 }
 
 async function handle(msg) {
@@ -61,22 +69,43 @@ async function handle(msg) {
   // 前置闸门看到的是「整次请求」的时限：用户点放行时整次请求都已经超时了，就报 CONFIRM_LATE、不再补做
   const overall = hostBudget ?? execBudget(undefined)
   if (overall !== undefined) args.timeoutMs = overall
+  // 在首次 await（包括 startupReady）之前先锁定当前接管代次，避免启动期收到请求在放开后继续执行
+  const tabId = Number(args.tabId)
+  const rawInput = op === 'cdp' && typeof args.method === 'string' && args.method.startsWith('Input.')
+  const isDragReleaseCleanup = op === 'cdp' && args.method === 'Input.dispatchMouseEvent' &&
+    args.params?.type === 'mouseReleased' && Number.isInteger(args.releaseOnlyForAttachSeq)
+  const controlledEval = op === 'eval' && args.requireControl === true
+  const guardedOp = !isDragReleaseCleanup && (TAKEOVER_OPS.has(op) || rawInput || op === 'cursor' || controlledEval)
+  const reqEpoch = Number.isInteger(tabId) ? (S.controlEpoch.get(tabId) || 0) : null
+  const reqReleaseAll = S.releaseAllEpoch
+  const expectedEpoch = Number.isInteger(args.controlEpoch) ? args.controlEpoch : reqEpoch
   try {
     const ops = getOps()
     if (!Object.hasOwn(ops, op)) throw new Error(`未知操作: ${op}`)
     const fn = ops[op]
     await S.startupReady
-    const tabId = Number(args.tabId)
-    const rawInput = op === 'cdp' && typeof args.method === 'string' && args.method.startsWith('Input.')
+    const checkEpoch = () => {
+      if (isDragReleaseCleanup) return
+      if (guardedOp && S.releaseAllEpoch !== reqReleaseAll) throw new Error(RELEASED_MSG)
+      if (!Number.isInteger(tabId)) return
+      if (Number.isInteger(args.controlEpoch) && (S.controlEpoch.get(tabId) || 0) !== args.controlEpoch) {
+        throw new Error(RELEASED_MSG)
+      }
+      if (guardedOp && expectedEpoch !== null && (S.controlEpoch.get(tabId) || 0) !== expectedEpoch) {
+        throw new Error(RELEASED_MSG)
+      }
+    }
     const checkHandoff = () => {
       if (args.tabId != null && S.activeHandoff?.tabId === tabId &&
           (HANDOFF_LOCKED.has(op) || (op === 'network' && args.reload)))
         throw new Error('正在等待用户完成交接，请等用户点「我已完成」后再继续操作')
     }
     checkHandoff()
+    checkEpoch()
     const run = async () => {
       // 排队等过的时间也算在整次里；排到时整次请求已经过了时限（DSH 那头早走了）：别再弹确认窗、也别再做
       if (hostDeadline !== undefined) args.timeoutMs = timeLeft(hostDeadline)
+      checkEpoch()
       for (const hook of S.preHooks) await hook({ op, args, client })
       // 闸门放行了：执行预算从这里起算（同时不超过整次请求还剩的）
       const budget = execBudget(hostLeft())
@@ -86,16 +115,17 @@ async function handle(msg) {
       if (!OWN_PAGE_OK.has(op) && await touchesOwnPage(op, args)) throw new Error('扩展页面（chrome-extension://）不能被自动化操作')
       if (S.paused && !PAUSE_ALLOWED.has(op)) throw new Error(PAUSED_MSG)
       checkHandoff()
+      checkEpoch()
       if (args.force === true) S.userTakeover.delete(tabId)
-      if (TAKEOVER_OPS.has(op) || rawInput) {
+      if (!isDragReleaseCleanup && (TAKEOVER_OPS.has(op) || rawInput || controlledEval)) {
         const user = S.userTakeover.get(tabId)
         if (user && Date.now() - user.at <= 12000) throw new Error(`USER_ACTIVE ${user.type}`)
       }
       if (args.timeoutMs !== undefined) args.timeoutMs = timeLeft(tExec + args.timeoutMs)
       if (Number.isInteger(tabId)) S.tabSessions.set(tabId, clientKey(client))
-      return OPEN_TRACKED.has(op) ? trackOpened(tabId, () => fn(args)) : fn(args)
+      return OPEN_TRACKED.has(op) ? trackOpened(tabId, () => fn(args), Boolean(args.chooser)) : fn(args)
     }
-    const result = await (QUEUED.has(op) || rawInput ? enqueue(tabId, run) : run())
+    const result = await (QUEUED.has(op) || rawInput || controlledEval ? enqueue(tabId, run) : run())
     post({ id, ok: true, result })
     track(client, op, args, result, null, Date.now() - t0)
   } catch (e) {

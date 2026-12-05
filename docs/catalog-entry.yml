@@ -3,7 +3,7 @@
 url: https://github.com/OrderG-X/dsh-chrome-bridge/tree/main/plugin
 name: OrderG-X/dsh-chrome-bridge#plugin
 category: browser
-version: 2.0.1
+version: 2.0.3
 tarball: https://github.com/OrderG-X/dsh-chrome-bridge/releases/latest/download/dsh-chrome-bridge.tgz
 description:
   en: "Controls the Chrome you are already logged into, over native messaging and chrome.debugger instead of a listening port. Version 2.0.0 ships 15 browser_* tools — including browser_record for animated GIF recordings, Set-of-Mark screenshots, cross-site iframe interaction, network mocks with redacted HAR export, multi-profile targeting, and browser_handoff for login / captcha / 2FA steps — plus a cb CLI with doctor and profiles. Dispatches real CDP input events, draws an on-page cursor that appears in screenshots, and stops on Alt+Shift+X or Chrome's Cancel bar. Adds no new Chrome permissions."

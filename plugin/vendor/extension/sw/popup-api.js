@@ -2,7 +2,7 @@ import {
   addProtectedSite, getPendingConfirm, getProtectedSites, matchesProtectedSite, normalizeSitePattern,
   removeProtectedSite, resolveConfirmation, revokeAllGrants, revokeTabGrants,
 } from './confirm.js'
-import { hidePageCursor, markCursor } from './cursor.js'
+import { bumpControlEpoch, hidePageCursor, isAgentInputActive, markCursor } from './cursor.js'
 import { connect, post } from './native.js'
 import { getOps } from './ops.js'
 import { ACTIVITY_MAX, DETACH_IDLE_MS, S } from './state.js'
@@ -133,6 +133,7 @@ async function buildState() {
 }
 
 async function releaseTab(tabId) {
+  bumpControlEpoch(tabId)
   revokeTabGrants(tabId)   // 用户放开 = 解绑：受保护网站的放行跟着作废
   await getOps().detach({ tabId })
   S.ACTIVITY.push({ at: Date.now(), last: Date.now(), key: 'user', call: null, tool: null, hint: '',
@@ -163,6 +164,8 @@ async function diagnostics(state) {
 // ── 用户开关（弹窗和 DSH 设置页共用）────────────────────────────────────────
 
 async function releaseAllTabs() {
+  S.releaseAllEpoch += 1
+  for (const id of new Set([...S.attached, ...S.ensureInflight.keys(), ...S.tabQueues.keys()])) bumpControlEpoch(id)
   revokeAllGrants('detached')   // 全部放开 = 全部解绑：受保护网站的放行和正在等的确认一起作废
   await Promise.all([...new Set([...S.attached, ...S.ensureInflight.keys()])].map(releaseTab))
 }
@@ -172,6 +175,8 @@ async function setPaused(on, where) {
   S.paused = !!on
   S.pauseReason = S.paused ? where : null
   if (S.paused) {
+    S.releaseAllEpoch += 1
+    for (const id of new Set([...S.attached, ...S.ensureInflight.keys(), ...S.tabQueues.keys()])) bumpControlEpoch(id)
     S.activeHandoff?.resolve({ done: false, aborted: true })
     revokeAllGrants('paused')   // 受保护网站：放行全作废，正在等的确认按拒绝收掉
   }
@@ -207,9 +212,15 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
   if (msg.bridgeEvent && sender.tab) {
     const tabId = sender.tab.id
     if (msg.bridgeEvent === 'userInput' && S.attached.has(tabId) && ['pointerdown', 'keydown'].includes(msg.type) &&
-        Date.now() >= (S.agentInputUntil.get(tabId) || 0)) {
+        !isAgentInputActive(tabId, msg, sender)) {
+      bumpControlEpoch(tabId)
       S.userTakeover.set(tabId, { at: Date.now(), type: msg.type })
-      if (S.cursorReady.has(tabId)) void hidePageCursor(tabId)
+      S.pageAgentUntil.delete(tabId)
+      if (S.cursorReady.delete(tabId)) {
+        void hidePageCursor(tabId).then(() => {
+          if (!S.cursorReady.has(tabId)) return markCursor(tabId, false)
+        })
+      }
     }
     if (msg.bridgeEvent === 'handoffDone' && S.activeHandoff?.tabId === tabId && S.activeHandoff.id === msg.id)
       S.activeHandoff.resolve({ done: true, by: 'page' })
