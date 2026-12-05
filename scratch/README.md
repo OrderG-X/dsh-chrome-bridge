@@ -60,9 +60,4 @@ node scratch/e2e-dsh.mjs            # 装进真 DSH（dsh plugin add）再走一
 
 ## 四、其他
 
-- `cursor-overlay.swift` —— 系统级浮层光标（不抢前台 / 点击穿透 / 永远置顶）
-  ```bash
-  swiftc -O -o ~/.dsh/bin/dsh-cursor-overlay cursor-overlay.swift -framework AppKit
-  ~/.dsh/bin/dsh-cursor show X Y | move X Y | click | hide
-  ```
 - `check-ext-version.mjs`、`run-unit-tests.mjs` —— 上面第 1 节说的门禁与清单，不是测试用例本身。
