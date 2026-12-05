@@ -9,7 +9,7 @@
  *
  * 做法：拿最近的 v* 标签当基线，看扩展目录相对它有没有改动（含未提交、未跟踪的文件）；
  * 有改动但 manifest 版本和标签时一字不差 → 报错退出 1。浅克隆 / 没有标签时安全跳过。
- * dist/dsh-bridge-store.zip 存在时，顺带核对包内 manifest 版本和源码是否一致。
+ * dist/dsh-bridge-store-<版本号>.zip（或旧版 dist/dsh-bridge-store.zip）存在时，顺带核对包内 manifest 版本和源码是否一致。
  */
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
@@ -20,8 +20,6 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const EXT_DIR = 'plugin/vendor/extension'
 const MANIFEST_REL = `${EXT_DIR}/manifest.json`
 const MANIFEST = path.join(root, MANIFEST_REL)
-const ZIP = path.join(root, 'dist/dsh-bridge-store.zip')
-const ZIP_LABEL = path.relative(root, ZIP)
 
 let failures = 0
 const ok = (msg) => console.log(`✅ ${msg}`)
@@ -100,23 +98,28 @@ if (!tag) {
 }
 
 // ── 2. 有商店包时，包里和源码必须是同一个版本 ──────────────────────────────
-if (!existsSync(ZIP)) {
-  skip(`没有 ${ZIP_LABEL}，跳过商店包版本检查`)
+const zipCandidates = [
+  path.join(root, `dist/dsh-bridge-store-${currentVersion}.zip`),
+  path.join(root, 'dist/dsh-bridge-store.zip'),
+].filter(existsSync)
+
+if (!zipCandidates.length) {
+  skip(`没有 dist/dsh-bridge-store-${currentVersion}.zip，跳过商店包版本检查`)
 } else {
-  let raw = ''
-  try {
-    raw = execFileSync('unzip', ['-p', ZIP, 'manifest.json'], { encoding: 'utf8', maxBuffer: 1 << 20 })
-  } catch (e) {
-    if (e.code === 'ENOENT') skip('系统没有 unzip 命令，跳过商店包版本检查')
-    else bad(`读不出 ${ZIP_LABEL} 里的 manifest.json：${String(e.message).split('\n')[0]}`)
-  }
-  if (!failures && raw) {
-    let zipVersion
-    try { zipVersion = JSON.parse(raw).version } catch { bad(`${ZIP_LABEL} 里的 manifest.json 不是合法 JSON`) }
-    if (zipVersion !== undefined) {
-      if (zipVersion === currentVersion) ok(`${ZIP_LABEL} 里的扩展版本与源码一致（v${zipVersion}）`)
-      else bad(`${ZIP_LABEL} 里的扩展是 v${zipVersion}，源码是 v${currentVersion}；重新打包商店包再发布`)
+  for (const zipPath of zipCandidates) {
+    const label = path.relative(root, zipPath)
+    let raw = ''
+    try {
+      raw = execFileSync('unzip', ['-p', zipPath, 'manifest.json'], { encoding: 'utf8', maxBuffer: 1 << 20 })
+    } catch (e) {
+      if (e.code === 'ENOENT') { skip('系统没有 unzip 命令，跳过商店包版本检查'); break }
+      bad(`读不出 ${label} 里的 manifest.json：${String(e.message).split('\n')[0]}`)
+      continue
     }
+    let zipVersion
+    try { zipVersion = JSON.parse(raw).version } catch { bad(`${label} 里的 manifest.json 不是合法 JSON`); continue }
+    if (zipVersion === currentVersion) ok(`${label} 里的扩展版本与源码一致（v${zipVersion}）`)
+    else bad(`${label} 里的扩展是 v${zipVersion}，源码是 v${currentVersion}；重新打包商店包再发布`)
   }
 }
 

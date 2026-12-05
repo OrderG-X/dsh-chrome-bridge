@@ -31,7 +31,7 @@ npm --prefix plugin test          # 等价（在 plugin/ 里 npm test 也行）
 `check-ext-version.mjs` 的两条规矩：
 
 - 浅克隆 / 没有 `v*` 标签时安全跳过（发版 CI 的 checkout 就是浅的）；
-- `dist/dsh-bridge-store.zip` 存在时，包内 manifest 版本必须和源码一致（`dist/` 不进仓库，CI 里自动跳过）。
+- `dist/dsh-bridge-store-<版本号>.zip`（或旧版 `dist/dsh-bridge-store.zip`）存在时，包内 manifest 版本必须和源码一致（`dist/` 不进仓库，CI 里自动跳过）。
 
 ## 二、真浏览器实机测试（需已装好插件 + 扩展）
 

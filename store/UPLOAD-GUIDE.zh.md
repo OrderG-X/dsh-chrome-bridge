@@ -6,7 +6,7 @@
 
 | 东西 | 在哪 |
 |---|---|
-| 要上传的包 | `dist/dsh-bridge-store.zip`（重新生成：`./bridge store-pack`） |
+| 要上传的包 | `dist/dsh-bridge-store-<版本号>.zip`（重新生成：`./bridge store-pack`） |
 | 所有要填的文案 | [store/listing.md](listing.md)（一段一段复制粘贴） |
 | 截图（5 张内容图，都 1280×800） | `store/screenshots/1-real-chrome.png`、`2-fifteen-tools.png`、`3-panel.png`、`4-protected-sites.png`、`5-devtools-record.png` |
 | 小宣传图（第 6 张） | `store/screenshots/promo-440x280.png` |
@@ -16,7 +16,7 @@
 
 ## 上传并送审
 
-1. 在仓库根目录运行 `./bridge store-pack`。确认输出显示扩展版本 `2.0.1`，并生成 `dist/dsh-bridge-store.zip`。
+1. 在仓库根目录运行 `./bridge store-pack`。确认输出显示扩展版本 `2.0.1`，并生成 `dist/dsh-bridge-store-2.0.1.zip`。
 2. 登录 [Chrome Web Store 开发者后台](https://chrome.google.com/webstore/devconsole)，打开现有 DSH Bridge 条目，核对条目 ID。
 3. 在 **Package** 页点 **Upload New Package**，上传 ZIP。确认后台显示待提交的版本为 `2.0.1`。[Google 官方更新说明](https://developer.chrome.com/docs/webstore/update)
 4. 在 **Store listing** 和 **Privacy practices** 页按 [listing.md](listing.md) 更新本次涉及的文案、5 张截图和权限说明。**权限列表保持原样**，不要删掉已有项；在说明里写清「2.0.0 未新增权限」。**Remote code** 选 **No**。
