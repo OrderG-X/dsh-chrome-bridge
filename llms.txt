@@ -50,7 +50,7 @@ Requirements: macOS / Windows / Linux, Chrome 116+, Node.js 18+. From a source c
 - `browser_handoff` pauses for sign-in / captcha / 2FA / payment; the agent also steps aside when you use the page yourself.
 - Protected sites: empty by default; once you add a domain in the popup, a nonce-checked confirmation window (Deny focused, Esc denies, 15-minute grant) gates reads and actions there.
 - Several browsers / profiles coexist (`hosts/<pid>.json`, `profile:tabId`, `cb profiles`, `cb --host` / `--profile`).
-- All local: GIF encoded on your machine, HAR redacted before writing, no cloud upload. Version 2.0.0 adds no Chrome permission.
+- All local: GIF encoded on your machine, HAR redacted before writing, no cloud upload. Version 2.0.3 adds no Chrome permission.
 - Tool text in Chinese (default), English or Russian via `config.locale`.
 
 ## Docs

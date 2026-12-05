@@ -25,7 +25,15 @@ npm --prefix plugin test          # 等价（在 plugin/ 里 npm test 也行）
 | `test-download.mjs` | `browser_download` 起名：Content-Disposition、非法字符、补扩展名、重名加 (1) |
 | `test-host-protocol.mjs` | 宿主协议：请求 / 回包、日志轮转、升级时把手上的调用排空 |
 | `test-security-tools.mjs` | 工具参数校验与越权拦截（扩展页、跨站框架、上传路径等） |
+| `test-panel-auth.mjs` | 设置页路由：DSH 0.2.2 / 0.2.3 双代宿主鉴权、owner peer、跨站 Origin / Sec-Fetch-Site 围栏 |
 | `test-cb.mjs` | `cb` 命令行：doctor、上传 / 截图守卫、`eval --file` |
+| `test-ext-core.mjs` | 扩展核心引擎：写队列、白名单、黄条暂停、handoff 与下载 |
+| `test-cursor-perf.mjs` | 页内光标不消失、人工接管后恢复、屏外 clickText、过期点击拦截与 2.0.2 性能瘦身 |
+| `test-oopif.mjs` | 跨站 iframe（OOPIF）穿透、隔离 ref 与受保护网站确认闸门 |
+| `test-mock-har.mjs` | Fetch 中枢、网络 Mock 与脱敏 HAR 1.2 导出 |
+| `test-gif-record.mjs` | Set-of-Mark 截图、`browser_record` 与零依赖 GIF 编码 |
+| `test-multi-profile.mjs` | 多 Profile 宿主注册表、路由与 `cb --host` |
+| `test-confirm-welcome.mjs` | 受保护网站确认闸门（拒绝 / 超时 / 伪造）与首次安装欢迎页 |
 | `check-ext-version.mjs` | 扩展升版防呆：相对最近 `v*` 标签改过扩展源码，`manifest.json` 版本就必须升 |
 
 `check-ext-version.mjs` 的两条规矩：
@@ -56,6 +64,7 @@ node scratch/e2e-dsh.mjs            # 装进真 DSH（dsh plugin add）再走一
 
 - `e2e-chrome.mjs` 支持 `--cjk-home`（中文带空格的用户目录）、`--headed`（有界面的 Chrome）、`--browser edge`，Windows 的 CI 会各跑一遍。
 - `e2e-features.mjs`（下载、同源 iframe）和 `e2e-upload.mjs`（上传文件）由 `e2e-chrome.mjs` 在连上宿主后调用，不单独跑。
+- `e2e-v2.mjs` 是 2.0 旗舰能力的真机验收（Set-of-Mark 截图、GIF 录屏、Mock / HAR、多 Profile、面板默认值），同样由 `e2e-chrome.mjs` 调用，不单独跑。
 - `e2e-lib.mjs` 是公共件：找浏览器、用 `--remote-debugging-pipe` 启动并加载已解压扩展、跑 `cb`、记结果。
 
 ## 四、其他
