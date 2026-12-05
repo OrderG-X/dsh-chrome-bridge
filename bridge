@@ -166,15 +166,15 @@ print(ok[0]['id'] if ok else '')")
   store-pack)
     # 上架 Chrome 应用商店用：只打扩展本体，并且去掉 manifest 里的 key
     # （商店会分配自己的 item ID，key 只在「加载已解压」时用来固定 ID）
-    OUT="$REPO/dist/dsh-bridge-store.zip"
     TMP="$(mktemp -d)"
     trap 'rm -rf "$TMP"' EXIT
     cp -R "$VENDOR/extension/." "$TMP/"
     # 商店后台的 Summary 直接取包里的 description（只读、≤132 字）：description 走 __MSG_extDescription__，
     # 各语言的一句话在扩展自带的 _locales/<语言>/messages.json 里（本地解压版和商店版用同一份），这里只去掉 key、查一遍长度。
-    node -e '
+    ver="$(node -e '
       const fs = require("fs"), path = require("path"), [p] = process.argv.slice(1);
       const m = JSON.parse(fs.readFileSync(p, "utf8"));
+      if (!/^\d+(?:\.\d+){1,3}$/.test(String(m.version || ""))) { console.error("manifest 的 version 不合法:", m.version); process.exit(1) }
       delete m.key;
       const dir = path.join(path.dirname(p), "_locales");
       if (m.default_locale !== "en" || m.description !== "__MSG_extDescription__" || !fs.existsSync(path.join(dir, "en"))) { console.error("manifest 的 default_locale / description 不对，或缺 _locales/en"); process.exit(1) }
@@ -183,11 +183,12 @@ print(ok[0]['id'] if ok else '')")
         if ([...msg].length > 132) { console.error(`_locales/${loc} 的摘要超过 132 字`); process.exit(1) }
       }
       fs.writeFileSync(p, JSON.stringify(m, null, 2) + "\n");
-    ' "$TMP/manifest.json" || exit 1
+      console.log(m.version);
+    ' "$TMP/manifest.json")" || exit 1
+    OUT="$REPO/dist/dsh-bridge-store-${ver}.zip"
     mkdir -p "$REPO/dist"
     rm -f "$OUT"
     ( cd "$TMP" && zip -qr "$OUT" . -x '.*' '*/.*' )   # 子目录里的 .DS_Store 之类也不带
-    ver="$(node -e 'console.log(require(process.argv[1]).version)' "$TMP/manifest.json")"
     echo "商店包：${OUT}（扩展 v${ver}，$(wc -c < "$OUT" | tr -d ' ') bytes，manifest 已去掉 key）"
     echo "zip 内容："
     ( cd "$TMP" && find . -type f | sed 's|^\./|  |' | sort )
