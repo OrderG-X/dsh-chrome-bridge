@@ -265,12 +265,18 @@ try {
     await until(() => fs.existsSync(sock) && fs.existsSync(token))
     await sleep(300)
     const tmpName = path.join(run, 'moved')
-    for (let i = 0; i < 10; i++) { fs.renameSync(sock, tmpName); await sleep(30); fs.renameSync(tmpName, sock); await sleep(170) }
+    // 只挪开一次（400ms = 2 倍心跳间隔，保证 healFiles 至少撞见一次消失；
+    // 随后放回且不再反复挪动，避免旧写法「每 200ms 挪一次 × 10 轮」与 host.js 1000ms 复查产生 5 倍频共振）
+    fs.renameSync(sock, tmpName)
+    await sleep(400)
+    fs.renameSync(tmpName, sock)
     await sleep(1500)
     const st4 = client({ id: 's4', op: 'status' })
     check('socket 被挪开一瞬间又放回：宿主照常干活，不退出', !f.exited && await until(() => st4.lines.length) && st4.lines[0].ok, JSON.stringify(st4.lines))
     f.p.kill('SIGTERM')
     await until(() => f.exited)
+    // 若上一项异常退出导致旧 sock 残留，先清理再测「目录占位」，避免连带抛出 EEXIST 中断后续断言
+    try { fs.rmSync(sock, { force: true }) } catch {}
 
     // ── socket 的位置被一个目录占着：起不来就退，别把那个目录挪走 ──
     fs.mkdirSync(sock)
