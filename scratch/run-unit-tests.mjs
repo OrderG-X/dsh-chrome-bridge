@@ -37,6 +37,7 @@ const TESTS = [
   ['scratch/test-gif-record.mjs', 'Set-of-Mark 截图与零依赖 GIF 录屏'],
   ['scratch/test-multi-profile.mjs', '多 Profile 宿主注册表、路由与 cb --host'],
   ['scratch/test-confirm-welcome.mjs', '受保护网站确认闸门与首次安装欢迎页'],
+  ['scratch/test-v21-speed.mjs', 'v2.1.0 极速架构：act / batch / observe=diff / 生命周期 / 光标三档与降级'],
   ['scratch/check-ext-version.mjs', '扩展升版防呆（改了源码必须升 manifest 版本）'],
 ]
 

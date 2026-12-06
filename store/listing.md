@@ -19,7 +19,7 @@ Lets DSH work in the Chrome you already use: real clicks and typing, a cursor yo
 **Description**
 
 ```
-DSH Bridge lets DSH (DeepSeek Harness), the AI agent running on your computer, work in the Chrome you already use — with your logins and your tabs. Fifteen native tools, one local extension.
+DSH Bridge lets DSH (DeepSeek Harness), the AI agent running on your computer, work in the Chrome you already use — with your logins and your tabs. Sixteen native tools, one local extension.
 
 What it does:
 • Real clicks and typing — clicks, typing, keys, scrolling, drag and drop and file pickers go through Chrome's own input system (the DevTools Protocol), so pages react just as they do to you.
@@ -41,7 +41,7 @@ What you need:
 • DSH with the dsh-chrome-bridge plugin: on DSH's Plugins page, click "Add plugin" and enter dsh-chrome-bridge. The plugin sets up a small local helper program that this extension talks to.
 Without that helper the extension does nothing, and its panel tells you what is missing.
 
-Privacy: the extension has no server and no analytics, makes no outside requests of its own and opens no network port. It reads a page only when DSH on your computer asks, and passes it to DSH over a local channel only your user account can use (a private Unix socket on macOS and Linux; on Windows a named pipe that needs a token kept in your own user folder). Recordings are encoded on your machine; the protected-site list you create lives only in Chrome's local storage on that machine; HAR exports are redacted inside the extension before the file is written. What DSH does next — including sending anything to the AI model provider you chose in DSH — is up to DSH and your settings. All of its code, including the on-page cursor, ships inside the package; it never loads remote code. Version 2.0.0 adds no new Chrome permissions, so an existing install updates without being disabled and needs no new approval.
+Privacy: the extension has no server and no analytics, makes no outside requests of its own and opens no network port. It reads a page only when DSH on your computer asks, and passes it to DSH over a local channel only your user account can use (a private Unix socket on macOS and Linux; on Windows a named pipe that needs a token kept in your own user folder). Recordings are encoded on your machine; the protected-site list you create lives only in Chrome's local storage on that machine; HAR exports are redacted inside the extension before the file is written. What DSH does next — including sending anything to the AI model provider you chose in DSH — is up to DSH and your settings. All of its code, including the on-page cursor, ships inside the package; it never loads remote code. Version 2.1.0 adds no new Chrome permissions, so an existing install updates without being disabled and needs no new approval.
 
 Privacy policy: https://github.com/OrderG-X/dsh-chrome-bridge/blob/main/PRIVACY.md
 Source code and issues: https://github.com/OrderG-X/dsh-chrome-bridge
@@ -86,7 +86,7 @@ https://github.com/OrderG-X/dsh-chrome-bridge/blob/main/PRIVACY.md
 **Description (zh_CN)**
 
 ```
-DSH Bridge 让你电脑上的 DSH（DeepSeek Harness）智能体直接操作你正在用的 Chrome——用你的登录状态、你的标签页。十五个原生工具，一个本地扩展。
+DSH Bridge 让你电脑上的 DSH（DeepSeek Harness）智能体直接操作你正在用的 Chrome——用你的登录状态、你的标签页。十六个原生工具，一个本地扩展。
 
 能做什么：
 • 真点击、真输入——点击、打字、按键、滚动、拖拽、选文件，都走 Chrome 自己的输入通道（开发者工具协议），网页的反应和你亲手操作一样。
@@ -108,7 +108,7 @@ DSH Bridge 让你电脑上的 DSH（DeepSeek Harness）智能体直接操作你�
 • DSH 装上 dsh-chrome-bridge 插件：在 DSH「插件」页点「添加插件」，填 dsh-chrome-bridge。插件会装好一个本机程序，扩展就是和它对话。
 没有这个本机程序时，扩展什么也不做，面板会告诉你差哪一步。
 
-隐私：扩展没有服务器、没有统计，自己不发任何外部请求，也不开网络端口。只有你电脑上的 DSH 要求时，它才读取页面，并通过只有你这个系统用户能用的本地通道交给 DSH（macOS、Linux 上是私有的 Unix socket；Windows 上是要凭你用户目录里的令牌才能用的命名管道）。录屏在你本机编码；你建立的受保护网站清单只存在这台机器的 Chrome 本地存储里；HAR 在扩展内脱敏后才写文件。DSH 之后怎么用这些内容——包括发给你在 DSH 里选的模型服务商——由 DSH 和你的设置决定。扩展的全部代码（包括页内光标）都随包内置，不加载任何远程代码。2.0.0 没有新增任何 Chrome 权限，老用户自动更新，不会被停用，也不用重新授权。
+隐私：扩展没有服务器、没有统计，自己不发任何外部请求，也不开网络端口。只有你电脑上的 DSH 要求时，它才读取页面，并通过只有你这个系统用户能用的本地通道交给 DSH（macOS、Linux 上是私有的 Unix socket；Windows 上是要凭你用户目录里的令牌才能用的命名管道）。录屏在你本机编码；你建立的受保护网站清单只存在这台机器的 Chrome 本地存储里；HAR 在扩展内脱敏后才写文件。DSH 之后怎么用这些内容——包括发给你在 DSH 里选的模型服务商——由 DSH 和你的设置决定。扩展的全部代码（包括页内光标）都随包内置，不加载任何远程代码。2.1.0 没有新增任何 Chrome 权限，老用户自动更新，不会被停用，也不用重新授权。
 
 完整隐私政策：https://github.com/OrderG-X/dsh-chrome-bridge/blob/main/PRIVACY.md
 源码和问题反馈：https://github.com/OrderG-X/dsh-chrome-bridge
@@ -121,7 +121,7 @@ DSH Bridge 让你电脑上的 DSH（DeepSeek Harness）智能体直接操作你�
 **Description (ru)**
 
 ```
-DSH Bridge позволяет DSH (DeepSeek Harness) — ИИ-агенту, который работает на вашем компьютере, — действовать в вашем обычном Chrome: с вашими входами в аккаунты и вашими вкладками. Пятнадцать встроенных инструментов в одном локальном расширении.
+DSH Bridge позволяет DSH (DeepSeek Harness) — ИИ-агенту, который работает на вашем компьютере, — действовать в вашем обычном Chrome: с вашими входами в аккаунты и вашими вкладками. Шестнадцать встроенных инструментов в одном локальном расширении.
 
 Что умеет:
 • Настоящие клики и ввод — клики, набор текста, клавиши, прокрутка, перетаскивание и выбор файлов идут через собственный механизм ввода Chrome (DevTools Protocol), поэтому страница реагирует так же, как на ваши действия.
@@ -143,7 +143,7 @@ DSH Bridge позволяет DSH (DeepSeek Harness) — ИИ-агенту, ко
 • DSH с плагином dsh-chrome-bridge: на странице «Плагины» (Plugins) в DSH нажмите «Добавить плагин» (Add plugin) и введите dsh-chrome-bridge. Плагин установит небольшую локальную программу, с которой и общается это расширение.
 Без этой программы расширение ничего не делает, а панель подскажет, чего не хватает.
 
-Конфиденциальность: у расширения нет сервера и аналитики, оно само не делает внешних запросов и не открывает сетевых портов. Страницу оно читает только по запросу DSH на вашем компьютере и передаёт её DSH по локальному каналу, доступному только вашей учётной записи (закрытый Unix-сокет в macOS и Linux; в Windows — именованный канал, для доступа к которому нужен токен из вашей папки пользователя). Запись кодируется на вашей машине; список защищённых сайтов хранится только в локальном хранилище Chrome на этой машине; HAR очищается внутри расширения до записи файла. Что DSH делает дальше — в том числе отправляет ли что-то выбранному в DSH поставщику ИИ-модели, — зависит от DSH и ваших настроек. Весь код расширения, включая курсор на странице, входит в пакет: удалённый код не загружается. Версия 2.0.0 не запрашивает новых разрешений Chrome, поэтому обновление проходит без отключения расширения и без нового подтверждения.
+Конфиденциальность: у расширения нет сервера и аналитики, оно само не делает внешних запросов и не открывает сетевых портов. Страницу оно читает только по запросу DSH на вашем компьютере и передаёт её DSH по локальному каналу, доступному только вашей учётной записи (закрытый Unix-сокет в macOS и Linux; в Windows — именованный канал, для доступа к которому нужен токен из вашей папки пользователя). Запись кодируется на вашей машине; список защищённых сайтов хранится только в локальном хранилище Chrome на этой машине; HAR очищается внутри расширения до записи файла. Что DSH делает дальше — в том числе отправляет ли что-то выбранному в DSH поставщику ИИ-модели, — зависит от DSH и ваших настроек. Весь код расширения, включая курсор на странице, входит в пакет: удалённый код не загружается. Версия 2.1.0 не запрашивает новых разрешений Chrome, поэтому обновление проходит без отключения расширения и без нового подтверждения.
 
 Политика конфиденциальности: https://github.com/OrderG-X/dsh-chrome-bridge/blob/main/PRIVACY.md
 Исходный код и вопросы: https://github.com/OrderG-X/dsh-chrome-bridge
@@ -192,7 +192,7 @@ Stores the extension's own small local settings (for example whether the on-page
 The agent works on whatever page the user points it at, and the on-page cursor overlay must be able to draw on any page. The extension reads a page only while the user's own local agent is operating on it.
 ```
 
-No other permissions are requested or needed. **Version 2.0.0 adds no permission and no host permission** — the list above is unchanged from 1.x, so existing installs update without a "disabled" prompt or a new approval. The Alt+Shift+X emergency stop is a `commands` entry in the manifest: it shows no permission prompt and adds no warning, and the user can rebind or disable it at `chrome://extensions/shortcuts`.
+No other permissions are requested or needed. **Version 2.1.0 adds no permission and no host permission** — the list above is unchanged from 1.x, so existing installs update without a "disabled" prompt or a new approval. The Alt+Shift+X emergency stop is a `commands` entry in the manifest: it shows no permission prompt and adds no warning, and the user can rebind or disable it at `chrome://extensions/shortcuts`.
 
 **Remote code** — answer **No**.
 

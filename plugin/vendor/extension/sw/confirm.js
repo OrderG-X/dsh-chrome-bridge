@@ -27,8 +27,9 @@ const NO_TAB = 0
  */
 const GATED_OPS = new Set([
   'click', 'clickEl', 'clickText', 'type', 'key', 'select', 'upload', 'focus', 'hover', 'scroll',
-  'nav', 'eval', 'cdp', 'clickAndDownload', 'dialog', 'open', 'info',
+  'nav', 'historyNav', 'eval', 'cdp', 'clickAndDownload', 'dialog', 'open', 'info',
   'text', 'html', 'attr', 'shot', 'shotMarked', 'waitFor', 'network', 'networkIdle', 'console', 'screencast',
+  'act', 'dragGesture', 'waitCondition', 'snapshotScan',
   'mockSet', 'harStart', 'harExport',
   'frameSnapshot', 'frameTexts', 'frameLocate', 'frameSetField', 'frameSelect',
   'recordStart', 'recordStop', 'recordClip',
@@ -46,6 +47,7 @@ function fresh() {
     writes: Promise.resolve(),
     /** tabId → Map(origin → 到期时刻) */
     grants: new Map(),
+    frameCache: new Map(),
     /** 确认 id → entry */
     pending: new Map(),
     /** `${tabId}|${origin}` → entry：同一处并发的请求共用一个确认窗 */
@@ -146,6 +148,7 @@ function restoreProtectedSites() {
       C.sites = sanitizeList(v && v.protectedSites)
       C.loaded = true
       C.loadFailed = false
+      S.protectedListEpoch = (S.protectedListEpoch || 0) + 1
     }, (e) => {
       if (C.ready !== job) return
       log('读受保护网站清单失败:', String((e && e.message) || e))
@@ -187,8 +190,9 @@ function serial(fn) {
 async function save(next) {
   const prev = C.sites
   C.sites = next   // 先改内存：存储的 onChanged 回调一比就知道是我们自己写的
+  S.protectedListEpoch = (S.protectedListEpoch || 0) + 1
   try { await chrome.storage.local.set({ protectedSites: next }) }
-  catch (e) { C.sites = prev; throw e }
+  catch (e) { C.sites = prev; S.protectedListEpoch = (S.protectedListEpoch || 0) + 1; throw e }
 }
 
 async function addProtectedSite(input) {
@@ -361,6 +365,7 @@ const DENY_WHY = {
 const deniedError = (r) => new Error(`USER_DENIED_SENSITIVE ${(DENY_WHY[r.reason] || DENY_WHY.denied).replace('%h', r.host || '')}`)
 
 const CROSS_FRAME_OPS = new Set([
+  'act', 'dragGesture', 'waitCondition', 'snapshotScan',
   'shot', 'shotMarked', 'screencast', 'recordStart', 'recordClip',
   'frameSnapshot', 'frameTexts', 'frameLocate', 'frameSetField', 'frameSelect',
 ])
@@ -370,7 +375,7 @@ const isCrossFrameOp = (op, args = {}) =>
 const addOrigin = (set, url) => { const o = url ? originOf(url) : ''; if (o) set.add(o) }
 
 /** 标签页里所有子帧（含跨站 iframe）的网址；返回 { ok, urls }，API 缺失 / 空结果 / 超时 / 报错一律 ok=false */
-async function frameUrls(tabId) {
+async function probeFrameUrls(tabId) {
   if (!chrome.scripting?.executeScript) return { ok: false, urls: [] }
   let timer
   try {
@@ -387,14 +392,31 @@ async function frameUrls(tabId) {
   } finally { clearTimeout(timer) }
 }
 
+async function frameUrls(tabId, fresh = false, attempt = 0) {
+  // Detached tabs have no CDP invalidation stream. Never reuse their observations.
+  if (!S.attached.has(tabId)) return probeFrameUrls(tabId)
+  const prior = C.frameCache.get(tabId)
+  if (!fresh && prior && prior.expires > Date.now()) return prior.promise
+  const entry = { expires: Date.now() + 1000 }
+  C.frameCache.set(tabId, entry)
+  entry.promise = probeFrameUrls(tabId).then(result => {
+    if (C.frameCache.get(tabId) !== entry) {
+      return attempt < 1 ? frameUrls(tabId, true, attempt + 1) : { ok: false, urls: [] }
+    }
+    if (!result.ok) C.frameCache.delete(tabId)
+    return result
+  })
+  return entry.promise
+}
+
 /** 清单非空时检查该标签页全部框架（含跨进程 OOPIF）是否均允许访问；无法核实时 fail-closed 返回 false */
-async function areAllFramesAllowed(tabId) {
+async function areAllFramesAllowed(tabId, autoObserve = false, fresh = false) {
   if (!hasProtectedSites()) return true
   const id = Number(tabId)
   if (!Number.isInteger(id)) return false
-  const probed = await frameUrls(id)
+  const probed = await frameUrls(id, fresh)
   if (!probed.ok) return false
-  return probed.urls.every((u) => isUrlAllowed(id, u))
+  return probed.urls.every(u => autoObserve ? !matchesProtectedSite(u) && isUrlAllowed(id, u) : isUrlAllowed(id, u))
 }
 
 /** 这个操作会碰到哪些网址：标签页现在的（和正在去的）地址、它的所有子帧，加上 nav / cdp / 新操作参数里指着的地址 */
@@ -442,7 +464,7 @@ async function recheck(tabId, pageOrigins, host, strict = true, op = '', args = 
       throw deniedError({ reason: 'navigated', host })
   }
   if (strict && C.sites.length && isCrossFrameOp(op, args)) {
-    const probed = await frameUrls(tabId)
+    const probed = await frameUrls(tabId, true)
     if (!probed.ok) throw new Error('USER_DENIED_SENSITIVE 放行后无法复核内嵌框架来源，本次操作已取消')
     for (const u of probed.urls) {
       if (matchesProtectedSite(u) && !hasGrant(tabId, originOf(u)))
@@ -460,6 +482,7 @@ async function gate({ op, args = {}, client } = {}) {
   // 每个请求前先把清单读到（读到过就是现成的，不花时间）：后面的操作里 hasProtectedSites / isUrlAllowed 才准
   await loadProtectedSites()
   if (!GATED_OPS.has(op)) return
+  if (op === 'snapshotScan' && args.autoObserve === true) return   // silent read is checked before and after scanning
   await ready()
   if (!C.sites.length || S.paused) return   // 暂停了交给后面的暂停检查直接拒，不弹窗
   const tabId = args.tabId != null && args.tabId !== '' ? Number(args.tabId) : null
@@ -552,7 +575,10 @@ function resolveConfirmation({ id, nonce, allow } = {}, sender) {
 
 function onTabUpdated(tabId, change) {
   if (!change || !change.url) return
+  C.frameCache.delete(tabId)
   const now = originOf(change.url)
+  const prevSecret = S.recentSecrets.get(tabId)
+  if (prevSecret && prevSecret.origin !== now) S.recentSecrets.delete(tabId)
   const m = C.grants.get(tabId)
   if (m) for (const o of [...m.keys()]) if (o !== now) m.delete(o)   // 离开了那个 origin：放行作废
   // 等确认期间换到了别的 origin：用户看到的那一页已经不在了，确认按拒绝收掉、关窗
@@ -562,6 +588,8 @@ function onTabUpdated(tabId, change) {
 }
 
 function onTabRemoved(tabId) {
+  C.frameCache.delete(tabId)
+  S.recentSecrets.delete(tabId)
   revokeTabGrants(tabId, 'tabClosed')
 }
 
@@ -571,6 +599,7 @@ function onWindowRemoved(windowId) {
 
 /** 调试器断开：空闲自动断开（idle）不算解绑，放行留着；别的（主动解绑、用户点掉调试提示条、标签页没了……）一律作废 */
 function onDebuggerDetached(tabId, reason) {
+  C.frameCache.delete(tabId)
   if (reason === 'idle') return
   revokeTabGrants(tabId, reason === 'target_closed' ? 'tabClosed' : 'detached')
 }
@@ -585,6 +614,9 @@ function initConfirm() {
   if (C.unhook) return
   restoreProtectedSites()
   C.unhook = subscribe(S.preHooks, gate)
+  C.listeners.push(subscribe(S.cdpEvents, (src, method) => {
+    if (['Page.frameAttached', 'Page.frameNavigated', 'Page.frameDetached', 'Page.navigatedWithinDocument'].includes(method)) C.frameCache.delete(src.tabId)
+  }))
   C.listeners.push(subscribe(S.tabDetached, onDebuggerDetached))
   listen(chrome.tabs && chrome.tabs.onUpdated, onTabUpdated)
   listen(chrome.tabs && chrome.tabs.onRemoved, onTabRemoved)

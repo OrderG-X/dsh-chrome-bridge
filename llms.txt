@@ -20,16 +20,17 @@ A DSH plugin (插件) that registers native `browser_*` tools (原生工具), pl
 
 Requirements: macOS / Windows / Linux, Chrome 116+, Node.js 18+. From a source checkout `./install.sh` is macOS only; on Windows / Linux let the plugin install the host itself.
 
-## The 15 native tools
+## The 16 native tools
 
 | Tool | Purpose |
 |---|---|
-| `browser_tabs` | list / find / open / close / activate tabs; `action=profiles` lists every connected browser / profile, `profile` targets one |
-| `browser_read` | numbered snapshot of clickable & fillable elements (`ref`) — same-origin and cross-site iframes (cross-site refs are ≥ 10001); `scope=viewport`, `diff`, `query`, `limit` / `cursor` paging — plus text, Markdown, tables, HTML, attributes, page info |
-| `browser_click` | click by `ref`, selector, visible text or coordinates; `button` left/right/middle, `count` for double-click; works in cross-site iframes; reports occlusion and a `window.open` tab id |
-| `browser_input` | type, press keys, select, upload, focus, hover, scroll (cross-site iframes supported except file uploads) |
-| `browser_fill` | fill many fields in one call: `fields: [{ ref, value }]` (checkboxes `{ ref, action: "check", checked }`, dropdowns `action: "select"`), optional `submitRef` |
-| `browser_nav` | go / back / forward / reload, waiting for load |
+| `browser_tabs` | list / find / open / close / activate tabs; `open` defaults to `wait="dom"` + `observe="diff"`; `action=profiles` lists every connected browser / profile, `profile` targets one |
+| `browser_read` | numbered snapshot of clickable & fillable elements (`ref`) — same-origin and cross-site iframes (cross-site refs are ≥ 10001); `mode="page"` mixes headings/paragraphs with refs, document-side `diff`, `scope=viewport`, `query`, `limit` / `cursor` paging — plus text, Markdown, tables, HTML, attributes, page info |
+| `browser_click` | single-hop click by `ref`, selector, visible text or coordinates; `button`, `count`, `expect`, default `observe="diff"`; works in cross-site iframes; reports occlusion and `window.open` tab ids |
+| `browser_input` | type (with `clear` / `submit`), fill, check, press keys, select, upload, focus, hover, fast scroll; default `observe="diff"`; cross-site iframes supported except file uploads |
+| `browser_fill` | fill many fields in one call: `fields: [{ ref, value }]` (checkboxes `{ ref, action: "check", checked }`, dropdowns `action: "select"`), optional `submitRef`, `expect`, default `observe="diff"` |
+| `browser_nav` | go / back / forward / reload with `wait="dom"|"load"|"idle"|"none"`, `expect`, and default `observe="diff"` |
+| `browser_batch` | run 1–12 safe sequential steps (`click`/`type`/`key`/`select`/`check`/`fill`/`hover`/`scroll`/`wait`/`nav`) on one tab in a single model turn, with one trailing observation; auto-stops on navigation, dialog, protected site, or human takeover |
 | `browser_screenshot` | viewport / full / element screenshot, JPEG by default; `marks: true` for Set-of-Mark numbering + legend, `maxWidth` (default 1280, `0` off) |
 | `browser_eval` | run JS in the page (no user gesture) |
 | `browser_wait` | wait for element / text / URL / `responseUrl`, `network: "idle"`, `newTab: true`, or `gone` |
@@ -50,7 +51,7 @@ Requirements: macOS / Windows / Linux, Chrome 116+, Node.js 18+. From a source c
 - `browser_handoff` pauses for sign-in / captcha / 2FA / payment; the agent also steps aside when you use the page yourself.
 - Protected sites: empty by default; once you add a domain in the popup, a nonce-checked confirmation window (Deny focused, Esc denies, 15-minute grant) gates reads and actions there.
 - Several browsers / profiles coexist (`hosts/<pid>.json`, `profile:tabId`, `cb profiles`, `cb --host` / `--profile`).
-- All local: GIF encoded on your machine, HAR redacted before writing, no cloud upload. Version 2.0.3 adds no Chrome permission.
+- All local: GIF encoded on your machine, HAR redacted before writing, no cloud upload. Version 2.1.0 adds no Chrome permission.
 - Tool text in Chinese (default), English or Russian via `config.locale`.
 
 ## Docs

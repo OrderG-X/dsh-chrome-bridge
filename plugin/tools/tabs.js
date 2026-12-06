@@ -2,6 +2,8 @@ import { t } from '../core/locale.js'
 import { call } from '../core/transport.js'
 import { formatTabId, isMultiHost, resolveHost, scanHosts } from '../core/hosts.js'
 import { defineTool, present, textOutput } from '../core/tooldef.js'
+import { hasCap } from '../core/ext.js'
+import { finishAction, navWaitParam, observeParam, validateNavWait, originOf } from '../core/receipt.js'
 import { bindCallHost, forgetTab, getSessionHost, getSessionTab, rememberHost, rememberTab } from '../core/session.js'
 
 function pickTargetHost(profile) {
@@ -32,6 +34,8 @@ export function buildTabs({ resolveTab, userTab }) {
       query: { type: 'string', description: t('tool.tabs.query') },
       url: { type: 'string', description: t('tool.tabs.url') },
       tab: { type: 'string', description: t('tool.tabs.tab') },
+      wait: navWaitParam(),
+      observe: observeParam(),
       profile: { type: 'string', description: t('tool.tabs.profile') },
     },
     output: textOutput,
@@ -82,11 +86,21 @@ export function buildTabs({ resolveTab, userTab }) {
         case 'open': {
           if (!args.url) throw new Error(t('err.openNeedsUrl'))
           const target = pickTargetHost(args.profile)
-          const r = await call('open', { url: args.url }, 65000, false, target.id ? { host: target.id } : {})
+          const wait = validateNavWait(args.wait)
+          const modern = await hasCap('navLifecycle')
+          const r = await call('open', { url: args.url, ...(modern ? { wait, receipt: true } : {}) },
+            modern ? 95_000 : 65_000, false, target.id ? { host: target.id } : {})
           rememberTab(r.tabId, target.id)
           const where = r.window === 'agent' ? t('res.tabs.agentHint') : t('res.tabs.background')
           const displayId = formatTabId(r.tabId, target.id, isMultiHost())
-          return { text: t('res.tabs.opened', { id: displayId, where, url: r.url }) }
+          const url = r.receipt?.url || r.url || args.url
+          const privateDestination = r.receipt?.protectedSite || r.protectedSite ||
+            (r.receipt?.originChanged ?? originOf(url) !== originOf(args.url))
+          const text = t('res.tabs.opened', { id: displayId, where, url: privateDestination ? originOf(url) || '—' : url })
+          return finishAction(r.tabId, text, {
+            before: { url: args.url }, result: r, observe: args.observe, opened: true,
+            skipObservation: wait === 'none' || r.loaded === false,
+          })
         }
         case 'close': {
           const tabSpec = args.profile && args.tab && !String(args.tab).includes(':')

@@ -20,6 +20,9 @@ function rememberAttached(id) {
 }
 
 function forgetAttached(id, reason) {
+  S.mainDocuments.delete(id)
+  S.recentSecrets.delete(id)
+  for (const [key, snap] of S.frameSnapshots) if (snap.tabId === id) S.frameSnapshots.delete(key)
   if (S.attached.delete(id)) notify(S.tabDetached, id, reason)
 }
 
@@ -51,12 +54,24 @@ async function ensure(tabId) {
     try { await chrome.debugger.attach({ tabId: id }, CDP_VERSION) }
     catch (e) { if (!String(e.message || e).includes('Already attached')) throw e }
     try {
-      for (const d of ['Page', 'DOM', 'Runtime', 'Network', 'Log']) {
+      const enable = async (method, params = {}, optional = false) => {
         check()
-        await chrome.debugger.sendCommand({ tabId: id }, d + '.enable', {})
+        try { await chrome.debugger.sendCommand({ tabId: id }, method, params) }
+        catch (error) { if (!optional) throw error }
+        check()
       }
-      check()
-      await chrome.debugger.sendCommand({ tabId: id }, 'Emulation.setFocusEmulationEnabled', { enabled: true })
+      await Promise.all([
+        ...['Page', 'DOM', 'Runtime', 'Network', 'Log'].map(domain => enable(domain + '.enable')),
+        enable('Emulation.setFocusEmulationEnabled', { enabled: true }),
+        enable('Page.setLifecycleEventsEnabled', { enabled: true }, true),
+        chrome.debugger.sendCommand({ tabId: id }, 'Page.getFrameTree', {}).then((res) => {
+          const f = res?.frameTree?.frame
+          if (f?.id) {
+            S.mainDocuments.set(id, { id: f.id, loaderId: f.loaderId })
+            if (typeof f.url === 'string' && f.url) S.tabUrl.set(id, f.url)
+          }
+        }).catch(() => {}),
+      ])
       check()
       rememberAttached(id)
       await installInputListener(id)
@@ -100,7 +115,62 @@ async function send(tabId, method, params, timeoutMs = CDP_TIMEOUT_MS[method] ||
   let dispatchedOk = false
   try {
     if (method.startsWith('Input.')) {
-      if (S.cursorReady.has(id) && (S.pageAgentUntil.get(id) || 0) < Date.now() + 400) {
+      const needCursorSync = S.cursorReady.has(id) && (S.pageAgentUntil.get(id) || 0) < Date.now() + 400
+      const docBinding = meta?.docBinding
+      if (docBinding) {
+        const bindErr = meta?.docBindingError || 'BATCH_NAVIGATED 页面在步骤之间已变化或刷新，已停止后续步骤'
+        const hashFn = `function(u){const s=String(u||'');let h1=0x811c9dc5,h2=0x9e3779b9;for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);h1=Math.imul(h1^c,0x01000193);h2=Math.imul(h2^c,0x85ebca6b)}return (h1>>>0).toString(16).padStart(8,'0')+(h2>>>0).toString(16).padStart(8,'0')}`
+        const checkDocOnce = async (syncCursor) => {
+          const bindMs = Math.min(800, Math.max(50, timeLeft(deadline)))
+          let res
+          try {
+            res = await within(
+              chrome.debugger.sendCommand({ tabId: id }, 'Runtime.evaluate', {
+                expression: `(() => {
+                  const tok = globalThis.performance?.timeOrigin ?? (typeof window !== 'undefined' ? window.__dshDocToken : null);
+                  const href = typeof location !== 'undefined' && location?.href ? location.href : '';
+                  const hash = (${hashFn})(href);
+                  const ok = ((typeof tok === 'number' && Number.isFinite(tok)) || (typeof tok === 'string' && tok.length > 0)) &&
+                    (${docBinding.expectedDocToken != null ? `tok === ${JSON.stringify(docBinding.expectedDocToken)}` : 'true'}) &&
+                    (${docBinding.expectedUrl ? `href === ${JSON.stringify(docBinding.expectedUrl)}` : 'true'}) &&
+                    (${docBinding.expectedUrlHash ? `hash === ${JSON.stringify(docBinding.expectedUrlHash)}` : 'true'});
+                  if (!ok) return { ok: false };
+                  const synced = ${syncCursor ? 'Boolean(window.__dshCursor && window.__dshCursor.beginAgent && (window.__dshCursor.beginAgent(1500), true))' : 'false'};
+                  return { ok: true, synced };
+                })()`,
+                returnByValue: true,
+              }),
+              bindMs,
+              'BATCH_NAVIGATED 文档校验超时',
+            )
+          } catch {
+            throw new Error(bindErr)
+          }
+          if (res?.exceptionDetails || res?.result?.value?.ok !== true) {
+            throw new Error(bindErr)
+          }
+          if (res.result.value.synced) S.pageAgentUntil.set(id, Date.now() + 1500)
+        }
+        // Converge cross-frame guard and document-token check so no async gap remains before Input.*.
+        for (let tries = 0; tries < 3; tries++) {
+          if (typeof meta?.verifyFramesOnly === 'function') await meta.verifyFramesOnly()
+          if (S.paused) throw new Error(PAUSED_MSG)
+          if ((S.controlEpoch.get(id) || 0) !== epoch) throw new Error(RELEASED_MSG)
+          const genBeforeDoc = S.frameGeneration.get(id)
+          const listBeforeDoc = S.protectedListEpoch
+          await checkDocOnce(needCursorSync && tries === 0)
+          if (S.paused) throw new Error(PAUSED_MSG)
+          if ((S.controlEpoch.get(id) || 0) !== epoch) throw new Error(RELEASED_MSG)
+          if (typeof meta?.verifyFramesOnly === 'function' &&
+              (S.frameGeneration.get(id) !== genBeforeDoc || S.protectedListEpoch !== listBeforeDoc)) {
+            if (tries < 2) continue
+            throw new Error('USER_DENIED_SENSITIVE')
+          }
+          if (typeof check === 'function') check()
+          break
+        }
+        timeoutMs = timeLeft(deadline)
+      } else if (needCursorSync) {
         const syncMs = Math.min(500, Math.max(50, timeLeft(deadline)))
         let synced = false
         try {
@@ -194,12 +264,20 @@ function handleDetach(src, reason) {
 }
 
 function handleCdpEvent(src, method, params) {
-  if (method === 'Page.loadEventFired') {
+  if (['Page.frameNavigated', 'Page.frameAttached', 'Page.frameDetached'].includes(method))
+    S.frameGeneration.set(src.tabId, (S.frameGeneration.get(src.tabId) || 0) + 1)
+  if (!src.sessionId) {
+    const phase = method === 'Page.lifecycleEvent' ? params.name : method === 'Page.domContentEventFired' ? 'DOMContentLoaded' : method === 'Page.loadEventFired' ? 'load' : null
+    if (phase) for (const entry of S.loadWaiters.get(src.tabId) || []) {
+      const frame = S.mainDocuments.get(src.tabId)
+      entry.observe(phase, params.frameId || frame?.id, params.loaderId || frame?.loaderId)
+    }
+  }
+  if (method === 'Page.loadEventFired' && !src.sessionId) {
     refreshControls(src.tabId)
     S.cursorReady.delete(src.tabId)
     S.pageAgentUntil.delete(src.tabId)
     markCursor(src.tabId, false).catch(() => {})   // 导航后页内光标没了，标签上的小鼠标跟着灭
-    for (const entry of S.loadWaiters.get(src.tabId) || []) entry.finish(true)
   }
   if (method === 'Page.javascriptDialogOpening') {
     S.dialogs.set(src.tabId, { type: params.type, message: params.message, at: Date.now() })
@@ -223,10 +301,20 @@ function handleCdpEvent(src, method, params) {
   }
   if (method === 'Page.frameNavigated' && params.frame?.parentId && S.attached.has(src.tabId))
     void installInputListener(src.tabId)
-  if (method === 'Page.frameNavigated' && params.frame && !params.frame.parentId) {
+  if (!src.sessionId && method === 'Page.frameNavigated' && params.frame && !params.frame.parentId) {
+    S.mainNavGeneration.set(src.tabId, (S.mainNavGeneration.get(src.tabId) || 0) + 1)
+    S.mainDocuments.set(src.tabId, { id: params.frame.id, loaderId: params.frame.loaderId })
+    for (const entry of S.loadWaiters.get(src.tabId) || []) entry.rebind?.(params.frame.id, params.frame.loaderId)
     if (typeof params.frame.url === 'string' && params.frame.url) S.tabUrl.set(src.tabId, params.frame.url)
     dropChooser(src.tabId)   // 换页了，原来那个文件框也没了
     S.chooserSkip.delete(src.tabId)
+  }
+  if (!src.sessionId && method === 'Page.navigatedWithinDocument') {
+    const main = S.mainDocuments.get(src.tabId)
+    if (main?.id && params.frameId && params.frameId === main.id) {
+      S.mainNavGeneration.set(src.tabId, (S.mainNavGeneration.get(src.tabId) || 0) + 1)
+      if (typeof params.url === 'string' && params.url) S.tabUrl.set(src.tabId, params.url)
+    }
   }
   if (method === 'Network.requestWillBeSent') {
     // WebSocket/SSE 这类连接永不 finished，netPending 得有个上限（NET 有 400，它原来没有）
@@ -409,11 +497,51 @@ const __dsh_cover = (el, x, y) => {
     }
     return false;
   };
-  if (!hit || inside(hit, el) || inside(el, hit)) return {};
+  if (!hit || inside(hit, el)) return {};
+  const visibleInClip = (node, px, py) => {
+    let anc = node.parentElement || node.getRootNode?.()?.host || null;
+    const clipRe = /hidden|clip|auto|scroll/;
+    while (anc && anc !== document.body && anc !== document.documentElement) {
+      const as = typeof getComputedStyle === 'function' ? getComputedStyle(anc) : null;
+      const cx = clipRe.test(as?.overflowX || as?.overflow || '');
+      const cy = clipRe.test(as?.overflowY || as?.overflow || '');
+      if ((cx || cy) && typeof anc.getBoundingClientRect === 'function') {
+        const ar = anc.getBoundingClientRect();
+        if (cx && (ar.width <= 0 || px < ar.left || px > ar.right)) return false;
+        if (cy && (ar.height <= 0 || py < ar.top || py > ar.bottom)) return false;
+      }
+      anc = anc.parentElement || anc.getRootNode?.()?.host || null;
+    }
+    return true;
+  };
+  const clickableAnc = (node) => {
+    if (!node || node === document.body || node === document.documentElement) return false;
+    const tag = node.tagName;
+    if (tag === 'A' || tag === 'BUTTON' || tag === 'LABEL' || tag === 'SUMMARY') return true;
+    const role = typeof node.getAttribute === 'function' ? (node.getAttribute('role') || '') : '';
+    if (/^(button|link|tab|menuitem|option|checkbox|radio|switch)$/i.test(role)) return true;
+    if (typeof node.onclick === 'function' || (typeof node.getAttribute === 'function' && (node.getAttribute('onclick') || node.getAttribute('tabindex') != null))) return true;
+    const hs = typeof getComputedStyle === 'function' ? getComputedStyle(node) : null;
+    return hs?.cursor === 'pointer';
+  };
+  if (inside(el, hit) && clickableAnc(hit) && visibleInClip(el, x, y)) {
+    const st = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+    if (st?.pointerEvents === 'none') return {};
+  }
   return { occluded: { tag: hit.tagName.toLowerCase(), text: __dsh_norm(hit.innerText).slice(0, 80),
     id: hit.id, className: hit.getAttribute('class') || '' } };
 };
 const __dsh_scroll_wait = (el) => {
+  const r = el.getBoundingClientRect(), view = el.ownerDocument?.defaultView || window;
+  if (r.top >= 0 && r.left >= 0 && r.bottom <= view.innerHeight && r.right <= view.innerWidth && r.width > 0 && r.height > 0) {
+    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    const root = el.getRootNode?.();
+    const probe = typeof root?.elementFromPoint === 'function' ? root
+      : (typeof document?.elementFromPoint === 'function' ? document : null);
+    if (!probe) return;
+    const hit = probe.elementFromPoint(cx, cy);
+    if (hit === el || (hit && el.contains?.(hit))) return;
+  }
   el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
   return new Promise((res) => {
     let done = false;
@@ -438,8 +566,8 @@ const __dsh_point = async (el) => {
 };
 `
 
-async function pointOf(tabId, finderJs, deadline) {
-  const pt = await evaluate(tabId, `(async () => { ${POINT_HELPER} ${finderJs} })()`, false, deadline && timeLeft(deadline))
+async function pointOf(tabId, finderJs, deadline, check) {
+  const pt = await evaluate(tabId, `(async () => { ${POINT_HELPER} ${finderJs} })()`, false, deadline && timeLeft(deadline), check)
   if (!pt) throw new Error('没找到目标元素（可能不可见或文字不匹配）')
   if (pt.offscreen) throw new Error(`目标元素在视口外（(${Math.round(pt.x)}, ${Math.round(pt.y)}) 超出 ${pt.vw}×${pt.vh}），请先滚动页面或容器`)
   return pt

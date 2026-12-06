@@ -51,7 +51,7 @@ export function boot() {
   chrome.alarms.create('dsh-keepalive', { periodInMinutes: 1 })
   chrome.alarms.onAlarm.addListener((a) => {
     if (a.name !== 'dsh-keepalive') return
-    detachIdle().catch((e) => log('detachIdle 失败:', String(e && e.message || e)))   // 空闲超过 60 秒的标签页断开调试
+    detachIdle().catch((e) => log('detachIdle 失败:', String(e && e.message || e)))   // 空闲超过 5 分钟的标签页断开调试
     if (!S.port) connect()
     else post({ id: 'ka-' + Date.now(), ok: true, keepalive: true })
   })
@@ -79,6 +79,7 @@ export function boot() {
   chrome.tabs.onRemoved.addListener((tabId) => {
     S.recentTabs.delete(tabId)
     S.tabUrl.delete(tabId)
+    S.frameGeneration.delete(tabId)
     for (const sess of S.SESSIONS.values()) sess.tabs.delete(tabId)
     if (S.activeDownload?.tabId === tabId) S.activeDownload.interrupt()
     clearPending(tabId)

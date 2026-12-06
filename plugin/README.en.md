@@ -2,7 +2,7 @@
 
 Lets DSH work in the Chrome you already use: real clicks and typing, a cursor you can see on the page, and your own logins.
 
-- Ships 15 native `browser_*` tools: read pages (cross-site iframes included), click (left / right / middle, double-click), type, batch form fill, downloads (including files that only exist after a click), network-idle waits, console / network inspection, network mocks and redacted HAR export, `browser_handoff` when a login, captcha, 2FA or payment step needs you, and `browser_record` to save the session as an animated GIF.
+- Ships 16 native `browser_*` tools: read pages (cross-site iframes & `mode="page"`), single-hop fast click/input/drag, multi-step `browser_batch`, default `observe="diff"` auto-diffs, batch form fill, downloads (including files that only exist after a click), in-page & network waits, console / network inspection, network mocks and redacted HAR export, `browser_handoff` when a login, captcha, 2FA or payment step needs you, and `browser_record` to save the session as an animated GIF.
 - Screenshots can number the clickable elements in view (`marks`), and actions work inside cross-site iframes; several browsers and profiles can be connected at once.
 - It won't touch a page you mark as protected without asking: the list starts empty, and once you add a domain in the popup, a confirmation window (deny by default, 15-minute grants) appears before it reads or acts there.
 - Pages it opens go into a separate window, so your own window gets no new tabs and keeps focus.

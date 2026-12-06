@@ -10,10 +10,12 @@ import { CURSOR_FAVICON } from './tabui.js'
 import { controlledCount, isExtUrl, log, updateBadge } from './util.js'
 
 function restorePrefs() {
-  S.prefsReady = chrome.storage.local.get(['paused', 'pauseReason', 'showCursor', 'ownWindow']).then((v) => {
+  S.prefsReady = chrome.storage.local.get(['paused', 'pauseReason', 'showCursor', 'cursorPace', 'lastCursorPace', 'ownWindow']).then((v) => {
     S.paused = !!(v && v.paused)
     S.pauseReason = S.paused ? v.pauseReason || null : null
-    S.showCursor = !(v && v.showCursor === false)
+    S.cursorPace = ['fast', 'smooth', 'off'].includes(v?.cursorPace) ? v.cursorPace : v?.showCursor === false ? 'off' : 'fast'
+    S.lastCursorPace = S.cursorPace === 'off' ? (v?.lastCursorPace === 'smooth' ? 'smooth' : 'fast') : S.cursorPace
+    S.showCursor = S.cursorPace !== 'off'
     S.ownWindow = !(v && v.ownWindow === false)
     updateBadge()
   }).catch(() => {})
@@ -118,7 +120,7 @@ async function buildState() {
     host: S.hostInfo,
     idleMs: DETACH_IDLE_MS,
     attachedCount: controlledCount(),
-    showCursor: S.showCursor,
+    showCursor: S.showCursor, cursorPace: S.cursorPace,
     ownWindow: S.ownWindow,
     protectedSites,
     activeTabHost,
@@ -133,6 +135,7 @@ async function buildState() {
 }
 
 async function releaseTab(tabId) {
+  S.releasing.add(Number(tabId))
   bumpControlEpoch(tabId)
   revokeTabGrants(tabId)   // 用户放开 = 解绑：受保护网站的放行跟着作废
   await getOps().detach({ tabId })
@@ -188,8 +191,25 @@ async function setPaused(on, where) {
 }
 
 async function setShowCursor(on, where) {
-  S.showCursor = !!on
-  await chrome.storage.local.set({ showCursor: S.showCursor })
+  return queueCursorPace(() => on ? S.lastCursorPace : 'off', where)
+}
+
+async function setCursorPace(pace, where) {
+  if (!['off', 'fast', 'smooth'].includes(pace)) throw new Error('Invalid cursorPace')
+  return queueCursorPace(() => pace, where)
+}
+
+function queueCursorPace(select, where) {
+  const run = () => saveCursorPace(select(), where)
+  const job = S.cursorPrefsWrite.then(run, run)
+  S.cursorPrefsWrite = job.catch(() => {})
+  return job
+}
+
+async function saveCursorPace(pace, where) {
+  const prefs = { cursorPace: pace, showCursor: pace !== 'off', lastCursorPace: pace === 'off' ? S.lastCursorPace : pace }
+  await chrome.storage.local.set(prefs)
+  Object.assign(S, prefs)
   log(`${S.showCursor ? '打开' : '关掉'}了页内光标（${where}）`)
   if (!S.showCursor) {
     for (const id of [...S.cursorReady]) {
@@ -277,7 +297,8 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
         await setPaused(!!msg.on, '弹窗')
         return buildState()
       case 'cursor':
-        await setShowCursor(!!msg.on, '弹窗')
+        if (msg.cursorPace !== undefined) await setCursorPace(msg.cursorPace, '弹窗')
+        else await setShowCursor(!!msg.on, '弹窗')
         return buildState()
       case 'window':
         await setOwnWindow(!!msg.on, '弹窗')
@@ -310,5 +331,5 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
 
 export {
   restorePrefs, buildState, releaseTab, diagnostics, releaseAllTabs, setPaused, setShowCursor,
-  setOwnWindow, setProfileLabel, handleRuntimeMessage,
+  setOwnWindow, setCursorPace, setProfileLabel, handleRuntimeMessage,
 }

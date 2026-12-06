@@ -1,6 +1,6 @@
 import path from 'node:path'
-import { call, callInfo, setSessionHostGetter } from './transport.js'
-import { parseTabRef, resolveHost } from './hosts.js'
+import { call, callInfo, resolveEndpoint, setClosedTabHandler, setSessionHostGetter } from './transport.js'
+import { parseTabRef } from './hosts.js'
 import { t } from './locale.js'
 
 /**
@@ -52,6 +52,7 @@ export function bindCallHost(hostId) {
 }
 
 setSessionHostGetter(getSessionHost)
+setClosedTabHandler((id, hostId) => forgetTab(id, hostId, true))
 
 export function rememberTab(id, hostId = null) {
   const resolvedHost = hostId || callInfo.getStore()?.host || getSessionHost() || null
@@ -63,10 +64,10 @@ export function rememberTab(id, hostId = null) {
 }
 
 /** 标签页关掉了：谁正在用它，谁就忘掉它 */
-export function forgetTab(id, hostId = null) {
-  const targetHost = hostId || callInfo.getStore()?.host || null
+export function forgetTab(id, hostId = null, exactHost = false) {
+  const targetHost = hostId || (!exactHost && callInfo.getStore()?.host) || null
   for (const [key, entry] of currentTab) {
-    if (entry.value === Number(id) && (!targetHost || !entry.host || entry.host === targetHost)) {
+    if (entry.value === Number(id) && (exactHost ? entry.host === targetHost : !targetHost || !entry.host || entry.host === targetHost)) {
       currentTab.delete(key)
     }
   }
@@ -74,15 +75,15 @@ export function forgetTab(id, hostId = null) {
 }
 
 export async function resolveTab(tab, userTab) {
+  const batch = callInfo.getStore()?.batch
+  if (batch && tab === undefined) return batch.tabId
   if (tab !== undefined && tab !== null && tab !== '') {
     const parsed = parseTabRef(tab)
     const isActive = String(parsed.tab) === 'active'
     const id = isActive ? null : Number(parsed.tab)
     if (!isActive && !Number.isInteger(id)) throw new Error(t('err.badTab', { tab }))
 
-    const resolved = parsed.host
-      ? resolveHost({ profile: parsed.host })
-      : resolveHost({ sessionHost: getSessionHost() })
+    const resolved = resolveEndpoint(parsed.host)
     const hostId = resolved.id || null
     if (hostId) {
       bindCallHost(hostId)
@@ -104,12 +105,8 @@ export async function resolveTab(tab, userTab) {
     const id = entry.value
     const hostId = entry.host || getSessionHost() || null
     if (hostId) bindCallHost(hostId)
-    const exists = (await call('tabs', {}, 60000, false, hostId ? { host: hostId } : {})).some((tb) => tb.id === id)
-    if (currentTab.get(key) === entry) {
-      if (exists) rememberTab(id, hostId)
-      else currentTab.delete(key)
-    }
-    if (exists) return id
+    rememberTab(id, hostId)
+    return id
   }
   throw new Error(t('err.noTab'))
 }

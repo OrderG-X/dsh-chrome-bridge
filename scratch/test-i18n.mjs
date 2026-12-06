@@ -92,8 +92,8 @@ const cardCalls = sources.flatMap(([, src]) => [...src.matchAll(/present\('([a-z
 const cardKeys = new Set(cardCalls.map(([, key]) => 'card.' + key))
 used.delete('card.') // The title prefix is combined with each card key at runtime.
 for (const key of cardKeys) used.add(key)
-check('15 个工具都声明了对应的本地化卡片标题',
-  cardCalls.length === 15 && cardKeys.size === 15 && cardCalls.every(([, key, tool]) => key === tool))
+check('16 个工具都声明了对应的本地化卡片标题',
+  cardCalls.length === 16 && cardKeys.size === 16 && cardCalls.every(([, key, tool]) => key === tool))
 const unknown = [...used].filter((k) => !(k in DICTS.zh))
 check(`${sources.length} 个模块用到的键都在字典里`, unknown.length === 0, unknown.join(', '))
 const unusedKeys = zhKeys.filter((k) => !used.has(k))
@@ -109,7 +109,7 @@ const cjkErrors = sources.flatMap(([name, src]) => [...src.matchAll(/new Error\(
   .filter((tail) => CJK.test(tail))
 check('没有写死中文的 new Error', cjkErrors.length === 0, cjkErrors.slice(0, 5).join('\n    '))
 const descriptionCalls = sources.flatMap(([, src]) => src.match(/description: t\(/g) || []).length
-check('description 都从 t() 取（15 个工具 × 参数）', descriptionCalls >= 70, `实际 ${descriptionCalls} 处`)
+check('description 都从 t() 取（16 个工具 × 参数）', descriptionCalls >= 70, `实际 ${descriptionCalls} 处`)
 
 // t 是翻译函数，回调参数或局部变量再叫 t 会把它盖掉（PR #8 一度导致列标签页时报错）。
 const shadowT = sources.filter(([, src]) => /\bt\(\s*'/.test(src)).flatMap(([name, src]) => src.split('\n').map((line, i) => [i + 1, line])

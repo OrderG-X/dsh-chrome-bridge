@@ -235,16 +235,15 @@ export function resolveHost({ profile, host, sessionHost, dir } = {}) {
     return { dir: d, legacy: false, ...explicit }
   }
 
+  const hasExplicit = explicit !== undefined && explicit !== null && String(explicit).trim() !== ''
+  if (!hasExplicit && useEnv && process.env.DSH_BRIDGE_SOCK) return legacyEndpoint(d)
+
   const { hosts } = scanHosts({ dir: d })
 
   if (explicit !== undefined && explicit !== null && String(explicit).trim() !== '') {
     const found = matchHost(hosts, explicit)
     if (found) return { ...found, dir: d, legacy: false }
     throw new Error(t('err.hostNotFound', { profile: String(explicit).trim() }))
-  }
-
-  if (useEnv && process.env.DSH_BRIDGE_SOCK) {
-    return legacyEndpoint(d)
   }
 
   if (sessionHost) {

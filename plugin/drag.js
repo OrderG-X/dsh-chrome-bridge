@@ -47,7 +47,7 @@ const elementJs = (end) =>
         : 'null'
 
 const isElementEnd = (end) => hasRef(end) || !!end.selector || !!end.text
-const describe = (end) =>
+export const describeDragEnd = (end) =>
   end.label || (hasRef(end)
     ? `[${end.ref}]`
     : end.selector || (end.text ? tt('res.drag.quotedText', { text: end.text }) : `(${end.x}, ${end.y})`))
@@ -172,16 +172,16 @@ export async function drag(call, tabId, from, to, { steps = 12, cursor } = {}) {
     throw new Error(
       tt('err.dragNotFound', {
         end: plan.missing === 'from' ? tt('which.start') : tt('which.end'),
-        desc: describe(end),
+        desc: describeDragEnd(end),
       }) + (hasRef(end) ? tt('err.dragRefStale') : ''),
     )
   }
   if (plan.same) {
-    throw new Error(tt('err.dragSame', { from: describe(from), to: describe(to) }))
+    throw new Error(tt('err.dragSame', { from: describeDragEnd(from), to: describeDragEnd(to) }))
   }
   const { a, b } = plan
-  if (plan.aIn === false) throw new Error(tt('err.dragStartOffscreen', { from: describe(from) }))
-  if (!plan.bIn) throw new Error(tt('err.dragOffscreen', { to: describe(to) }))
+  if (plan.aIn === false) throw new Error(tt('err.dragStartOffscreen', { from: describeDragEnd(from) }))
+  if (!plan.bIn) throw new Error(tt('err.dragOffscreen', { to: describeDragEnd(to) }))
   if ((from.crossFrame && to.crossFrame) || ((plan.native || from.draggable) && (from.crossFrame || to.crossFrame))) {
     throw new Error(tt('err.dragCrossFrameUnsupported'))
   }
@@ -191,7 +191,7 @@ export async function drag(call, tabId, from, to, { steps = 12, cursor } = {}) {
     try { return Number(await fn(cursor)) || 0 } catch { return 0 }
   }
   // 光标先滑到起点亮名牌，到位了再按下
-  if (cursor) await sleep(Math.min(700, await cur((c) => c.move(a.x, a.y, { label: tt('res.drag.label', { from: describe(from), to: describe(to) }), ...epochArg }))) + 60)
+  if (cursor) await sleep(Math.min(700, await cur((c) => c.move(a.x, a.y, { label: tt('res.drag.label', { from: describeDragEnd(from), to: describeDragEnd(to) }), ...epochArg }))) + 60)
 
   if (plan.native) {
     let r
@@ -204,8 +204,8 @@ export async function drag(call, tabId, from, to, { steps = 12, cursor } = {}) {
     }
     if (r && r.error) throw new Error(tt('err.dragNoTarget'))
     return tt('res.drag.doneHtml5', {
-      from: describe(from),
-      to: describe(to),
+      from: describeDragEnd(from),
+      to: describeDragEnd(to),
       verdict: r && r.accepted ? tt('res.drag.accepted') : tt('res.drag.notAccepted'),
     })
   }
@@ -253,8 +253,8 @@ export async function drag(call, tabId, from, to, { steps = 12, cursor } = {}) {
     }
   }
   return tt('res.drag.doneCoords', {
-    from: describe(from),
-    to: describe(to),
+    from: describeDragEnd(from),
+    to: describeDragEnd(to),
     x1: Math.round(a.x),
     y1: Math.round(a.y),
     x2: Math.round(b.x),

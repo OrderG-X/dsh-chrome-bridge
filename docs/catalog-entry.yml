@@ -3,8 +3,8 @@
 url: https://github.com/OrderG-X/dsh-chrome-bridge/tree/main/plugin
 name: OrderG-X/dsh-chrome-bridge#plugin
 category: browser
-version: 2.0.3
+version: 2.1.0
 tarball: https://github.com/OrderG-X/dsh-chrome-bridge/releases/latest/download/dsh-chrome-bridge.tgz
 description:
-  en: "Drives your logged-in Chrome over native messaging + chrome.debugger, no listening port. 15 browser_* tools: real input, Set-of-Mark screenshots, cross-site iframes, GIF recording, mocks and redacted HAR, multi-profile, login / captcha / 2FA handoff. No new Chrome permissions."
-  zh: "操作你已经登录的 Chrome：走 native messaging 与 chrome.debugger，不开监听端口。15 个 browser_* 工具：真实点击输入、Set-of-Mark 截图、跨站 iframe、GIF 录屏、网络 Mock 与脱敏 HAR、多 Profile，以及登录 / 验证码 / 2FA 时交还用户；页内光标会出现在截图里，Alt+Shift+X 即停。未新增 Chrome 权限。"
+  en: "Drives your logged-in Chrome over native messaging + chrome.debugger, no listening port. 16 browser_* tools: single-hop fast actions, browser_batch, auto-diff observation, Set-of-Mark screenshots, cross-site iframes, GIF recording, mocks and redacted HAR, multi-profile, login / captcha / 2FA handoff. No new Chrome permissions."
+  zh: "操作你已经登录的 Chrome：走 native messaging 与 chrome.debugger，不开监听端口。16 个 browser_* 工具：单跳极速动作、browser_batch 批量执行、默认增量回看、Set-of-Mark 截图、跨站 iframe、GIF 录屏、网络 Mock 与脱敏 HAR、多 Profile，以及登录 / 验证码 / 2FA 时交还用户；页内光标支持极速 / 流畅 / 关闭三档，Alt+Shift+X 即停。未新增 Chrome 权限。"

@@ -2,6 +2,19 @@
 
 本文件汇总 `dsh-chrome-bridge` 历次正式发布记录，完整安装包与附件见 [GitHub Releases](https://github.com/OrderG-X/dsh-chrome-bridge/releases)。
 
+## [v2.1.0](https://github.com/OrderG-X/dsh-chrome-bridge/releases/tag/v2.1.0) — 极速架构与模型提效大升级：单跳动作、`browser_batch`、默认增量回看与三档光标（2026-12-06）
+
+- **大幅减少模型思考回合**：
+  - 新增第 16 个原生工具 **`browser_batch`**：单次调用连贯执行 1–12 步安全操作（`click`/`type`/`key`/`select`/`check`/`fill`/`hover`/`scroll`/`wait`/`nav`），仅在末尾观察一次页面；严格禁入 `eval`/`handoff`/`upload`/`download`/`dialog` 与 `javascript:`/`data:`，遇跳转（含同 URL 刷新）、弹窗、受保护站点、报错或人工接管立刻停步。
+  - **动作默认 `observe="diff"`**：`click`/`input`/`fill`/`nav`/`drag`/`dialog`/`tabs open`/`batch` 自动附带紧凑页面增量（无基线时返回首屏）；受保护站点、意外跨源跳转与阻塞弹窗严格 fail-closed 跳过且零确认弹窗、零内容泄漏。
+  - **工具提效增强**：`browser_click`/`browser_fill`/`browser_nav` 支持 `expect` 动作后条件等待；`browser_input` `type` 支持 `clear` 与 `submit`；`browser_read snapshot` 新增 `mode="page"` 混排标题正文与交互元素；去掉工具 schema 中的 `oneOf` 并大幅压缩 `browser_batch` schema 体积以兼容所有模型平台。
+- **底层扩展 SW 极速引擎（零新增 Chrome 权限，按 `version().caps` 协商并完全兼容旧版商店扩展）**：
+  - **单跳合成 `act`**：点击/输入/填表/滚动与统一回执（含 `docToken` 同 URL 刷新检测）合并为单次本地通信，免除多余 `probeState`/`locate` 来回。
+  - **消除隐性长等待**：`scroll` 滚轮回退从 1500ms 降至 ~60–85ms；`nav`/`open` 默认 `wait="dom"` 生命周期等待（支持二次跳转自动重绑 `loaderId`、开页失败自动清理空白页）；`waitCondition` 改用页内 `MutationObserver` 替代轮询；`dragGesture` 移入 SW 单跳执行；`snapshotScan` 在页内计算 diff 与分页（4000+ 节点无变化回包仅 ~300 字节）。
+  - **连接与视口优化**：冷启动 `ensure()` 7 个 CDP enable 并行下发；`DETACH_IDLE_MS` 延长至 5 分钟减少长思考反复重连；视口内未遮挡元素免滚（被吸顶栏挡住时自动居中重滚）；受保护站点子帧探测加 1 秒事件失效缓存并在动态 iframe 抖动时重检而非误报拒绝。
+- **页内光标三档速度（极速 / 流畅 / 关闭）**：弹窗升级为三档选择器（中/英/俄三语），默认「极速」保留可见光标与同步 `beginAgent` 且不再阻塞 `mousePressed`，完全兼容旧 `showCursor` 偏好与 DSH 设置页接口。
+- **安全与红队加固**：回执脱敏按长度降序并覆盖表单 `+` 与小写 `%xx` 编码；快照短数字框（`<4` 位）不再误替换网址与标题；点击「放开」后中止尚未发出的 `mouseReleased`/`keyUp` 且自动观察绝不重连调试器。
+
 ## [v2.0.3](https://github.com/OrderG-X/dsh-chrome-bridge/releases/tag/v2.0.3) — 修复页内光标消失与操作卡顿，强化人工接管、跨框与敏感字段保护（2026-12-05）
 
 - **页内光标 v6（不再自我隐身/消失）**：DSH 自身点击、输入、拖拽前自动同步 `beginAgent`，`.near` 避让 4 秒自动恢复；修复 `hide()` 淡出后重现与在途动效残留；升级自动替换已打开页面里的旧 v5 光标；隐藏/接管后再次输入或滚动自动恢复光标。

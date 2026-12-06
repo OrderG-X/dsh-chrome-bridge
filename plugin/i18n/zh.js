@@ -58,7 +58,7 @@ export default {
   'param.ref': '元素编号：browser_read(what=snapshot) 列出的 [N]。最稳，有编号就别再猜选择器',
 
   // ── browser_tabs ───────────────────────────────────────────────────────
-  'tool.tabs.desc': '列出 / 查找 / 打开 / 关闭 / 切换 Chrome 标签页。其它 browser_* 工具都要 tab 参数，先用它拿 id。用的是用户真实的 Chrome（登录状态都在），不会新开一个干净的浏览器。open 新开的页默认放进一个单独的「DSH 干活窗口」，在后台、不抢用户焦点，用户正在看的页面不受影响。',
+  'tool.tabs.desc': '列出 / 查找 / 打开 / 关闭 / 切换 Chrome 标签页。其它 browser_* 工具都要 tab 参数，先用它拿 id。用的是用户真实的 Chrome（登录状态都在），不会新开一个干净的浏览器。open 新开的页默认放进一个单独的「DSH 干活窗口」，在后台、不抢用户焦点，用户正在看的页面不受影响。 可直接利用动作回执里的页面变化，无需重复拍快照。已知多步操作用 browser_batch。',
   'tool.tabs.action': 'list 全部；find 按关键词过滤标题/URL；open 新开（默认进单独的干活窗口）；close 关掉；activate 切到前台（会把那个窗口带到用户眼前，没被要求就别用）；profiles 列出所有已连接的 Chrome Profile/浏览器',
   'tool.tabs.query': 'action=find 时的关键词（匹配标题或 URL）',
   'tool.tabs.url': 'action=open 时要打开的网址',
@@ -72,7 +72,7 @@ export default {
   'tool.read.limit': "snapshot 每页最多多少行，默认 300。其他读法最多多少字符，默认 6000。",
 
   // ── browser_click ──────────────────────────────────────────────────────
-  'tool.click.desc': '在页面里点击。最稳的是 ref（browser_read what=snapshot 给的编号）；其次 selector 或 text（按文字找元素），都不行再退回坐标 x/y。发的是真实鼠标事件（能触发新窗口、弹窗、焦点），不是 JS 假点击。点击时用户屏幕上会出现一个小光标。',
+  'tool.click.desc': '在页面里点击。最稳的是 ref（browser_read what=snapshot 给的编号）；其次 selector 或 text（按文字找元素），都不行再退回坐标 x/y。发的是真实鼠标事件（能触发新窗口、弹窗、焦点），不是 JS 假点击。点击时用户屏幕上会出现一个小光标。 可直接利用动作回执里的页面变化，无需重复拍快照。已知多步操作用 browser_batch。',
   'tool.click.selector': 'CSS 选择器',
   'tool.click.text': '按可见文字找元素并点击（比 selector 更耐改版）',
   'tool.click.x': '视口坐标 X（配合 y）',
@@ -80,7 +80,7 @@ export default {
   'tool.click.count': '点击次数，默认 1（2 = 双击）',
 
   // ── browser_input ──────────────────────────────────────────────────────
-  'tool.input.desc': '往页面里输入：type 打字（可先用 selector 聚焦）、key 按键（含组合键如 meta+a）、select 选下拉项、upload 塞文件、focus 聚焦、hover 悬停、scroll 滚动（可指定容器）、fill 替换文本、check 设勾选状态。',
+  'tool.input.desc': '往页面里输入：type 打字（可先用 selector 聚焦）、key 按键（含组合键如 meta+a）、select 选下拉项、upload 塞文件、focus 聚焦、hover 悬停、scroll 滚动（可指定容器）、fill 替换文本、check 设勾选状态。 可直接利用动作回执里的页面变化，无需重复拍快照。已知多步操作用 browser_batch。',
   'tool.input.action': '要做的输入动作',
   'tool.input.text': "type 或 fill 要输入的文字。",
   'tool.input.ref': '%ref；可代替 selector',
@@ -94,7 +94,7 @@ export default {
   'tool.input.y': 'action=hover 且不用 selector 时的视口 Y 坐标',
 
   // ── browser_nav ────────────────────────────────────────────────────────
-  'tool.nav.desc': '跳到某个网址（action=go，默认），或者 back 后退、forward 前进、reload 刷新。都会等页面加载完。',
+  'tool.nav.desc': "跳到某个网址（action=go，默认），或者后退、前进、刷新。go 默认等文档可操作。 可直接利用动作回执里的页面变化，无需重复拍快照。已知多步操作用 browser_batch。",
   'tool.nav.action': 'go 跳到 url（默认）；back / forward / reload 不用给 url',
   'tool.nav.url': 'action=go 时的目标网址',
 
@@ -118,12 +118,12 @@ export default {
   'tool.wait.timeoutMs': '超时毫秒，默认 15000，最多 %max',
 
   // ── browser_dialog ─────────────────────────────────────────────────────
-  'tool.dialog.desc': '处理 alert / confirm / prompt 弹窗。弹窗会把页面里后续所有操作卡死，所以 browser_read(what=info) 报有弹窗时先调它。',
+  'tool.dialog.desc': '处理 alert / confirm / prompt 弹窗。弹窗会把页面里后续所有操作卡死，所以 browser_read(what=info) 报有弹窗时先调它。 可直接利用动作回执里的页面变化，无需重复拍快照。已知多步操作用 browser_batch。',
   'tool.dialog.action': 'accept 确定，dismiss 取消',
   'tool.dialog.text': 'prompt 弹窗要填的内容',
 
   // ── browser_drag ───────────────────────────────────────────────────────
-  'tool.drag.desc': '把一个东西拖到另一个地方：排序列表、看板卡片、滑块、画布等。起点和终点各用 ref（snapshot 编号）、selector、text（可见文字）或 x/y 坐标给一个；放置区（「拖到这里」那种框）一般没编号，用 toText 按文字找最省事。带 draggable 的 HTML5 拖放和靠鼠标拖的组件都能处理，拖完截图或读页面确认一下结果。',
+  'tool.drag.desc': '把一个东西拖到另一个地方：排序列表、看板卡片、滑块、画布等。起点和终点各用 ref（snapshot 编号）、selector、text（可见文字）或 x/y 坐标给一个；放置区（「拖到这里」那种框）一般没编号，用 toText 按文字找最省事。带 draggable 的 HTML5 拖放和靠鼠标拖的组件都能处理。 可直接利用动作回执里的页面变化，无需重复拍快照。已知多步操作用 browser_batch。',
   'tool.drag.fromRef': '起点：%ref',
   'tool.drag.fromSelector': '起点：CSS 选择器',
   'tool.drag.fromText': '起点：按可见文字找元素',
@@ -362,7 +362,7 @@ export default {
   'tool.read.query': "snapshot 按文字、角色或值筛选，忽略大小写。",
   'tool.read.cursor': "snapshot 从此偏移量继续，默认 0。",
   'tool.input.checked': "check 要设置的勾选状态。",
-  'tool.fill.desc': "按 snapshot 编号批量填写、选下拉项或设勾选状态。遇到失败立即停止。可在全部填写成功后点击指定提交按钮。",
+  'tool.fill.desc': "按 snapshot 编号批量填写、选下拉项或设勾选状态。遇到失败立即停止。可在全部填写成功后点击指定提交按钮。 可直接利用动作回执里的页面变化，无需重复拍快照。已知多步操作用 browser_batch。",
   'tool.fill.fields': "1–30 项，按顺序处理。fill（默认）和 select 传 value，check 传 checked。",
   'tool.fill.submitRef': "仅在所有字段成功后点击此编号。",
   'tool.screenshot.quality': "JPEG 质量 1–100，默认 75。",
@@ -463,4 +463,31 @@ export default {
   'res.shot.marksUnavailable': '\n编号图例（图内未标注）：%legend%more',
   'res.shot.marksMore': '…（还有 %count 个）',
   'res.shot.marksEmpty': '视口内没有可标注的元素',
+  'card.batch': "批量浏览器操作",
+  'param.observe': "动作后观察页面。diff 默认返回变化，缺少基线时返回视口。viewport 只看视口，page 同时显示正文和编号，none 关闭观察。",
+  'param.expect': "可选的动作后条件。指定 selector、text、url 中的一项。gone 等它消失。",
+  'param.navWait': "导航等待阶段。dom 默认等文档可操作，load 等整页，idle 等网络空闲，none 不等待。",
+  'tool.input.clear': "type 前清空目标输入。",
+  'tool.input.submit': "type 完成后按回车。",
+  'tool.read.mode': "snapshot 默认只列交互元素。page 把简短正文和可操作编号按阅读顺序交错列出。",
+  'tool.batch.desc': "在同一标签页顺序执行 1–12 个已知步骤。遇到错误、弹窗或默认设置下的导航立即停止。整批只在末尾观察一次。",
+  'tool.batch.steps': "支持 click、type、key、select、check、fill、hover、scroll、wait、nav。参数与各单步工具相同。",
+  'tool.batch.stopOnNav': "页面导航后停止，默认为 true。",
+  'err.batchCount': "批量操作需要 1 到 12 个步骤。",
+  'err.batchOptions': "批量操作的 stopOnNav 或 observe 无效。",
+  'err.batchStep': "步骤动作或参数无效。",
+  'err.batchControl': "无法确认当前页面的控制状态。",
+  'err.expect': "expect 需要一个有效的 selector、text 或 url 条件。",
+  'err.navWait': "wait 必须是 dom、load、idle 或 none。",
+  'res.hint.steps': "%n 步",
+  'res.batch.completed': "已完成前 %count 步。",
+  'res.batch.stopped': "停在第 %step 步（%reason）。",
+  'res.batch.dialog': "页面出现弹窗",
+  'res.batch.navigated': "页面已导航",
+  'res.batch.unverified': "无法确认页面状态",
+  'res.action.unchanged': "页面元素无变化。",
+  'res.action.expectMet': "目标条件已满足。",
+  'res.action.expectUnmet': "目标条件未满足。",
+  'res.action.refHint': " 相近元素现为 [%candidate]。",
+  'res.batch.protected': "页面属于受保护站点",
 }

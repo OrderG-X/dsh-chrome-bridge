@@ -323,7 +323,7 @@
     appear();
     const dx = px - from.x, dy = py - from.y;
     const dist = Math.hypot(dx, dy);
-    if (dist < 2 || reduce()) return 0;
+    if (dist < 2 || opts.duration === 0 || reduce()) return 0;
     const duration = Math.round(opts.duration != null ? opts.duration : Math.min(260, 110 + dist * 0.18));
     if (opts.straight) {                // 拖拽：匀速直线，跟真实的拖动步子对齐
       glide = cur.animate([{ transform: at(from.x, from.y) }, { transform: at(px, py) }], { duration, easing: 'linear' });

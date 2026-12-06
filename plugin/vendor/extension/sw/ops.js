@@ -8,12 +8,17 @@ import {
 } from './chooser.js'
 import {
   agentInput, agentInputKinds, bumpControlEpoch, clickPoint, cursorDo, cursorFx, cursorMove, injectCursor,
-  makeClickGuard, markCursor, mountHandoff, pressKey, RELEASED_MSG, settle, unmountHandoff,
+  makeClickGuard, moveForAction, markCursor, mountHandoff, pressKey, RELEASED_MSG, settle, unmountHandoff,
 } from './cursor.js'
 import { areAllFramesAllowed, ensureUrlAllowed, hasProtectedSites, isUrlAllowed, loadProtectedSites } from './confirm.js'
+import { waitCondition } from './conditions.js'
+import { snapshotScan } from './snapshot.js'
+import { act, dragGesture } from './actions.js'
+import { waitPhase, watchLifecycle } from './lifecycle.js'
+import { hashUrl, originOf, pageAccess, receiptOf, receiptState } from './page-access.js'
 import { clickAndDownload } from './download.js'
-import { isSensitiveField } from './frames.js'
-import { buildState, diagnostics, releaseAllTabs, setOwnWindow, setPaused, setShowCursor } from './popup-api.js'
+import { isSensitiveField, sensitiveValue } from './frames.js'
+import { buildState, diagnostics, releaseAllTabs, setOwnWindow, setPaused, setShowCursor, setCursorPace } from './popup-api.js'
 import { CHOOSER_TTL_MS, PAUSED_MSG, S } from './state.js'
 import { labels, unmarkTab } from './tabui.js'
 import { checkPath, isExtUrl, sleep, timeLeft, updateBadge, within } from './util.js'
@@ -51,7 +56,60 @@ async function protectedFilter(items, checkCurrentTab = true) {
   return (x) => tabOk.get(x.tabId) === true && itemAllowed(x)
 }
 
+/** 为直调 CLI/旧插件动作补齐动态受保护 iframe 核验守卫，与 act() 共用同一防护语义 */
+function resolveFrameGuards(tabId, dl, check, pressCheck, verifyFrames, verifyFramesOnly, expectedNavGen) {
+  const id = Number(tabId)
+  const navCheck = Number.isInteger(expectedNavGen)
+    ? () => {
+      if ((S.mainNavGeneration.get(id) || 0) !== expectedNavGen) {
+        throw new Error('BATCH_NAVIGATED 页面在步骤之间已变化或刷新，已停止后续步骤')
+      }
+      if (typeof check === 'function') check()
+    }
+    : check
+  const guard = makeClickGuard(tabId, dl, navCheck)
+  if (verifyFrames && verifyFramesOnly && pressCheck) {
+    return { guard, pGuard: makeClickGuard(tabId, dl, pressCheck), verifyFrames, verifyFramesOnly }
+  }
+  let frameGen = -1
+  let verifiedListEpoch = -1
+  const forbid = () => { throw new Error('USER_DENIED_SENSITIVE') }
+  const defaultVerifyFramesOnly = async () => {
+    if (!hasProtectedSites()) return
+    for (let tries = 0; tries < 3; tries++) {
+      const targetGen = S.frameGeneration.get(id)
+      const listEpoch = S.protectedListEpoch
+      if (frameGen === targetGen && verifiedListEpoch === listEpoch) return
+      if (!await areAllFramesAllowed(id, false, true)) forbid()
+      if (S.frameGeneration.get(id) === targetGen && S.protectedListEpoch === listEpoch) {
+        frameGen = targetGen
+        verifiedListEpoch = listEpoch
+        return
+      }
+    }
+    forbid()
+  }
+  const defaultVerifyFrames = async () => {
+    guard()
+    await defaultVerifyFramesOnly()
+    guard()
+  }
+  const defaultPGuard = makeClickGuard(tabId, dl, () => {
+    guard()
+    const url = S.tabUrl.get(id)
+    if (isExtUrl(url) || (hasProtectedSites() && url && !isUrlAllowed(id, url))) forbid()
+    if (hasProtectedSites() && (frameGen !== S.frameGeneration.get(id) || verifiedListEpoch !== S.protectedListEpoch)) forbid()
+  })
+  return {
+    guard,
+    pGuard: pressCheck ? makeClickGuard(tabId, dl, pressCheck) : defaultPGuard,
+    verifyFrames: verifyFrames || defaultVerifyFrames,
+    verifyFramesOnly: verifyFramesOnly || defaultVerifyFramesOnly,
+  }
+}
+
 const OPS = {
+  act, dragGesture, waitCondition, snapshotScan,
   async diagnostics() {
     const state = await buildState()
     const { version, connected, paused, pauseReason, disconnectReason, attachedCount, showCursor, ownWindow, sessions } = state
@@ -94,20 +152,75 @@ const OPS = {
     }
   },
 
-  async networkIdle({ tabId, idleMs = 500, timeoutMs = 15000, urlFilter, since }) {
+  async networkIdle({ tabId, idleMs = 500, timeoutMs = 15000, urlFilter, since, receipt = false, controlEpoch, noReattach = false, expectedUrl, expectedUrlHash, expectedDocToken, expectedNavGen: reqNavGen }) {
     const at = Date.now()
+    const deadline = at + timeoutMs
+    const rawId = Number(tabId)
+    const batchBound = expectedDocToken != null || expectedUrl != null || expectedUrlHash != null || Number.isInteger(reqNavGen)
+    if (noReattach && (S.paused || S.releasing.has(rawId) || !S.attached.has(rawId))) throw new Error(RELEASED_MSG)
     const id = await within(ensure(tabId), timeoutMs, '等待网络超时')
+    const epoch = Number.isInteger(controlEpoch) ? controlEpoch : (S.controlEpoch.get(id) || 0), globalEpoch = S.releaseAllEpoch
+    let expectedNavGen = Number.isInteger(reqNavGen) ? reqNavGen : undefined
+    const guard = () => {
+      if (S.paused || !S.attached.has(id) || S.releasing.has(id) ||
+          (S.controlEpoch.get(id) || 0) !== epoch || S.releaseAllEpoch !== globalEpoch) {
+        throw new Error('等待网络时浏览器控制中止')
+      }
+      if (expectedNavGen !== undefined && (S.mainNavGeneration.get(id) || 0) !== expectedNavGen) {
+        throw new Error('BATCH_NAVIGATED 页面在步骤之间已变化或刷新，已停止后续步骤')
+      }
+    }
+    guard()
+    const needBefore = receipt || batchBound
+    if (batchBound && expectedNavGen === undefined) expectedNavGen = S.mainNavGeneration.get(id) || 0
+    const before = needBefore && await receiptState(id, deadline, guard)
+    if (batchBound) {
+      if (!before || before.reason || before.docToken == null ||
+          (S.mainNavGeneration.get(id) || 0) !== expectedNavGen ||
+          (expectedUrl && before.url !== expectedUrl) ||
+          (expectedUrlHash && hashUrl(before.url) !== expectedUrlHash) ||
+          (expectedDocToken != null && before.docToken !== expectedDocToken)) {
+        throw new Error('BATCH_NAVIGATED 页面在步骤之间已变化或刷新，已停止后续步骤')
+      }
+    }
+    const finalize = async (out) => {
+      if (before) {
+        const after = await receiptState(id, Math.max(Date.now() + 500, deadline), guard, [], originOf(before.url), before.url)
+        guard()
+        if (batchBound && (after.reason === 'origin_changed' || after.docToken == null ||
+            (expectedUrl && after.url !== expectedUrl) ||
+            (expectedUrlHash && hashUrl(after.url) !== expectedUrlHash) ||
+            (expectedDocToken != null && after.docToken !== expectedDocToken))) {
+          throw new Error('BATCH_NAVIGATED 页面在步骤之间已变化或刷新，已停止后续步骤')
+        }
+        if (receipt) out.receipt = receiptOf(id, before, after)
+      }
+      return out
+    }
     while (Date.now() - at < timeoutMs) {
-      if (S.paused || !S.attached.has(id)) throw new Error('等待网络时浏览器控制中止')
+      guard()
       const waitedMs = Date.now() - at
       if (urlFilter) {
         const hit = S.NET.find(r => r.tabId === id && r.at >= (since ?? at - 30000) && r.url.includes(urlFilter) && (!hasProtectedSites() || itemAllowed(r)))
-        if (hit) return { matched: true, url: hit.url, status: hit.status, method: hit.method, waitedMs }
+        if (hit) return finalize({ matched: true, url: hit.url, status: hit.status, method: hit.method, waitedMs })
       } else {
         const busy = [...S.netPending.values()].some(r => r.tabId === id && r.type !== 'WebSocket' && r.type !== 'EventSource')
-        if (!busy && Date.now() - Math.max(at, S.netChanged.get(id) || 0) >= idleMs) return { idle: true, waitedMs }
+        if (!busy && Date.now() - Math.max(at, S.netChanged.get(id) || 0) >= idleMs) {
+          return finalize({ idle: true, waitedMs })
+        }
       }
       await sleep(Math.min(100, timeoutMs - waitedMs))
+    }
+    guard()
+    if (batchBound && before) {
+      const after = await receiptState(id, Date.now() + 500, guard, [], originOf(before.url), before.url)
+      guard()
+      if (after.reason === 'origin_changed' || after.docToken == null ||
+          (expectedUrl && after.url !== expectedUrl) ||
+          (expectedUrlHash && hashUrl(after.url) !== expectedUrlHash) ||
+          (expectedDocToken != null && after.docToken !== expectedDocToken)) {
+        throw new Error('BATCH_NAVIGATED 页面在步骤之间已变化或刷新，已停止后续步骤')
+      }
     }
     throw new Error('等待网络超时')
   },
@@ -162,7 +275,8 @@ const OPS = {
   },
 
   async version() {
-    return { version: chrome.runtime.getManifest().version, id: chrome.runtime.id }
+    return { version: chrome.runtime.getManifest().version, id: chrome.runtime.id,
+      caps: { actV1: true, navLifecycle: true, fastScroll: true, inPageWait: true, swDrag: true, snapshotV2: true, cursorPace: true } }
   },
 
   /**
@@ -170,12 +284,13 @@ const OPS = {
    * 只开放「更安全」的方向：这条通道 DSH 里的模型也摸得到（cb / socket），
    * 所以「恢复控制」不给 —— 那一下只能用户在 Chrome 的扩展面板里点。
    */
-  async panel({ action = 'state', on } = {}) {
+  async panel({ action = 'state', on, cursorPace } = {}) {
     if (action === 'pause') {
       if (!on) throw new Error('恢复控制只能在 Chrome 工具栏的 DSH Bridge 面板里打开')
       await setPaused(true, 'panel')
     } else if (action === 'cursor') {
-      await setShowCursor(!!on, 'DSH 设置页')
+      if (cursorPace !== undefined) await setCursorPace(cursorPace, 'DSH 设置页')
+      else await setShowCursor(!!on, 'DSH 设置页')
     } else if (action === 'window') {
       await setOwnWindow(!!on, 'DSH 设置页')
     } else if (action === 'releaseAll') {
@@ -185,7 +300,7 @@ const OPS = {
     }
     const st = await buildState()
     return {
-      version: st.version, id: chrome.runtime.id, paused: st.paused, showCursor: st.showCursor,
+      version: st.version, id: chrome.runtime.id, paused: st.paused, showCursor: st.showCursor, cursorPace: st.cursorPace,
       ownWindow: st.ownWindow, attachedCount: st.attachedCount, pauseReason: st.pauseReason, handoff: st.handoff,
       protectedCount: Array.isArray(st.protectedSites) ? st.protectedSites.length : 0,
       sessions: st.sessions.filter((x) => x.tabs.some((t) => t.attached)).length,
@@ -247,20 +362,28 @@ const OPS = {
 
   /** 第二个参数只给扩展内部用（dispatch 只传 args）：空闲自动断开传 reason 'idle'，受保护网站的放行就不跟着作废 */
   async detach({ tabId }, { reason = 'detached' } = {}) {
-    if (reason !== 'idle') bumpControlEpoch(tabId)
-    if (S.activeDownload?.tabId === Number(tabId)) {
-      S.activeDownload.interrupt()
-      await S.activeDownload.cleaned
+    const id = Number(tabId)
+    if (reason !== 'idle') {
+      S.releasing.add(id)
+      bumpControlEpoch(id)
     }
-    S.ensureInflight.delete(Number(tabId))
-    clearPending(Number(tabId))
-    S.dialogs.delete(Number(tabId))
-    failLoadWaiter(Number(tabId), '等页面加载时被松手了')   // 自己 detach 不会触发 onDetach，这里补上
-    try { await chrome.debugger.detach({ tabId: Number(tabId) }) } catch {}
-    forgetAttached(Number(tabId), reason === 'idle' ? 'idle' : 'detached')
-    S.lastUsed.delete(Number(tabId))
-    await unmarkTab(tabId)
-    return { tabId: Number(tabId), attached: false }
+    try {
+      if (S.activeDownload?.tabId === id) {
+        S.activeDownload.interrupt()
+        await S.activeDownload.cleaned
+      }
+      S.ensureInflight.delete(id)
+      clearPending(id)
+      S.dialogs.delete(id)
+      failLoadWaiter(id, '等页面加载时被松手了')   // 自己 detach 不会触发 onDetach，这里补上
+      try { await chrome.debugger.detach({ tabId: id }) } catch {}
+      forgetAttached(id, reason === 'idle' ? 'idle' : 'detached')
+      S.lastUsed.delete(id)
+      await unmarkTab(tabId)
+      return { tabId: id, attached: false }
+    } finally {
+      S.releasing.delete(id)
+    }
   },
 
   async activate({ tabId }) {
@@ -270,17 +393,105 @@ const OPS = {
     return { tabId: Number(tabId), windowId: t.windowId }
   },
 
-  async open({ url, active = false }) {
+  async open({ url, active = false, wait = 'none', timeoutMs = 30000, receipt = false }) {
+    const phase = waitPhase(wait)
+    const deadline = Date.now() + timeoutMs
     // 相对地址会被 tabs.create 按扩展自己的地址补全（example.com → chrome-extension://…/example.com），只收完整网址
     if (url) { try { new URL(url) } catch { throw new Error(`要给完整网址（带 https://）：${url}`) } }
     // 默认开进 DSH 自己的窗口（后台，不抢焦点）；用户关了「单独窗口」就在当前窗口后台开页。
     // 两种都不顶掉用户正在看的标签页。active=true（cb open --front）是有意要它跳到眼前，照旧开在当前窗口
-    if (S.ownWindow && !active) {
-      const t = await openInAgentWindow(url)
-      return { tabId: t.id, url: t.pendingUrl || t.url || url || '', window: 'agent' }
+    const own = S.ownWindow && !active
+    const waited = !!url && phase !== 'none'
+    const dest = waited ? 'about:blank' : url
+    const t = own ? await openInAgentWindow(dest) : await chrome.tabs.create({ url: dest, active: !!active })
+    const out = own ? { tabId: t.id, url: t.pendingUrl || t.url || url || '', window: 'agent' } : { tabId: t.id, url: t.url }
+    if (waited) {
+      const startEpoch = S.controlEpoch.get(t.id) || 0, startReleaseAll = S.releaseAllEpoch
+      try {
+        Object.assign(out, await OPS.nav({ tabId: t.id, url, wait: phase, timeoutMs: timeLeft(deadline) }), { window: own ? 'agent' : 'current' })
+      } catch (err) {
+        const isInterrupted = () => S.paused || S.releasing.has(t.id) || S.releaseAllEpoch !== startReleaseAll ||
+          (S.controlEpoch.get(t.id) || 0) !== startEpoch || /放开|松手|暂停|USER_ACTIVE/.test(String(err?.message || ''))
+        const live = (isInterrupted() || typeof chrome.tabs?.get !== 'function') ? null : await chrome.tabs.get(t.id).catch(() => null)
+        const liveUrl = typeof live?.url === 'string' ? live.url : ''
+        const livePending = typeof live?.pendingUrl === 'string' ? live.pendingUrl : ''
+        const pendingBelongsToUs = !livePending || livePending === 'about:blank' || livePending === url
+        const stillBlank = !isInterrupted() && live && pendingBelongsToUs && (liveUrl === 'about:blank' || liveUrl.startsWith('chrome-error://'))
+        if (stillBlank) await chrome.tabs.remove(t.id).catch(() => {})
+        throw err
+      }
     }
-    const t = await chrome.tabs.create({ url, active: !!active })
-    return { tabId: t.id, url: t.url }
+    const reqOrigin = originOf(url || '')
+    const checkOrigin = receipt || waited || Boolean(reqOrigin)
+    if (checkOrigin) {
+      const epoch = S.controlEpoch.get(t.id) || 0, globalEpoch = S.releaseAllEpoch
+      const guard = () => {
+        if (S.paused) throw new Error(PAUSED_MSG)
+        if (S.releasing.has(t.id) || (S.controlEpoch.get(t.id) || 0) !== epoch || globalEpoch !== S.releaseAllEpoch) throw new Error(RELEASED_MSG)
+      }
+      if (receipt) guard()
+      const hasTabsGet = typeof chrome.tabs?.get === 'function'
+      if (!hasTabsGet && receipt) {
+        out.receipt = {
+          beforeUrl: url || '', beforeTitle: '', url: out.url || url || '', title: '',
+          navigated: waited, originChanged: false, protectedSite: false, pendingDialog: null,
+          liveUpdate: null, unverified: true, controlEpoch: S.controlEpoch.get(t.id) || 0,
+          navGeneration: S.mainNavGeneration.get(t.id) || 0,
+        }
+        return out
+      }
+      const landed = hasTabsGet
+        ? await pageAccess(t.id, { frames: false })
+        : { url: t.pendingUrl || t.url || '', committedUrl: t.url || '', committedSameOrigin: false, title: '' }
+      const landedOrigin = originOf(landed.url)
+      const committedOrigin = originOf(landed.committedUrl || '')
+      const committedMismatch = Boolean(reqOrigin) && Boolean(committedOrigin) && committedOrigin !== reqOrigin
+      const notYetStarted = !waited && !landed.reason && (!landed.url || landed.url === 'about:blank') && !committedMismatch
+      const unexpectedCross = !notYetStarted && (landed.reason === 'protected' || (Boolean(reqOrigin) && (!landedOrigin || reqOrigin !== landedOrigin)))
+      let after = notYetStarted
+        ? { url: url || '', committedUrl: '', committedSameOrigin: false, title: '', live: [], secrets: [] }
+        : unexpectedCross
+          ? { url: landedOrigin, committedUrl: landed.committedUrl || '', committedSameOrigin: Boolean(landed.committedSameOrigin), title: '', live: [], secrets: [], ...(landed.reason && { reason: landed.reason }) }
+          : committedMismatch
+            ? { url: landedOrigin || reqOrigin, committedUrl: landed.committedUrl, committedSameOrigin: false, title: '', live: [], secrets: [] }
+            : (receipt ? await receiptState(t.id, deadline, guard, [], reqOrigin || undefined, url || undefined) : landed)
+      if (receipt) guard()
+      const finalOrigin = originOf(after.url)
+      const finalCommittedOrigin = originOf(after.committedUrl || '')
+      const finalCommittedMismatch = Boolean(reqOrigin) && Boolean(finalCommittedOrigin) && finalCommittedOrigin !== reqOrigin
+      const finalCross = !notYetStarted && (unexpectedCross || after.reason === 'protected' || after.reason === 'origin_changed' ||
+        (Boolean(reqOrigin) && (!finalOrigin || reqOrigin !== finalOrigin)))
+      if (finalCross) {
+        after = { url: finalOrigin, committedUrl: after.committedUrl || '', committedSameOrigin: Boolean(after.committedSameOrigin), title: '', live: [], secrets: [], ...(after.reason && { reason: after.reason }) }
+      } else if (finalCommittedMismatch) {
+        after = { ...after, url: finalOrigin || reqOrigin, committedSameOrigin: false, title: '', live: [], secrets: [] }
+      }
+      if (receipt) {
+        const baseline = { url: url || '', title: '', live: [] }
+        out.receipt = receiptOf(t.id, baseline, after, undefined, [], !finalCross && !finalCommittedMismatch)
+        if (finalCross || finalCommittedMismatch) {
+          out.receipt.url = finalCross ? finalOrigin : (finalOrigin || reqOrigin)
+          out.receipt.title = ''
+          out.receipt.liveUpdate = null
+          if (finalCross) out.receipt.originChanged = true
+          if (out.receipt.pendingDialog) {
+            out.receipt.pendingDialog = (!after.committedSameOrigin || finalCommittedMismatch)
+              ? null : { ...out.receipt.pendingDialog, message: '' }
+          }
+        }
+        if (out.receipt.protectedSite && hasProtectedSites() && !isUrlAllowed(t.id, baseline.url)) {
+          try { out.receipt.beforeUrl = new URL(baseline.url).origin } catch { out.receipt.beforeUrl = '' }
+        }
+        out.url = out.receipt.url
+        out.title = out.receipt.title
+        if (out.receipt.protectedSite) out.protectedSite = true
+      } else if (finalCross || finalCommittedMismatch) {
+        out.url = finalCross ? finalOrigin : (finalOrigin || reqOrigin)
+        out.title = ''
+        if (after.reason === 'protected') out.protectedSite = true
+      }
+    }
+    return out
   },
 
   async close({ tabId }) {
@@ -288,31 +499,46 @@ const OPS = {
     return { closed: Number(tabId) }
   },
 
-  async eval({ tabId, expression, userGesture = false, timeoutMs, controlEpoch, requireControl = false }) {
+  async eval({ tabId, expression, userGesture = false, timeoutMs, controlEpoch, requireControl = false, noReattach = false }) {
     const id = Number(tabId)
     const startEpoch = S.controlEpoch.get(id) || 0
     const dl = timeoutMs != null ? Date.now() + timeoutMs : undefined
-    const check = (Number.isInteger(controlEpoch) || requireControl)
+    const check = (Number.isInteger(controlEpoch) || requireControl || noReattach)
       ? makeClickGuard(tabId, dl, () => {
+        if (noReattach && !S.attached.has(id)) throw new Error(RELEASED_MSG)
         if (Number.isInteger(controlEpoch) && (S.controlEpoch.get(id) || 0) !== controlEpoch) throw new Error(RELEASED_MSG)
         if (requireControl && (S.controlEpoch.get(id) || 0) !== startEpoch) throw new Error(RELEASED_MSG)
       })
       : undefined
     if (check) check()
     const value = await evaluate(tabId, expression, userGesture === true, timeoutMs, check)
-    if (requireControl && check) check()
-    return { value, controlEpoch: startEpoch }
+    if ((requireControl || noReattach) && check) check()
+    return { value, controlEpoch: startEpoch, navGeneration: S.mainNavGeneration.get(id) || 0 }
   },
 
-  async cdp({ tabId, method, params, timeoutMs, controlEpoch, releaseOnlyForAttachSeq }) {
+  async cdp({ tabId, method, params, timeoutMs, controlEpoch, noReattach = false, releaseOnlyForAttachSeq }) {
     const id = Number(tabId)
     if (Number.isInteger(releaseOnlyForAttachSeq) && method === 'Input.dispatchMouseEvent' && params?.type === 'mouseReleased') {
-      if (!S.attached.has(id) || S.attachSeq.get(id) !== releaseOnlyForAttachSeq) return { result: {}, skipped: true }
+      const startReleaseAll = S.releaseAllEpoch
+      const startEpoch = Number.isInteger(controlEpoch) ? controlEpoch : (S.controlEpoch.get(id) || 0)
+      const sessionOk = () => S.attached.has(id) && S.attachSeq.get(id) === releaseOnlyForAttachSeq &&
+        !S.releasing.has(id) && !S.paused && S.releaseAllEpoch === startReleaseAll &&
+        (S.controlEpoch.get(id) || 0) === startEpoch
+      if (!sessionOk()) return { result: {}, skipped: true }
+      const dl = timeoutMs != null ? Date.now() + timeoutMs : undefined
+      const fg = resolveFrameGuards(tabId, dl)
+      await (dl !== undefined ? within(fg.verifyFramesOnly(), timeLeft(dl), '检查受保护网站超时') : fg.verifyFramesOnly())
+      if (!sessionOk()) return { result: {}, skipped: true }
+      const url = S.tabUrl.get(id)
+      if (isExtUrl(url) || (hasProtectedSites() && url && !isUrlAllowed(id, url))) throw new Error('USER_DENIED_SENSITIVE')
       const r = await chrome.debugger.sendCommand({ tabId: id }, method, params || {})
-      return { result: r, attachSeq: S.attachSeq.get(id) || 0 }
+      return { result: r, attachSeq: S.attachSeq.get(id) || 0, controlEpoch: S.controlEpoch.get(id) || 0 }
     }
-    const check = Number.isInteger(controlEpoch)
-      ? () => { if ((S.controlEpoch.get(id) || 0) !== controlEpoch) throw new Error(RELEASED_MSG) }
+    const check = (Number.isInteger(controlEpoch) || noReattach)
+      ? () => {
+        if (noReattach && (S.paused || S.releasing.has(id) || !S.attached.has(id))) throw new Error(RELEASED_MSG)
+        if (Number.isInteger(controlEpoch) && (S.controlEpoch.get(id) || 0) !== controlEpoch) throw new Error(RELEASED_MSG)
+      }
       : undefined
     if (check) check()
     checkCdp(method, params)
@@ -340,62 +566,172 @@ const OPS = {
       }
     }
     const meta = {}
-    return { result: await send(tabId, method, params || {}, timeoutMs, check, meta), attachSeq: meta.attachSeq || 0 }
+    if (typeof method === 'string' && method.startsWith('Input.')) {
+      const fg = resolveFrameGuards(tabId, timeoutMs != null ? Date.now() + timeoutMs : undefined, check)
+      await fg.verifyFrames()
+      return { result: await send(tabId, method, params || {}, timeoutMs, fg.pGuard, meta), attachSeq: meta.attachSeq || 0, controlEpoch: S.controlEpoch.get(id) || 0 }
+    }
+    return { result: await send(tabId, method, params || {}, timeoutMs, check, meta), attachSeq: meta.attachSeq || 0, controlEpoch: S.controlEpoch.get(id) || 0 }
   },
 
-  async nav({ tabId, url, wait = true, timeoutMs = 30000 }) {
+  async historyNav({ tabId, action, controlEpoch, noReattach = false, timeoutMs = 20000 }) {
+    if (!['back', 'forward', 'reload'].includes(action)) throw new Error(`不支持的历史导航动作: ${action}`)
+    const id = Number(tabId), deadline = Date.now() + timeoutMs
+    const globalEpoch = S.releaseAllEpoch
+    if (S.paused) throw new Error(PAUSED_MSG)
+    if (S.releasing.has(id)) throw new Error(RELEASED_MSG)
+    if (Number.isInteger(controlEpoch) && (S.controlEpoch.get(id) || 0) !== controlEpoch) throw new Error(RELEASED_MSG)
+    if (noReattach && !S.attached.has(id)) throw new Error(RELEASED_MSG)
+    await within(ensure(id), timeLeft(deadline), '等待调试器超时')
+    const epoch = Number.isInteger(controlEpoch) ? controlEpoch : (S.controlEpoch.get(id) || 0)
+    const seq = S.attachSeq.get(id)
+    const guard = () => {
+      if (S.paused) throw new Error(PAUSED_MSG)
+      if (!S.attached.has(id) || S.attachSeq.get(id) !== seq || S.releasing.has(id) ||
+          (S.controlEpoch.get(id) || 0) !== epoch || S.releaseAllEpoch !== globalEpoch) {
+        throw new Error(RELEASED_MSG)
+      }
+    }
+    guard()
+    if (action === 'reload') {
+      await send(id, 'Page.reload', {}, timeLeft(deadline), guard)
+    } else {
+      const h = await send(id, 'Page.getNavigationHistory', {}, timeLeft(deadline), guard)
+      guard()
+      const i = h.currentIndex + (action === 'back' ? -1 : 1)
+      if (i < 0 || i >= (h.entries || []).length) {
+        throw new Error(action === 'back' ? 'NAV_HISTORY_FIRST 已经是历史第一页，不能再后退' : 'NAV_HISTORY_LAST 已经是历史最后一页，不能再前进')
+      }
+      const entry = h.entries[i]
+      if (entry && isExtUrl(entry.url)) throw new Error('扩展页面（chrome-extension://）不能被自动化操作')
+      await send(id, 'Page.navigateToHistoryEntry', { entryId: entry.id }, timeLeft(deadline), guard)
+    }
+    return { ok: true, action, controlEpoch: epoch }
+  },
+
+  async nav({ tabId, url, wait = 'load', timeoutMs = 30000, receipt = false }) {
+    const phase = waitPhase(wait)
     const deadline = Date.now() + timeoutMs
-    const id = await within(ensure(tabId), timeoutMs, '等待调试器超时')
-    const waitMs = timeLeft(deadline)
-    // 加载完 → loaded=true；超时 → loaded=false（照样返回，调用方提示「还没加载完」）；
-    // 标签页关了 / 调试器断了 → failLoadWaiter 直接让它失败
-    let entry
-    const loadedEvent = wait && new Promise(resolve => {
-      const entries = S.loadWaiters.get(id) || new Set()
-      entry = { finish(value) {
-        if (!entries.has(entry)) return
-        clearTimeout(entry.timer)
-        entries.delete(entry)
-        if (!entries.size) S.loadWaiters.delete(id)
-        resolve(value)
-      } }
-      entries.add(entry)
-      S.loadWaiters.set(id, entries)
-      entry.timer = setTimeout(() => entry.finish(false), waitMs)
-    })
+    const id = Number(tabId), epoch = S.controlEpoch.get(id) || 0, globalEpoch = S.releaseAllEpoch
+    const guard = () => {
+      if (S.paused) throw new Error(PAUSED_MSG)
+      if (S.releasing.has(id) || (S.controlEpoch.get(id) || 0) !== epoch || globalEpoch !== S.releaseAllEpoch) throw new Error(RELEASED_MSG)
+    }
+    await within(ensure(id), timeoutMs, '等待调试器超时')
+    guard()
+    const before = receipt && await receiptState(id, deadline, guard)
+    const watcher = phase !== 'none' && watchLifecycle(id, phase, deadline)
     let r, loaded = null
     try {
-      r = await send(id, 'Page.navigate', { url }, timeLeft(deadline))
+      r = await send(id, 'Page.navigate', { url }, timeLeft(deadline), guard)
       if (r.errorText) throw new Error(r.errorText)
-      // 同文档跳转（只改 #hash）：Page.navigate 照常回 frameId 但不带 loaderId，也不会再来 loadEventFired —— 别白等到超时
-      if (wait) loaded = r.frameId && !r.loaderId ? true : await loadedEvent
-      if (loaded instanceof Error) throw loaded
-    } finally { if (entry && S.loadWaiters.get(id)?.has(entry)) entry.finish(false) }
-    const t = await chrome.tabs.get(id).catch(() => null)
-    const finalUrl = (t && t.url) || url
-    // 跳转后（多半是被重定向）落到了没放行的受保护网站上：标题、路径都不给，只说到了哪个网站；
-    // 接下来读它、动它都会先弹窗问用户
-    if (hasProtectedSites() && (await loadProtectedSites(), !isUrlAllowed(id, finalUrl))) {
-      let origin = ''
-      try { origin = new URL(finalUrl).origin } catch {}
-      return { url: origin, title: '', frameId: r.frameId, waited: !!wait, loaded, protectedSite: true,
-        note: '跳到了受保护网站，标题和地址已隐藏；接下来在这个页面上读或操作都要用户先在弹窗里放行' }
+      if (watcher) {
+        watcher.bind(r)
+        if (r.frameId && !r.loaderId) {
+          if (phase !== 'idle') {
+            loaded = true
+          } else {
+            const idleStart = Date.now()
+            loaded = false
+            while (Date.now() < deadline) {
+              guard()
+              const busy = [...S.netPending.values()].some(n => n.tabId === id && !['EventSource', 'WebSocket'].includes(n.type))
+              if (!busy && Date.now() - Math.max(idleStart, S.netChanged.get(id) || 0) >= 500) {
+                loaded = true
+                break
+              }
+              await sleep(Math.min(25, Math.max(1, deadline - Date.now())))
+            }
+          }
+        } else {
+          loaded = await watcher.promise
+        }
+        if (loaded instanceof Error) throw loaded
+      }
+    } finally { if (watcher) watcher.finish(false) }
+    guard()
+    if (typeof chrome.tabs?.get !== 'function') {
+      const out = { url: url || '', title: '', frameId: r.frameId, waited: !!watcher, loaded }
+      if (receipt) {
+        out.receipt = {
+          beforeUrl: before?.url || '', beforeTitle: before?.title || '', url: url || '', title: '',
+          navigated: true, originChanged: false, protectedSite: false, pendingDialog: null,
+          liveUpdate: null, unverified: true, controlEpoch: S.controlEpoch.get(id) || 0,
+          navGeneration: S.mainNavGeneration.get(id) || 0,
+        }
+      }
+      return out
     }
-    return { url: finalUrl, title: t && t.title, frameId: r.frameId, waited: !!wait, loaded }
+    const landed = await pageAccess(id, { frames: false })
+    const reqOrigin = originOf(url)
+    const landedOrigin = originOf(landed.url)
+    const committedOrigin = originOf(landed.committedUrl || '')
+    const committedMismatch = Boolean(reqOrigin) && Boolean(committedOrigin) && committedOrigin !== reqOrigin
+    const unexpectedCross = landed.reason === 'protected' || (Boolean(reqOrigin) && (!landedOrigin || reqOrigin !== landedOrigin))
+    let after = unexpectedCross
+      ? { url: landedOrigin, committedUrl: landed.committedUrl || '', committedSameOrigin: Boolean(landed.committedSameOrigin), title: '', live: [], secrets: [], ...(landed.reason && { reason: landed.reason }) }
+      : committedMismatch
+        ? { url: landedOrigin || reqOrigin, committedUrl: landed.committedUrl, committedSameOrigin: false, title: '', live: [], secrets: [] }
+        : (receipt ? await receiptState(id, deadline, guard, [], reqOrigin || undefined, url || undefined) : landed)
+    guard()
+    const finalOrigin = originOf(after.url)
+    const finalCommittedOrigin = originOf(after.committedUrl || '')
+    const finalCommittedMismatch = Boolean(reqOrigin) && Boolean(finalCommittedOrigin) && finalCommittedOrigin !== reqOrigin
+    const finalCross = unexpectedCross || after.reason === 'protected' || after.reason === 'origin_changed' ||
+      (Boolean(reqOrigin) && (!finalOrigin || reqOrigin !== finalOrigin))
+    if (finalCross) {
+      after = { url: finalOrigin, committedUrl: after.committedUrl || '', committedSameOrigin: Boolean(after.committedSameOrigin), title: '', live: [], secrets: [], ...(after.reason && { reason: after.reason }) }
+    } else if (finalCommittedMismatch) {
+      after = { ...after, url: finalOrigin || reqOrigin, committedSameOrigin: false, title: '', live: [], secrets: [] }
+    }
+    const result = {
+      url: finalCross ? finalOrigin : finalCommittedMismatch ? (finalOrigin || reqOrigin) : (after.url || url),
+      title: finalCross || finalCommittedMismatch ? '' : after.title,
+      frameId: r.frameId, waited: !!watcher, loaded,
+    }
+    if (after.reason === 'protected') Object.assign(result, { url: after.url, protectedSite: true,
+      note: '跳到了受保护网站，标题和地址已隐藏；接下来在这个页面上读或操作都要用户先在弹窗里放行' })
+    if (receipt) {
+      const rct = receiptOf(id, before, after, undefined, [], !finalCross && !finalCommittedMismatch)
+      rct.navigated = true
+      rct.originChanged = finalCross || rct.protectedSite
+      if (finalCross || finalCommittedMismatch) {
+        rct.url = finalCross ? finalOrigin : (finalOrigin || reqOrigin)
+        rct.title = ''
+        rct.liveUpdate = null
+        if (rct.pendingDialog) {
+          rct.pendingDialog = (!after.committedSameOrigin || finalCommittedMismatch)
+            ? null : { ...rct.pendingDialog, message: '' }
+        }
+      }
+      result.receipt = rct
+      result.url = rct.url
+      result.title = rct.title
+    }
+    return result
   },
 
-  async click({ tabId, x, y, clickCount, button, chooser, noCursor, timeoutMs }) {
-    const dl = timeoutMs != null ? Date.now() + timeoutMs : undefined
-    const guard = makeClickGuard(tabId, dl)
+  async click({ tabId, x, y, clickCount, button, chooser, noCursor, timeoutMs, expectedNavGen, expectedDocToken, expectedUrl, expectedUrlHash }, { deadline, check, pressCheck, verifyFrames, verifyFramesOnly, beforePress, docBinding, expectedNavGen: optNavGen, releaseBinding, releaseNavGen } = {}) {
+    const dl = deadline ?? (timeoutMs != null ? Date.now() + timeoutMs : undefined)
+    const navGen = Number.isInteger(optNavGen) ? optNavGen : (Number.isInteger(expectedNavGen) ? expectedNavGen : undefined)
+    const fg = resolveFrameGuards(tabId, dl, check, pressCheck, verifyFrames, verifyFramesOnly, navGen)
+    const binding = docBinding || ((expectedDocToken != null || expectedUrl || expectedUrlHash)
+      ? { ...(expectedDocToken != null && { expectedDocToken }), ...(expectedUrl && { expectedUrl }), ...(expectedUrlHash && { expectedUrlHash }) }
+      : undefined)
+    const relGen = releaseNavGen ?? navGen ?? (S.mainNavGeneration.get(Number(tabId)) || 0)
     return clickPoint(tabId, x, y, {
-      deadline: dl, check: guard, clickCount, button, chooser,
+      deadline: dl, check: fg.guard, pressCheck: fg.pGuard, verifyFrames: fg.verifyFrames, verifyFramesOnly: fg.verifyFramesOnly, beforePress, docBinding: binding, expectedNavGen: navGen, releaseBinding, releaseNavGen: relGen, clickCount, button, chooser,
       cursor: noCursor ? null : { label: `${labels[S.UI_LANG].click} (${Math.round(x)}, ${Math.round(y)})` },
     })
   },
 
-  async clickEl({ tabId, selector, chooser, clickCount, button, noCursor, timeoutMs }, { deadline, check } = {}) {
+  async clickEl({ tabId, selector, chooser, clickCount, button, noCursor, timeoutMs, expectedNavGen }, { deadline, check, pressCheck, verifyFrames, verifyFramesOnly, beforePress: extraBeforePress, docBinding, expectedNavGen: optNavGen, releaseBinding, releaseNavGen } = {}) {
     const dl = deadline ?? (timeoutMs != null ? Date.now() + timeoutMs : undefined)
-    const guard = makeClickGuard(tabId, dl, check)
+    const navGen = Number.isInteger(optNavGen) ? optNavGen : (Number.isInteger(expectedNavGen) ? expectedNavGen : undefined)
+    const relGen = releaseNavGen ?? navGen ?? (S.mainNavGeneration.get(Number(tabId)) || 0)
+    const fg = resolveFrameGuards(tabId, dl, check, pressCheck, verifyFrames, verifyFramesOnly, navGen)
+    const guard = fg.guard, pGuard = fg.pGuard
+    verifyFrames = fg.verifyFrames; verifyFramesOnly = fg.verifyFramesOnly
     const pt = await pointOf(tabId, `
       const el = document.querySelector(${JSON.stringify(selector)});
       if (!el) return null;
@@ -406,18 +742,96 @@ const OPS = {
         if (inner) target = inner;
       }
       if (!__dsh_visible(target) && !target.getBoundingClientRect().width) return null;
-      return __dsh_point(target);
-    `, dl)
+      const res = await __dsh_point(target);
+      if (!res) return null;
+      const covHit = res.occluded && typeof document.elementFromPoint === 'function' ? document.elementFromPoint(res.x, res.y) : null;
+      const insideAnc = (node, anc) => {
+        while (node) {
+          if (anc && typeof anc.contains === 'function' && anc.contains(node)) return true;
+          if (node === anc) return true;
+          node = node.getRootNode ? node.getRootNode().host : null;
+        }
+        return false;
+      };
+      const isAncestor = covHit && (covHit === document.body || covHit === document.documentElement || insideAnc(target, covHit));
+      window.__dshClickElTarget = {
+        el: typeof WeakRef === 'function' ? new WeakRef(target) : target,
+        cover: covHit && !isAncestor ? (typeof WeakRef === 'function' ? new WeakRef(covHit) : covHit) : null,
+      };
+      return res;
+    `, dl, guard)
+    const beforePress = async () => {
+      if (extraBeforePress) await extraBeforePress()
+      const ok = await evaluate(tabId, `(() => {
+        const ref = window.__dshClickElTarget;
+        delete window.__dshClickElTarget;
+        if (!ref) return false;
+        const deref = (r) => (r && typeof r.deref === 'function' ? r.deref() : r);
+        const el = deref(ref.el);
+        const cov = deref(ref.cover);
+        if (!el || el.isConnected === false) return false;
+        const inside = (node, ancestor) => {
+          while (node) {
+            if (ancestor && typeof ancestor.contains === 'function' && ancestor.contains(node)) return true;
+            if (node === ancestor) return true;
+            node = node.getRootNode ? node.getRootNode().host : null;
+          }
+          return false;
+        };
+        if (typeof document.elementFromPoint === 'function') {
+          const px = ${Math.round(pt.x)}, py = ${Math.round(pt.y)};
+          const hit = document.elementFromPoint(px, py);
+          if (!hit) return false;
+          const visibleInClip = (node) => {
+            let anc = node.parentElement || (node.getRootNode && node.getRootNode().host) || null;
+            const clipRe = /hidden|clip|auto|scroll/;
+            while (anc && anc !== document.body && anc !== document.documentElement) {
+              const as = typeof getComputedStyle === 'function' ? getComputedStyle(anc) : null;
+              const cx = clipRe.test(as?.overflowX || as?.overflow || '');
+              const cy = clipRe.test(as?.overflowY || as?.overflow || '');
+              if ((cx || cy) && typeof anc.getBoundingClientRect === 'function') {
+                const ar = anc.getBoundingClientRect();
+                if (cx && (ar.width <= 0 || px < ar.left || px > ar.right)) return false;
+                if (cy && (ar.height <= 0 || py < ar.top || py > ar.bottom)) return false;
+              }
+              anc = anc.parentElement || (anc.getRootNode && anc.getRootNode().host) || null;
+            }
+            return true;
+          };
+          const clickableAnc = (node) => {
+            if (!node || node === document.body || node === document.documentElement) return false;
+            const tag = node.tagName;
+            if (tag === 'A' || tag === 'BUTTON' || tag === 'LABEL' || tag === 'SUMMARY') return true;
+            const role = typeof node.getAttribute === 'function' ? (node.getAttribute('role') || '') : '';
+            if (/^(button|link|tab|menuitem|option|checkbox|radio|switch)$/i.test(role)) return true;
+            if (typeof node.onclick === 'function' || (typeof node.getAttribute === 'function' && (node.getAttribute('onclick') || node.getAttribute('tabindex') != null))) return true;
+            const hs = typeof getComputedStyle === 'function' ? getComputedStyle(node) : null;
+            return hs?.cursor === 'pointer';
+          };
+          const ancestorOk = inside(el, hit) && clickableAnc(hit) && visibleInClip(el) &&
+            typeof getComputedStyle === 'function' && getComputedStyle(el)?.pointerEvents === 'none';
+          const onTarget = inside(hit, el) || ancestorOk;
+          const onSameCover = Boolean(cov) && cov !== document.body && cov !== document.documentElement && !inside(el, cov) && inside(hit, cov);
+          if (!onTarget && !onSameCover) return false;
+        }
+        return true;
+      })()`, false, dl && timeLeft(dl), guard)
+      if (!ok) throw new Error('目标元素在点击前已变化或被容器裁切遮挡，已中止点击')
+    }
     const hit = await clickPoint(tabId, pt.x, pt.y, {
-      deadline: dl, check: guard, clickCount, button, chooser,
+      deadline: dl, check: guard, pressCheck: pGuard, verifyFrames, verifyFramesOnly, beforePress, docBinding, expectedNavGen: navGen, releaseBinding, releaseNavGen: relGen, clickCount, button, chooser,
       cursor: noCursor ? null : { label: `${labels[S.UI_LANG].click} ${pt.text || pt.tag}` },
     })
     return { ...hit, target: pt, ...(pt.occluded && { occluded: pt.occluded }) }
   },
 
-  async clickText({ tabId, text, exact = true, index = 0, chooser, clickCount, button, noCursor, timeoutMs }) {
-    const dl = timeoutMs != null ? Date.now() + timeoutMs : undefined
-    const guard = makeClickGuard(tabId, dl)
+  async clickText({ tabId, text, exact = true, index = 0, chooser, clickCount, button, noCursor, timeoutMs, expectedNavGen }, { deadline, check, pressCheck, verifyFrames, verifyFramesOnly, beforePress: extraBeforePress, docBinding, expectedNavGen: optNavGen, releaseBinding, releaseNavGen } = {}) {
+    const dl = deadline ?? (timeoutMs != null ? Date.now() + timeoutMs : undefined)
+    const navGen = Number.isInteger(optNavGen) ? optNavGen : (Number.isInteger(expectedNavGen) ? expectedNavGen : undefined)
+    const relGen = releaseNavGen ?? navGen ?? (S.mainNavGeneration.get(Number(tabId)) || 0)
+    const fg = resolveFrameGuards(tabId, dl, check, pressCheck, verifyFrames, verifyFramesOnly, navGen)
+    const guard = fg.guard, pGuard = fg.pGuard
+    verifyFrames = fg.verifyFrames; verifyFramesOnly = fg.verifyFramesOnly
     const pt = await pointOf(tabId, `
       const want = __dsh_norm(${JSON.stringify(text)});
       const SEL = 'a,button,input,textarea,select,label,summary,[role=button],[role=link],[role=tab],[role=menuitem],[onclick],[contenteditable=true],li,td,th,h1,h2,h3,h4,span,div,p';
@@ -470,10 +884,19 @@ const OPS = {
         const pl = pr.left != null ? pr.left : pr.x, pt0 = pr.top != null ? pr.top : pr.y;
         const cov = __dsh_cover(el, cx, cy);
         const covHit = cov.occluded && typeof document.elementFromPoint === 'function' ? document.elementFromPoint(cx, cy) : null;
+        const insideAnc = (node, anc) => {
+          while (node) {
+            if (anc && typeof anc.contains === 'function' && anc.contains(node)) return true;
+            if (node === anc) return true;
+            node = node.getRootNode ? node.getRootNode().host : null;
+          }
+          return false;
+        };
+        const isAnc = covHit && (covHit === document.body || covHit === document.documentElement || insideAnc(el, covHit));
         window.__dshClickTextTarget = {
           el: typeof WeakRef === 'function' ? new WeakRef(el) : el,
           textNode: typeof WeakRef === 'function' ? new WeakRef(liveNode) : liveNode,
-          cover: covHit ? (typeof WeakRef === 'function' ? new WeakRef(covHit) : covHit) : null,
+          cover: covHit && !isAnc ? (typeof WeakRef === 'function' ? new WeakRef(covHit) : covHit) : null,
         };
         return { ...cov, x: cx, y: cy,
                  text: (el.innerText || '').trim().slice(0, 60), tag: el.tagName.toLowerCase(),
@@ -483,17 +906,27 @@ const OPS = {
       const ex = pr.left + pr.width / 2, ey = pr.top + pr.height / 2;
       const cov = __dsh_cover(el, ex, ey);
       const covHit = cov.occluded && typeof document.elementFromPoint === 'function' ? document.elementFromPoint(ex, ey) : null;
+      const insideAnc2 = (node, anc) => {
+        while (node) {
+          if (anc && typeof anc.contains === 'function' && anc.contains(node)) return true;
+          if (node === anc) return true;
+          node = node.getRootNode ? node.getRootNode().host : null;
+        }
+        return false;
+      };
+      const isAnc2 = covHit && (covHit === document.body || covHit === document.documentElement || insideAnc2(el, covHit));
       window.__dshClickTextTarget = {
         el: typeof WeakRef === 'function' ? new WeakRef(el) : el,
         textNode: null,
-        cover: covHit ? (typeof WeakRef === 'function' ? new WeakRef(covHit) : covHit) : null,
+        cover: covHit && !isAnc2 ? (typeof WeakRef === 'function' ? new WeakRef(covHit) : covHit) : null,
       };
       return { ...cov, x: ex, y: ey, tag: el.tagName.toLowerCase(),
                text: __dsh_norm(el.innerText || (['button', 'submit', 'reset'].includes(el.type) ? el.value : '') || el.getAttribute('aria-label') ||
                  el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || '').slice(0, 80) };
-    `, dl)
+    `, dl, guard)
     // mouseMoved 后、mousePressed 前始终核对坐标命中元素，防止遮挡消失或悬停重排后误点同行/邻行同名按钮
     const beforePress = async () => {
+      if (extraBeforePress) await extraBeforePress()
       const ok = await evaluate(tabId, `(() => {
         const ref = window.__dshClickTextTarget;
         delete window.__dshClickTextTarget;
@@ -512,8 +945,9 @@ const OPS = {
           return false;
         };
         const deref = (r) => (r && typeof r.deref === 'function' ? r.deref() : r);
-        const el = deref(ref && ref.el);
-        const cov = deref(ref && ref.cover);
+        if (!ref) return false;
+        const el = deref(ref.el);
+        const cov = deref(ref.cover);
         if (!el || el.isConnected === false) return false;
         if (!match(label(el))) return false;
         if (ref.textNode) {
@@ -524,10 +958,39 @@ const OPS = {
           }
         }
         if (typeof document.elementFromPoint === 'function') {
-          const hit = document.elementFromPoint(${Math.round(pt.x)}, ${Math.round(pt.y)});
+          const px = ${Math.round(pt.x)}, py = ${Math.round(pt.y)};
+          const hit = document.elementFromPoint(px, py);
           if (!hit) return false;
-          const onTarget = inside(hit, el) || inside(el, hit);
-          const onSameCover = Boolean(cov) && inside(hit, cov);
+          const visibleInClip = (node) => {
+            let anc = node.parentElement || (node.getRootNode && node.getRootNode().host) || null;
+            const clipRe = /hidden|clip|auto|scroll/;
+            while (anc && anc !== document.body && anc !== document.documentElement) {
+              const as = typeof getComputedStyle === 'function' ? getComputedStyle(anc) : null;
+              const cx = clipRe.test(as?.overflowX || as?.overflow || '');
+              const cy = clipRe.test(as?.overflowY || as?.overflow || '');
+              if ((cx || cy) && typeof anc.getBoundingClientRect === 'function') {
+                const ar = anc.getBoundingClientRect();
+                if (cx && (ar.width <= 0 || px < ar.left || px > ar.right)) return false;
+                if (cy && (ar.height <= 0 || py < ar.top || py > ar.bottom)) return false;
+              }
+              anc = anc.parentElement || (anc.getRootNode && anc.getRootNode().host) || null;
+            }
+            return true;
+          };
+          const clickableAnc = (node) => {
+            if (!node || node === document.body || node === document.documentElement) return false;
+            const tag = node.tagName;
+            if (tag === 'A' || tag === 'BUTTON' || tag === 'LABEL' || tag === 'SUMMARY') return true;
+            const role = typeof node.getAttribute === 'function' ? (node.getAttribute('role') || '') : '';
+            if (/^(button|link|tab|menuitem|option|checkbox|radio|switch)$/i.test(role)) return true;
+            if (typeof node.onclick === 'function' || (typeof node.getAttribute === 'function' && (node.getAttribute('onclick') || node.getAttribute('tabindex') != null))) return true;
+            const hs = typeof getComputedStyle === 'function' ? getComputedStyle(node) : null;
+            return hs?.cursor === 'pointer';
+          };
+          const ancestorOk = inside(el, hit) && clickableAnc(hit) && visibleInClip(el) &&
+            typeof getComputedStyle === 'function' && getComputedStyle(el)?.pointerEvents === 'none';
+          const onTarget = inside(hit, el) || ancestorOk;
+          const onSameCover = Boolean(cov) && cov !== document.body && cov !== document.documentElement && !inside(el, cov) && inside(hit, cov);
           if (!onTarget && !onSameCover) return false;
         }
         return true;
@@ -535,26 +998,45 @@ const OPS = {
       if (!ok) throw new Error('目标文字在点击前已变化，已中止点击')
     }
     const hit = await clickPoint(tabId, pt.x, pt.y, {
-      deadline: dl, check: guard, beforePress, clickCount, button, chooser,
+      deadline: dl, check: guard, pressCheck: pGuard, verifyFrames, verifyFramesOnly, beforePress, docBinding, expectedNavGen: navGen, releaseBinding, releaseNavGen: relGen, clickCount, button, chooser,
       cursor: noCursor ? null : { label: `${labels[S.UI_LANG].click} ${pt.text || pt.tag}` },
     })
     return { ...hit, target: pt, ...(pt.occluded && { occluded: pt.occluded }) }
   },
 
-  async type({ tabId, text, selector, noCursor, timeoutMs }) {
+  async type({ tabId, text, selector, clear = false, submit = false, chooser, noCursor, timeoutMs, expectedNavGen }, { deadline, check, pressCheck, verifyFrames, verifyFramesOnly, beforePress, docBinding, docGuardJs = '', expectedNavGen: optNavGen, releaseBinding, releaseNavGen, onSensitive } = {}) {
     const id = Number(tabId)
-    const dl = timeoutMs != null ? Date.now() + timeoutMs : undefined
-    const guard = makeClickGuard(tabId, dl)
+    const dl = deadline ?? (timeoutMs != null ? Date.now() + timeoutMs : undefined)
+    const navGen = Number.isInteger(optNavGen) ? optNavGen : (Number.isInteger(expectedNavGen) ? expectedNavGen : undefined)
+    const relGen = releaseNavGen ?? navGen ?? (S.mainNavGeneration.get(id) || 0)
+    const fg = resolveFrameGuards(tabId, dl, check, pressCheck, verifyFrames, verifyFramesOnly, navGen)
+    const guard = fg.guard, pGuard = fg.pGuard
+    verifyFrames = fg.verifyFrames; verifyFramesOnly = fg.verifyFramesOnly
+    const runBefore = async () => { if (beforePress) await beforePress(); await verifyFrames() }
     const budget = () => (dl !== undefined ? timeLeft(dl) : undefined)
     const cursorDeadline = () => (dl !== undefined ? dl : Date.now() + 1500)
-    if (selector) await getOps().clickEl({ tabId, selector, noCursor, timeoutMs }, { deadline: dl, check: guard })
+    if (selector) await getOps().clickEl({ tabId, selector, noCursor, timeoutMs, expectedNavGen: navGen }, { deadline: dl, check: guard, pressCheck: pGuard, verifyFrames, verifyFramesOnly, beforePress, docBinding, expectedNavGen: navGen, releaseBinding, releaseNavGen: relGen })
     guard()
     await (dl !== undefined ? within(ensure(tabId), budget(), '等待调试器超时') : ensure(tabId))
     guard()
     // 名牌写上在输什么。只有确认焦点落在普通（非密码）输入框里才亮原文：焦点在 shadow DOM / 同源 iframe 里
     // 就往里找真正的焦点元素；找不到（跨域 iframe、关闭的 shadow root……）或者是密码/验证码样式的框，一律打码
-    const sensitive = /^\d{4,}$/.test(text) || /(?:\d\s*){6}|(?:bearer\s+|sk[-_]|gh[pousr]_|eyJ|AKIA)[\w./+=-]{6,}/i.test(text) ||
-      (text.match(/[\w+/-]{24,}/g) || []).some(word => /[a-z]/i.test(word) && /\d/.test(word))
+    const sensitive = sensitiveValue(text)
+    if (onSensitive && text) {
+      const masked = sensitive || await evaluate(tabId, `(() => {
+        let el = document.activeElement;
+        while (el) {
+          const next = el.shadowRoot?.activeElement || el.contentDocument?.activeElement;
+          if (!next) break;
+          el = next;
+        }
+        if (!el || (!['INPUT', 'TEXTAREA'].includes(el.tagName) && !el.isContentEditable)) return true;
+        return (${isSensitiveField})(el, el.ownerDocument.defaultView.getComputedStyle(el), true)
+          || el.getAttribute('inputmode') === 'numeric';
+      })()`, false, budget(), guard).catch(() => true)
+      if (masked) onSensitive(text)
+      guard()
+    }
     const shown = sensitive ? 'null' : JSON.stringify(text.length > 24 ? text.slice(0, 24) + '…' : text)
     if (!noCursor && S.showCursor) {
       if (!S.cursorReady.has(id)) {
@@ -618,7 +1100,42 @@ const OPS = {
       }
     }
     guard()
-    await send(tabId, 'Input.insertText', { text }, budget(), guard)
+    if (clear) {
+      const cleared = await evaluate(tabId, `(() => {
+        ${docGuardJs}
+        let el = document.activeElement;
+        while (el) {
+          const next = el.shadowRoot?.activeElement || el.contentDocument?.activeElement;
+          if (!next) break;
+          el = next;
+        }
+        if (!el || el.disabled || el.readOnly) return { ok: false };
+        if (el.isContentEditable) {
+          const range = el.ownerDocument.createRange();
+          range.selectNodeContents(el);
+          const sel = el.ownerDocument.getSelection();
+          sel.removeAllRanges(); sel.addRange(range);
+        } else if (el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && /^(text|search|email|tel|password|url|number)$/.test(el.type))) el.select();
+        else return { ok: false };
+        return { ok: true };
+      })()`, false, budget(), guard)
+      if (cleared?.navigated) throw new Error('BATCH_NAVIGATED 页面在步骤之间已变化或刷新，已停止后续步骤')
+      if (!cleared?.ok) throw new Error('当前焦点不是可编辑输入框')
+      await runBefore()
+      await pressKey(tabId, 'Backspace', { deadline: dl, check: pGuard, verifyFramesOnly, docBinding, expectedNavGen: navGen, releaseBinding, releaseNavGen: relGen })
+    }
+    if (text.length) {
+      await runBefore()
+      await send(tabId, 'Input.insertText', { text }, budget(), pGuard, docBinding ? { docBinding } : undefined)
+    }
+    if (submit) {
+      const result = await withChooser(tabId, chooser, async () => {
+        await runBefore()
+        await pressKey(tabId, 'Enter', { deadline: dl, check: pGuard, verifyFramesOnly, docBinding, expectedNavGen: navGen, releaseBinding, releaseNavGen: relGen })
+        return { submitted: true }
+      })
+      return { typed: text.length, selector: selector || null, ...result }
+    }
     return { typed: text.length, selector: selector || null }
   },
 
@@ -648,19 +1165,28 @@ const OPS = {
     return { selector, name, value }
   },
 
-  async info({ tabId }) {
-    const t = await chrome.tabs.get(Number(tabId))
+  async info({ tabId, noReattach = false, controlEpoch }) {
+    const id = Number(tabId)
+    if (Number.isInteger(controlEpoch) && (S.paused || S.releasing.has(id) || (S.controlEpoch.get(id) || 0) !== controlEpoch)) {
+      throw new Error(RELEASED_MSG)
+    }
+    if (noReattach && (S.paused || S.releasing.has(id) || !S.attached.has(id))) {
+      throw new Error(RELEASED_MSG)
+    }
+    const t = await chrome.tabs.get(id)
     let viewport = null
     try {
-      await ensure(tabId)
-      const m = await send(tabId, 'Page.getLayoutMetrics')
-      const v = m.cssVisualViewport
-      viewport = { w: Math.round(v.clientWidth), h: Math.round(v.clientHeight), scrollY: Math.round(v.pageY) }
+      if (!noReattach) await ensure(tabId)
+      if (S.attached.has(id)) {
+        const m = await send(tabId, 'Page.getLayoutMetrics')
+        const v = m.cssVisualViewport
+        viewport = { w: Math.round(v.clientWidth), h: Math.round(v.clientHeight), scrollY: Math.round(v.pageY) }
+      }
     } catch {}
     return {
-      tabId: Number(tabId), url: t.url, title: t.title, status: t.status,
-      windowId: t.windowId, active: t.active, attached: S.attached.has(Number(tabId)),
-      viewport, pendingDialog: S.dialogs.get(Number(tabId)) || null,
+      tabId: id, url: t.url, title: t.title, status: t.status,
+      windowId: t.windowId, active: t.active, attached: S.attached.has(id),
+      viewport, pendingDialog: S.dialogs.get(id) || null,
     }
   },
 
@@ -685,36 +1211,122 @@ const OPS = {
 
   // ── 输入类 ───────────────────────────────────────────────────────────────
 
-  async hover({ tabId, x, y, selector, noCursor, timeoutMs }) {
-    const dl = timeoutMs != null ? Date.now() + timeoutMs : undefined
-    const guard = makeClickGuard(tabId, dl)
+  async hover({ tabId, x, y, selector, noCursor, timeoutMs, expectedNavGen }, { deadline, check, pressCheck, verifyFrames, verifyFramesOnly, beforePress, docBinding } = {}) {
+    const dl = deadline ?? (timeoutMs != null ? Date.now() + timeoutMs : undefined)
+    const fg = resolveFrameGuards(tabId, dl, check, pressCheck, verifyFrames, verifyFramesOnly, expectedNavGen)
+    const guard = fg.guard, pGuard = fg.pGuard
+    verifyFrames = fg.verifyFrames
     let px = Number(x) || 0, py = Number(y) || 0, target = null
     if (selector) {
-      const pt = await pointOf(tabId, `const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return null; return __dsh_point(el);`, dl)
+      const pt = await pointOf(tabId, `const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return null; return __dsh_point(el);`, dl, guard)
       px = pt.x; py = pt.y; target = pt
     }
     guard()
     if (!noCursor && S.showCursor) {
-      const d = await cursorMove(tabId, px, py, {
+      await moveForAction(tabId, px, py, {
+        check: guard,
         label: `${labels[S.UI_LANG].hover} ${target ? target.text || target.tag : `(${Math.round(px)}, ${Math.round(py)})`}`,
         deadline: dl,
         agentMs: 1500,
       })
-      if (d !== null) await (dl !== undefined ? within(settle(d), timeLeft(dl), '等待光标超时') : settle(d))
     }
-    guard()
-    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: Math.round(px), y: Math.round(py), buttons: 0 }, dl && timeLeft(dl), guard)
+    if (beforePress) await beforePress()
+    await verifyFrames()
+    pGuard()
+    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: Math.round(px), y: Math.round(py), buttons: 0 }, dl && timeLeft(dl), pGuard, docBinding ? { docBinding } : undefined)
     return { x: Math.round(px), y: Math.round(py), target }
   },
 
-  async scroll({ tabId, x = 200, y = 200, deltaY = 600, deltaX = 0, noCursor, timeoutMs }) {
+  async scroll({ tabId, x = 200, y = 200, deltaY = 600, deltaX = 0, noCursor, timeoutMs, expectedNavGen }, { deadline, check, pressCheck, verifyFrames, verifyFramesOnly, beforePress } = {}) {
     const id = Number(tabId)
-    const dl = timeoutMs != null ? Date.now() + timeoutMs : undefined
-    const guard = makeClickGuard(tabId, dl)
+    const dl = deadline ?? (timeoutMs != null ? Date.now() + timeoutMs : undefined)
+    const fg = resolveFrameGuards(tabId, dl, check, pressCheck, verifyFrames, verifyFramesOnly, expectedNavGen)
+    const guard = fg.guard, pGuard = fg.pGuard
+    verifyFrames = fg.verifyFrames
     const budget = () => (dl !== undefined ? timeLeft(dl) : undefined)
     const cursorDeadline = () => (dl !== undefined ? dl : Date.now() + 1500)
     guard()
-    const before = await evaluate(tabId, 'Math.round(window.scrollY)', false, budget())
+    const snapScrollJs = `(() => {
+      const list = [];
+      const wins = [];
+      let unobservable = false;
+      const trackAncestors = (start) => {
+        let cur = start;
+        while (cur && cur.nodeType === 1) {
+          if (cur.scrollHeight > cur.clientHeight + 1 || cur.scrollWidth > cur.clientWidth + 1) {
+            list.push([typeof WeakRef === 'function' ? new WeakRef(cur) : cur, cur.scrollLeft || 0, cur.scrollTop || 0]);
+          }
+          cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+        }
+      };
+      const hasComplexTransform = (node, view) => {
+        for (let n = node; n && n.nodeType === 1; n = n.assignedSlot || n.parentElement || (n.getRootNode && n.getRootNode().host)) {
+          const s = view && typeof view.getComputedStyle === 'function' ? view.getComputedStyle(n) : null;
+          if (!s) continue;
+          if ((s.perspective && s.perspective !== 'none') || (s.rotate && s.rotate !== 'none' && s.rotate !== '0deg')) return true;
+          if (s.scale && s.scale !== 'none') {
+            const parts = String(s.scale).trim().split(/\\s+/).map((v) => v.endsWith('%') ? parseFloat(v) / 100 : Number(v));
+            if (!parts.length || parts.some((n) => !Number.isFinite(n) || n <= 0) || (parts.length >= 3 && parts[2] !== 1)) return true;
+          }
+          if (s.transform && s.transform !== 'none') {
+            if (typeof view.DOMMatrixReadOnly === 'function') {
+              const m = new view.DOMMatrixReadOnly(s.transform);
+              if (!m.is2D || m.b || m.c || m.a <= 0 || m.d <= 0) return true;
+            } else {
+              const m = /^matrix\\(\\s*([+-]?[\\d.eE]+)\\s*,\\s*([+-]?[\\d.eE]+)\\s*,\\s*([+-]?[\\d.eE]+)\\s*,\\s*([+-]?[\\d.eE]+)\\s*,/.exec(s.transform);
+              if (!m || Number(m[2]) !== 0 || Number(m[3]) !== 0 || !(Number(m[1]) > 0) || !(Number(m[4]) > 0)) return true;
+            }
+          }
+        }
+        return false;
+      };
+      let doc = document, px = ${Math.round(x)}, py = ${Math.round(y)};
+      for (let depth = 0; depth < 6; depth++) {
+        const hit = typeof doc?.elementFromPoint === 'function' ? doc.elementFromPoint(px, py) : null;
+        if (!hit) break;
+        trackAncestors(hit);
+        if (hit.tagName !== 'IFRAME' && hit.tagName !== 'FRAME') break;
+        let childDoc = null, childWin = null;
+        try { childDoc = hit.contentDocument; childWin = hit.contentWindow; } catch {}
+        if (!childDoc || !childWin) { unobservable = true; break; }
+        wins.push([typeof WeakRef === 'function' ? new WeakRef(childWin) : childWin, childWin.scrollX || 0, childWin.scrollY || 0]);
+        if (childDoc.scrollingElement) trackAncestors(childDoc.scrollingElement);
+        const view = hit.ownerDocument?.defaultView || window;
+        if (hasComplexTransform(hit, view)) { unobservable = true; break; }
+        const r = hit.getBoundingClientRect ? hit.getBoundingClientRect() : null;
+        if (!r || r.width <= 0 || r.height <= 0) { unobservable = true; break; }
+        const st = typeof view.getComputedStyle === 'function' ? view.getComputedStyle(hit) : null;
+        const sx = hit.offsetWidth > 0 ? r.width / hit.offsetWidth : 1;
+        const sy = hit.offsetHeight > 0 ? r.height / hit.offsetHeight : 1;
+        if (!(sx > 0) || !(sy > 0)) { unobservable = true; break; }
+        const padL = parseFloat(st?.paddingLeft) || 0, padT = parseFloat(st?.paddingTop) || 0;
+        px = Math.round((px - (r.left || 0)) / sx - (hit.clientLeft || 0) - padL);
+        py = Math.round((py - (r.top || 0)) / sy - (hit.clientTop || 0) - padT);
+        doc = childDoc;
+      }
+      window.__dshScrollCheck = { list, wins, unobservable };
+      return { x: window.scrollX || 0, y: Math.round(window.scrollY || 0) };
+    })()`
+    const readScrollJs = `(() => {
+      const check = window.__dshScrollCheck || {};
+      let innerMoved = Boolean(check.unobservable);
+      if (!innerMoved) {
+        for (const item of check.list || []) {
+          const el = item[0] && typeof item[0].deref === 'function' ? item[0].deref() : item[0];
+          if (el && ((el.scrollLeft || 0) !== item[1] || (el.scrollTop || 0) !== item[2])) { innerMoved = true; break; }
+        }
+      }
+      if (!innerMoved) {
+        for (const item of check.wins || []) {
+          const w = item[0] && typeof item[0].deref === 'function' ? item[0].deref() : item[0];
+          if (w && ((w.scrollX || 0) !== item[1] || (w.scrollY || 0) !== item[2])) { innerMoved = true; break; }
+        }
+      }
+      return { scrollX: window.scrollX || 0, scrollY: Math.round(window.scrollY || 0), pageHeight: Math.round(document.documentElement.scrollHeight), innerMoved };
+    })()`
+    const before = await evaluate(tabId, snapScrollJs, false, budget(), guard)
+    const beforeX = Number(before?.x ?? before?.scrollX ?? 0) || 0
+    const beforeY = Number(before?.y ?? before?.scrollY ?? before) || 0
     guard()
     if (!noCursor && S.showCursor) {
       if (!S.cursorReady.has(id)) {
@@ -732,21 +1344,32 @@ const OPS = {
         if (S.cursorReady.has(id)) S.pageAgentUntil.set(id, Date.now() + 1500)
       }
     }
-    guard()
+    if (beforePress) await beforePress()
+    await verifyFrames()
+    pGuard()
     await sendNoReply(tabId, 'Input.dispatchMouseEvent', {
       type: 'mouseWheel', x: Math.round(x), y: Math.round(y),
       deltaX: Math.round(deltaX), deltaY: Math.round(deltaY),
-    }, 1500, guard)
+    }, 60, pGuard)
     guard()
-    let after = await evaluate(tabId, '({ scrollY: Math.round(window.scrollY), pageHeight: Math.round(document.documentElement.scrollHeight) })', false, budget(), guard)
+    let after = await evaluate(tabId, readScrollJs, false, budget(), guard)
     let via = 'wheel'
-    if (after.scrollY === before) {
+    const unchanged = (s) => !s?.innerMoved && (deltaX ? s?.scrollY === beforeY && s?.scrollX === beforeX : s?.scrollY === beforeY)
+    if (unchanged(after)) {
+      await sleep(25)
+      guard()
+      after = await evaluate(tabId, readScrollJs, false, budget(), guard)
+    }
+    if (unchanged(after)) {
       guard()
       // 后台/不可见标签页里 Chrome 不会为滚轮合成帧（实测 mouseWheel 事件发了但页面不动），
       // 退回 JS 滚动 —— 想要的效果是"页面滚下去"，不是"必须是合成事件"。
-      after = await evaluate(tabId, `(() => { window.scrollBy(0, ${Math.round(deltaY)}); return { scrollY: Math.round(window.scrollY), pageHeight: Math.round(document.documentElement.scrollHeight) } })()`, false, budget(), guard)
+      after = await evaluate(tabId, `(() => { delete window.__dshScrollCheck; window.scrollBy(${Math.round(deltaX)}, ${Math.round(deltaY)}); return { scrollY: Math.round(window.scrollY), pageHeight: Math.round(document.documentElement.scrollHeight) } })()`, false, budget(), guard)
       via = 'js'
+    } else {
+      await evaluate(tabId, 'delete window.__dshScrollCheck', false, budget(), guard).catch(() => {})
     }
+    delete after.innerMoved
     return { deltaY, via, ...after }
   },
 
@@ -837,16 +1460,51 @@ const OPS = {
   },
 
   /** 被 alert/confirm 挡住时用这个放行，否则页面会一直卡住 */
-  async dialog({ tabId, action, text }) {
+  async dialog({ tabId, action, text, receipt = false, controlEpoch }) {
+    const id = Number(tabId)
+    const epoch = Number.isInteger(controlEpoch) ? controlEpoch : (S.controlEpoch.get(id) || 0), globalEpoch = S.releaseAllEpoch
+    const startSeq = S.attached.has(id) ? S.attachSeq.get(id) : null
+    const guard = () => {
+      if (S.paused) throw new Error(PAUSED_MSG)
+      if (S.releasing.has(id) || (S.controlEpoch.get(id) || 0) !== epoch || globalEpoch !== S.releaseAllEpoch) throw new Error(RELEASED_MSG)
+      if (startSeq && (!S.attached.has(id) || S.attachSeq.get(id) !== startSeq)) throw new Error(RELEASED_MSG)
+    }
+    guard()
+    const beforeNavGen = S.mainNavGeneration.get(id) || 0
+    const before = receipt ? { ...(await pageAccess(id, { frames: false })), selfOrigin: '', navGeneration: beforeNavGen } : null
+    guard()
     const accept = action !== 'dismiss'
-    await send(tabId, 'Page.handleJavaScriptDialog', { accept, ...(text !== undefined ? { promptText: String(text) } : {}) })
-    S.dialogs.delete(Number(tabId))
-    return { action: accept ? 'accept' : 'dismiss' }
+    await send(tabId, 'Page.handleJavaScriptDialog', { accept, ...(text !== undefined ? { promptText: String(text) } : {}) }, undefined, guard)
+    S.dialogs.delete(id)
+    const out = { action: accept ? 'accept' : 'dismiss' }
+    if (receipt) {
+      if (S.paused || S.releasing.has(id) || !S.attached.has(id) ||
+          (startSeq && S.attachSeq.get(id) !== startSeq) ||
+          (S.controlEpoch.get(id) || 0) !== epoch || globalEpoch !== S.releaseAllEpoch) {
+        out.receipt = { beforeUrl: before?.url || '', beforeTitle: before?.title || '', url: before?.url || '', title: before?.title || '',
+          navigated: false, originChanged: false, protectedSite: false, pendingDialog: null, liveUpdate: null, unverified: true,
+          controlEpoch: S.controlEpoch.get(id) || 0 }
+      } else {
+        try {
+          const after = await receiptState(id, Date.now() + 1500, guard, [], before?.url ? originOf(before.url) : undefined, before?.url)
+          out.receipt = receiptOf(id, before || { url: '', title: '', live: [] }, after)
+        } catch {
+          out.receipt = { beforeUrl: before?.url || '', beforeTitle: before?.title || '', url: before?.url || '', title: before?.title || '',
+            navigated: false, originChanged: false, protectedSite: false, pendingDialog: null, liveUpdate: null, unverified: true,
+            controlEpoch: S.controlEpoch.get(id) || 0 }
+        }
+      }
+    }
+    return out
   },
 
-  async key({ tabId, key, times = 1, chooser, timeoutMs }) {
-    const dl = timeoutMs != null ? Date.now() + timeoutMs : undefined
-    const guard = makeClickGuard(tabId, dl)
+  async key({ tabId, key, times = 1, chooser, timeoutMs, expectedNavGen }, { deadline, check, pressCheck, verifyFrames, verifyFramesOnly, beforePress, docBinding, expectedNavGen: optNavGen, releaseBinding, releaseNavGen } = {}) {
+    const dl = deadline ?? (timeoutMs != null ? Date.now() + timeoutMs : undefined)
+    const navGen = Number.isInteger(optNavGen) ? optNavGen : (Number.isInteger(expectedNavGen) ? expectedNavGen : undefined)
+    const relGen = releaseNavGen ?? navGen ?? (S.mainNavGeneration.get(Number(tabId)) || 0)
+    const fg = resolveFrameGuards(tabId, dl, check, pressCheck, verifyFrames, verifyFramesOnly, navGen)
+    const guard = fg.guard, pGuard = fg.pGuard
+    verifyFrames = fg.verifyFrames; verifyFramesOnly = fg.verifyFramesOnly
     guard()
     await (dl !== undefined ? within(ensure(tabId), timeLeft(dl), '等待调试器超时') : ensure(tabId))
     guard()
@@ -854,8 +1512,12 @@ const OPS = {
     return withChooser(tabId, chooser, async () => {
       const out = []
       for (let i = 0; i < times; i++) {
-        guard()
-        out.push(await pressKey(tabId, key, { deadline: dl, check: guard }))
+        if (beforePress) await beforePress()
+        await verifyFrames()
+        pGuard()
+        const r = await pressKey(tabId, key, { deadline: dl, check: pGuard, verifyFramesOnly, docBinding, expectedNavGen: navGen, releaseBinding, releaseNavGen: relGen })
+        out.push(r)
+        if (r?.navigated) break
       }
       return { pressed: key, times, modifiers: out[0] && out[0].modifiers }
     })

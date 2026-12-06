@@ -34,6 +34,7 @@ npm --prefix plugin test          # 等价（在 plugin/ 里 npm test 也行）
 | `test-gif-record.mjs` | Set-of-Mark 截图、`browser_record` 与零依赖 GIF 编码 |
 | `test-multi-profile.mjs` | 多 Profile 宿主注册表、路由与 `cb --host` |
 | `test-confirm-welcome.mjs` | 受保护网站确认闸门（拒绝 / 超时 / 伪造）与首次安装欢迎页 |
+| `test-v21-speed.mjs` | v2.1.0 极速架构端到端回归：单跳 `act`、`browser_batch`、默认 `observe=diff`、生命周期、`MutationObserver` 等待、三档光标、安全围栏与旧扩展降级 |
 | `check-ext-version.mjs` | 扩展升版防呆：相对最近 `v*` 标签改过扩展源码，`manifest.json` 版本就必须升 |
 
 `check-ext-version.mjs` 的两条规矩：

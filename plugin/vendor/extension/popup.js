@@ -51,7 +51,8 @@ const I18N = {
     pause: '允许 DSH 控制浏览器',
     pauseHint: '关掉后，DSH 碰不了浏览器',
     cursor: '页面里显示 DSH 光标',
-    cursorHint: '只管显示，关掉也照常操作',
+    paceFast: '极速', paceSmooth: '流畅', paceOff: '关闭',
+    cursorHint: '流畅模式会等光标到位再点击',
     window: '新页开在单独窗口',
     windowHint: '关掉就开在你当前窗口的后台',
     files: '上传文件',
@@ -171,7 +172,7 @@ const I18N = {
       tabs: '列标签页', open: '开标签页', close: '关标签页', activate: '切标签页', text: '读文字', html: '读网页源码',
       attr: '读属性', info: '页面信息', eval: '运行脚本', click: '点击', clickEl: '点击', clickText: '点击',
       type: '打字', key: '按键', select: '选下拉', upload: '传文件', focus: '聚焦', hover: '悬停', scroll: '滚动',
-      nav: '跳转', shot: '截图', waitFor: '等元素', dialog: '处理弹窗', console: '看控制台', network: '看网络请求',
+      nav: '跳转', historyNav: '后退/前进', shot: '截图', waitFor: '等元素', dialog: '处理弹窗', console: '看控制台', network: '看网络请求',
       cursor: '光标', attach: '开始控制', detach: '放开', screencast: '录屏', userRelease: '你放开了',
       'cdp:Input.dispatchMouseEvent': '鼠标', 'cdp:Page.captureScreenshot': '截图', 'cdp:Page.reload': '刷新',
       'cdp:Page.navigateToHistoryEntry': '后退/前进', 'cdp:Network.getResponseBody': '看返回内容',
@@ -189,7 +190,8 @@ const I18N = {
     pause: 'Let DSH control the browser',
     pauseHint: 'Off: DSH can\'t touch the browser',
     cursor: 'Show the DSH cursor',
-    cursorHint: 'Off: just hidden; DSH keeps working',
+    paceFast: 'Fast', paceSmooth: 'Smooth', paceOff: 'Off',
+    cursorHint: 'Smooth waits for the cursor before clicking',
     window: 'New pages in a separate window',
     windowHint: 'Off: background tabs in your current window',
     files: 'File uploads',
@@ -309,7 +311,7 @@ const I18N = {
       tabs: 'List tabs', open: 'Open tab', close: 'Close tab', activate: 'Switch tab', text: 'Read text', html: 'Read HTML',
       attr: 'Read attribute', info: 'Page info', eval: 'Run script', click: 'Click', clickEl: 'Click', clickText: 'Click',
       type: 'Type', key: 'Key press', select: 'Select', upload: 'Upload', focus: 'Focus', hover: 'Hover', scroll: 'Scroll',
-      nav: 'Navigate', shot: 'Screenshot', waitFor: 'Wait for element', dialog: 'Handle dialog', console: 'Console', network: 'Network',
+      nav: 'Navigate', historyNav: 'Back/forward', shot: 'Screenshot', waitFor: 'Wait for element', dialog: 'Handle dialog', console: 'Console', network: 'Network',
       cursor: 'Cursor', attach: 'Take control', detach: 'Release', screencast: 'Record', userRelease: 'You released it',
       'cdp:Input.dispatchMouseEvent': 'Mouse', 'cdp:Page.captureScreenshot': 'Screenshot', 'cdp:Page.reload': 'Reload',
       'cdp:Page.navigateToHistoryEntry': 'Back/forward', 'cdp:Network.getResponseBody': 'Response body',
@@ -327,7 +329,8 @@ const I18N = {
     pause: 'Разрешить управлять браузером',
     pauseHint: 'Выкл.: DSH не может трогать браузер',
     cursor: 'Показывать курсор DSH',
-    cursorHint: 'Выкл.: курсор скрыт, работа идёт',
+    paceFast: 'Быстро', paceSmooth: 'Плавно', paceOff: 'Выкл.',
+    cursorHint: 'В плавном режиме щелчок следует за курсором',
     window: 'Новые страницы в отдельном окне',
     windowHint: 'Выкл.: фоновые вкладки в текущем окне',
     files: 'Загрузка файлов',
@@ -447,7 +450,7 @@ const I18N = {
       tabs: 'Список вкладок', open: 'Открыть вкладку', close: 'Закрыть вкладку', activate: 'Переключить вкладку', text: 'Текст', html: 'HTML',
       attr: 'Атрибут', info: 'Сведения', eval: 'Скрипт', click: 'Клик', clickEl: 'Клик', clickText: 'Клик',
       type: 'Ввод', key: 'Клавиша', select: 'Выбор', upload: 'Файл', focus: 'Фокус', hover: 'Наведение', scroll: 'Прокрутка',
-      nav: 'Переход', shot: 'Скриншот', waitFor: 'Ожидание элемента', dialog: 'Диалог', console: 'Консоль', network: 'Сеть',
+      nav: 'Переход', historyNav: 'Назад/вперёд', shot: 'Скриншот', waitFor: 'Ожидание элемента', dialog: 'Диалог', console: 'Консоль', network: 'Сеть',
       cursor: 'Курсор', attach: 'Начало управления', detach: 'Отпустить', screencast: 'Запись', userRelease: 'Вы отпустили',
       'cdp:Input.dispatchMouseEvent': 'Мышь', 'cdp:Page.captureScreenshot': 'Скриншот', 'cdp:Page.reload': 'Обновить',
       'cdp:Page.navigateToHistoryEntry': 'Назад/вперёд', 'cdp:Network.getResponseBody': 'Ответ сервера',
@@ -669,10 +672,9 @@ function renderStatus(st) {
 
 function renderSettings(st) {
   const pause = document.querySelector('input[data-act="pause"]')
-  const cursor = document.querySelector('input[data-act="cursor"]')
+  const cursor = document.querySelector('select[data-act="cursor"]')
   if (pause.checked !== !st.paused) pause.checked = !st.paused
-  const showCursor = st.showCursor !== false
-  if (cursor.checked !== showCursor) cursor.checked = showCursor
+  if (!cursor.disabled) cursor.value = st.cursorPace || (st.showCursor === false ? 'off' : 'fast')
   const win = document.querySelector('input[data-act="window"]')
   const ownWindow = st.ownWindow !== false
   if (win.checked !== ownWindow) win.checked = ownWindow
@@ -996,21 +998,25 @@ document.addEventListener('click', async (ev) => {
 /** 开关的「后台确认过的」状态：从上一次拿到的 state 里读；还没拿到过就当是点之前的样子 */
 const SWITCHES = {
   pause: { confirmed: (st) => !st.paused, msg: (on) => ({ on: !on }), ok: (on) => (on ? T('resumedToast') : T('pausedToast')) },
-  cursor: { confirmed: (st) => st.showCursor !== false, msg: (on) => ({ on }), ok: (on) => (on ? T('cursorOn') : T('cursorOff')) },
+  cursor: { confirmed: (st) => st.cursorPace || (st.showCursor === false ? 'off' : 'fast'), msg: (cursorPace) => ({ cursorPace }), ok: (pace) => (pace === 'off' ? T('cursorOff') : `${T('cursorOn')} · ${T(pace === 'smooth' ? 'paceSmooth' : 'paceFast')}`) },
   window: { confirmed: (st) => st.ownWindow !== false, msg: (on) => ({ on }), ok: (on) => (on ? T('windowOn') : T('windowOff')) },
 }
 
 document.addEventListener('change', async (ev) => {
-  const input = ev.target.closest('input[data-act]')
+  const input = ev.target.closest('input[data-act],select[data-act]')
   if (!input) return
   const act = input.dataset.act
   const sw = SWITCHES[act]
   if (!sw) return
-  const on = input.checked
+  const pace = act === 'cursor'
+  const on = pace ? input.value : input.checked
+  input.disabled = true
   const res = await ask(act, sw.msg(on))
+  input.disabled = false
   if (!res || res.error) {
     // 没改成：开关退回后台确认过的状态，不报成功；也不拿这个错误去画「扩展没响应」
-    input.checked = last ? sw.confirmed(last) : !on
+    if (pace) input.value = last ? sw.confirmed(last) : 'fast'
+    else input.checked = last ? sw.confirmed(last) : !on
     toast(T('settingFailed', { e: (res && res.error) || '?' }))
     return
   }

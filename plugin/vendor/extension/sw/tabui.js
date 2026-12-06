@@ -104,7 +104,7 @@ async function ensureGroup(tabId, sessionKey = 'cli') {
   const color = S.sessionColors.get(sessionKey)
   const id = Number(tabId)
   if (S.groupedTabs.has(id)) return
-  const tab = await chrome.tabs.get(id).catch(() => null)
+  const tab = typeof chrome.tabs?.get === 'function' ? await chrome.tabs.get(id).catch(() => null) : null
   if (!tab || tab.pinned) return
   const wid = tab.windowId
   const previous = S.groupQueues.get(wid) || Promise.resolve()
@@ -116,7 +116,7 @@ async function ensureGroup(tabId, sessionKey = 'cli') {
 }
 
 async function groupInWindow(id, wid, sessionKey, color) {
-  const tab = await chrome.tabs.get(id).catch(() => null)
+  const tab = typeof chrome.tabs?.get === 'function' ? await chrome.tabs.get(id).catch(() => null) : null
   if (!tab || tab.pinned || tab.windowId !== wid) return
   const key = wid + '/' + sessionKey
   if (tab.groupId >= 0) {
@@ -193,6 +193,13 @@ async function reconcileGroups() {
       catch { attachedIds.delete(id); continue }
       rememberAttached(id)
       S.lastUsed.set(id, Date.now())
+      await chrome.debugger.sendCommand?.({ tabId: id }, 'Page.getFrameTree', {}).then((res) => {
+        const f = res?.frameTree?.frame
+        if (f?.id) {
+          S.mainDocuments.set(id, { id: f.id, loaderId: f.loaderId })
+          if (typeof f.url === 'string' && f.url) S.tabUrl.set(id, f.url)
+        }
+      }).catch(() => {})
       await installInputListener(id)
     }
     updateBadge()

@@ -14,6 +14,7 @@ export function buildRead({ resolveTab, TAB }) {
       name: { type: 'string', description: t('tool.read.name') },
       limit: { type: 'integer', minimum: 1, description: t('tool.read.limit') },
       scope: { type: 'string', enum: ['all', 'viewport'], description: t('tool.read.scope') },
+      mode: { type: 'string', enum: ['interactive', 'page'], default: 'interactive', description: t('tool.read.mode') },
       diff: { type: 'boolean', description: t('tool.read.diff') },
       query: { type: 'string', description: t('tool.read.query') },
       cursor: { type: 'integer', minimum: 0, description: t('tool.read.cursor') },
@@ -28,6 +29,7 @@ export function buildRead({ resolveTab, TAB }) {
           const text = await snapshot(call, tabId, {
             selector: args.selector || undefined,
             scope: args.scope,
+            mode: args.mode,
             diff: args.diff,
             query: args.query,
             cursor: Math.max(0, Number(args.cursor) || 0),

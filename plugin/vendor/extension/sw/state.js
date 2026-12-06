@@ -12,11 +12,11 @@ const NET_MAX = 400
 
 const MAX_INBOX_BYTES = 64 * 1024 * 1024
 
-const TAKEOVER_OPS = new Set(['click', 'clickEl', 'clickText', 'type', 'key', 'select', 'hover', 'scroll', 'clickAndDownload'])
-const HANDOFF_LOCKED = new Set([...TAKEOVER_OPS, 'upload', 'focus', 'nav', 'eval', 'cdp', 'dialog'])
+const TAKEOVER_OPS = new Set(['click', 'clickEl', 'clickText', 'type', 'key', 'select', 'hover', 'scroll', 'clickAndDownload', 'act', 'dragGesture'])
+const HANDOFF_LOCKED = new Set([...TAKEOVER_OPS, 'upload', 'focus', 'nav', 'historyNav', 'eval', 'cdp', 'dialog'])
 
-const QUEUED = new Set([...TAKEOVER_OPS, 'focus', 'upload', 'nav', 'cursor'])
-const OPEN_TRACKED = new Set(['click', 'clickEl', 'clickText', 'key', 'nav'])
+const QUEUED = new Set([...TAKEOVER_OPS, 'focus', 'upload', 'nav', 'historyNav', 'cursor'])
+const OPEN_TRACKED = new Set(['click', 'clickEl', 'clickText', 'key', 'nav', 'act'])
 
 const PAUSE_ALLOWED = new Set(['version', 'reload', 'ping', 'logs', 'diagnostics', 'detach', 'panel'])
 const PAUSED_MSG = '用户在 DSH Bridge 弹窗里暂停了浏览器控制——请用户点开扩展图标、打开「允许 DSH 控制」后再试'
@@ -30,7 +30,7 @@ const QUIET_CDP = new Set(['Emulation.setFocusEmulationEnabled', 'Page.getNaviga
 
 const ACTIVITY_MAX = 80
 
-const DETACH_IDLE_MS = 60_000
+const DETACH_IDLE_MS = 300_000
 
 function freshState() {
   return {
@@ -79,6 +79,7 @@ function freshState() {
     postReleaseAt: new Map(),
     controlEpoch: new Map(),
     releaseAllEpoch: 0,
+    releasing: new Set(),
     attachSeq: new Map(),
     userTakeover: new Map(),
 
@@ -86,6 +87,12 @@ function freshState() {
     tabSessions: new Map(),
     /** 最近观测到的标签页主帧网址（供事件采集、Mock 与录屏同步核验来源） */
     tabUrl: new Map(),
+    frameGeneration: new Map(),
+    mainNavGeneration: new Map(),
+    mainDocuments: new Map(),
+    frameSnapshots: new Map(),
+    /** tabId → { origin, expiresAt, values: Set<string> }：短期保留最近敏感输入以覆盖提交后的自动快照 */
+    recentSecrets: new Map(),
 
     /** 宿主自报的状态（pid、socket 是否在听、最近一次被调用） */
     hostInfo: null,
@@ -96,6 +103,9 @@ function freshState() {
 
     /** 用户在弹窗里关了「页面里显示光标」：真实点击照做，只是不画那只蓝色光标 */
     showCursor: true,
+    cursorPace: 'fast',
+    lastCursorPace: 'fast',
+    cursorPrefsWrite: Promise.resolve(),
     /** 用户关了「在单独窗口里干活」：新开的页回到用户当前窗口（后台标签页，不抢焦点） */
     ownWindow: true,
 
@@ -136,6 +146,7 @@ function freshState() {
     cursorInjectSeq: new Map(),
 
     activeDownload: null,
+    protectedListEpoch: 0,
 
     recentTabs: new Map(),
     prefsReady: null,

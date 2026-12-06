@@ -12,16 +12,17 @@ whenToUse: 任务要在"用户已经登录的那个浏览器"里做事情，或�
 
 ## 首选：`browser_*` 原生工具
 
-装了 Chrome Bridge 插件就有这 15 个工具，比走 shell 快、也不用引号转义：
+装了 Chrome Bridge 插件就有这 16 个工具，比走 shell 快、也不用引号转义：
 
 | 工具 | 用途 |
 |---|---|
-| `browser_tabs` | 列 / 找 / 开 / 关 / 切标签页（**先拿 tabId**）；`action=profiles` 列出所有已连接的浏览器 / Profile，`profile` 指定目标 |
-| `browser_read` | **`what=snapshot` 给能点/能填的元素编号 [N]**（要操作页面先调它；同源 iframe 里的元素也在里面，夹在 `[iframe] … ↓` 和 `[/iframe]` 之间；跨站 iframe 由扩展在隔离世界扫描，元素编号是高位号（≥ 10001，和主文档不冲突），照样用 `ref` 操作）；`scope=viewport` 只看当前屏、`diff=true` 只回和上次快照的差异、`query` 过滤；一页 300 项，没列完用 `limit` / `cursor` 翻页；`text` 读可见文字；`markdown` 转 Markdown；`table` 抽表格；`html` / `attr` / `info`（info 会告诉你有没有弹窗挡着） |
-| `browser_click` | 按 `ref`（编号，最稳）/ `selector` / `text` / 坐标点（真实鼠标事件）；`button` 选 `left` / `right` / `middle`，`count: 2` 双击；跨站 iframe 里也能点；结果会附带**遮挡告警**和 `window.open` 新开页的 `tabId` |
-| `browser_input` | `type` / `fill`（清空后填）/ `check`（勾选或取消）/ `key` / `select` / `upload` / `focus` / `hover` / `scroll`（支持按 `ref`/`selector` 滚指定容器；跨站 iframe 内的输入、选择、悬停、滚动也能用，传文件不行） |
-| `browser_fill` | **一次填一整张表**：`fields` 是 `[{ ref, value }]`（复选框写 **`{ ref, action: "check", checked }`**、下拉 `{ ref, action: "select", value }`），最多 30 项；给 `submitRef` 就填完顺手点提交 |
-| `browser_nav` | `go` 跳转 / `back` 后退 / `forward` 前进 / `reload` 刷新，都等加载完 |
+| `browser_tabs` | 列 / 找 / 开 / 关 / 切标签页（**先拿 tabId**；`open` 默认 `wait="dom"` 并自动带 `observe="diff"`）；`action=profiles` 列出所有已连接的浏览器 / Profile，`profile` 指定目标 |
+| `browser_read` | **`what=snapshot` 给能点/能填的元素编号 [N]**（同源和跨站 iframe 均支持，跨站编号 ≥ 10001）；新增 `mode="page"` 混排标题正文与交互元素，支持 `scope=viewport`、页内 `diff=true`、`query` 过滤与 `limit`/`cursor` 翻页；还有 `text` / `markdown` / `table` / `html` / `attr` / `info` |
+| `browser_click` | 单跳极速点击：按 `ref`（最稳）/ `selector` / `text` / 坐标点；支持 `button`、`count`、`expect` 动作后条件等待与默认 `observe="diff"` 自动回看变化；报告遮挡告警和 `window.open` 新开页 |
+| `browser_input` | `type`（支持 `clear` / `submit`） / `fill` / `check` / `key` / `select` / `upload` / `focus` / `hover` / 极速 `scroll`，默认 `observe="diff"`；跨站 iframe 内除上传外全支持 |
+| `browser_fill` | **一次填一整张表**：`fields` 是 `[{ ref, value }]`（复选框 `{ ref, action: "check", checked }`、下拉 `action: "select"`），最多 30 项；支持 `submitRef`、`expect` 与默认 `observe="diff"` |
+| `browser_nav` | `go` 跳转 / `back` 后退 / `forward` 前进 / `reload` 刷新，默认 `wait="dom"`（可选 `load`/`idle`/`none`）、支持 `expect` 与默认 `observe="diff"` |
+| `browser_batch` | **一次调用连贯执行 1–12 步安全操作**（仅限 `click`/`type`/`key`/`select`/`check`/`fill`/`hover`/`scroll`/`wait`/`nav`），仅在批次末尾观察一次页面，大幅省思考回合；遇跳转（含同 URL 刷新）、弹窗、受保护网站、报错或人工接管立刻停步 |
 | `browser_screenshot` | 截图，**图片直接返回给你看**（`viewport` / `full` / `element`，默认 JPEG）。**`marks: true`** 给可点元素画编号（Set-of-Mark）并附图例，适合元素多、编号难对上的页面；**`maxWidth`** 默认 1280、等比缩小省 token，`0` 关闭 |
 | `browser_eval` | 页面里跑 JS（不带 user gesture） |
 | `browser_wait` | 等 `selector` 元素 / `text` 文字 / `url` 网址 / `responseUrl` 某个请求出现；`network: "idle"` 等网络空闲、`newTab: true` 等新开标签页、`gone=true` 等它消失（加载圈） |

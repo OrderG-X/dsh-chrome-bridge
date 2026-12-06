@@ -1,8 +1,9 @@
 import { t } from '../core/locale.js'
-import { call } from '../core/transport.js'
+import { call, callInfo } from '../core/transport.js'
 import { defineTool, present, textOutput, WAIT_MAX_MS } from '../core/tooldef.js'
 import { lastActionAt } from '../core/session.js'
-import { waitForExtension, waitUntil } from '../nav.js'
+import { hasCap } from '../core/ext.js'
+import { waitForExtension, waitForCondition } from '../nav.js'
 
 export function buildWait({ resolveTab, TAB }) {
   return defineTool({
@@ -29,8 +30,15 @@ export function buildWait({ resolveTab, TAB }) {
       const given = [args.selector, args.text, !args.newTab ? args.url : undefined, args.network, args.responseUrl].filter(has).length +
         Number(args.newTab === true)
       if (given !== 1 || (extensionWait && args.gone)) throw new Error(t('err.waitNeedsOne'))
-      if (extensionWait) return { text: await waitForExtension(call, tabId, { ...args, timeoutMs, since: lastActionAt.get(tabId) }) }
-      if (has(args.selector) && !args.gone) {
+      const batch = callInfo.getStore()?.batch
+      const onReceipt = batch ? (rct) => { if (rct) batch.receipt = rct } : undefined
+      const modern = await hasCap('inPageWait')
+      if (extensionWait) {
+        return { text: await waitForExtension(call, tabId, {
+          ...args, timeoutMs, since: lastActionAt.get(tabId), receipt: Boolean(batch && modern), onReceipt,
+        }) }
+      }
+      if (!modern && has(args.selector) && !args.gone) {
         // 客户端超时 = 确认上限 60 秒 + 执行时限 + 传输余量
         const r = await call('waitFor', { tabId, selector: args.selector, timeoutMs, visible: true }, timeoutMs + 65_000)
         return {
@@ -43,13 +51,13 @@ export function buildWait({ resolveTab, TAB }) {
           }),
         }
       }
-      const text = await waitUntil(call, tabId, {
+      const text = await waitForCondition(call, tabId, {
         selector: has(args.selector) ? args.selector : undefined,
         text: has(args.text) ? args.text : undefined,
         url: has(args.url) ? args.url : undefined,
         gone: !!args.gone,
         timeoutMs,
-      })
+      }, modern, { receipt: Boolean(batch), onReceipt })
       return { text }
     },
   })
