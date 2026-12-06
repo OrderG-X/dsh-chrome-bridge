@@ -53,11 +53,32 @@ export function buildDrag({ resolveTab, TAB, REF }) {
             expectedDocId: from.ref != null || to.ref != null ? expectedDocId(tabId) : undefined, receipt: true,
           })
         } catch (error) {
-          const match = /\bREF_GONE\s+(\d+)\b/.exec(error.message)
-          if (!match) throw error
-          const refNum = Number(match[1])
-          const hint = inBatch() ? '' : await staleRefHint(call, tabId, refNum).catch(() => '')
-          throw new Error(t('err.refGone', { ref: refNum }) + hint, { cause: error })
+          const msg = String(error?.message || '')
+          const match = /\bREF_GONE\s+(\d+)\b/.exec(msg)
+          if (match) {
+            const refNum = Number(match[1])
+            const hint = inBatch() ? '' : await staleRefHint(call, tabId, refNum).catch(() => '')
+            throw new Error(t('err.refGone', { ref: refNum }) + hint, { cause: error })
+          }
+          if (/\bDRAG_MISSING_FROM\b/.test(msg)) {
+            throw new Error(t('err.dragNotFound', { end: t('which.start'), desc: describeDragEnd(from) }) + (from.ref != null ? t('err.dragRefStale') : ''), { cause: error })
+          }
+          if (/\bDRAG_MISSING_TO\b/.test(msg)) {
+            throw new Error(t('err.dragNotFound', { end: t('which.end'), desc: describeDragEnd(to) }) + (to.ref != null ? t('err.dragRefStale') : ''), { cause: error })
+          }
+          if (/\bDRAG_SAME_TARGET\b/.test(msg)) {
+            throw new Error(t('err.dragSame', { from: describeDragEnd(from), to: describeDragEnd(to) }), { cause: error })
+          }
+          if (/\bDRAG_START_OFFSCREEN\b/.test(msg)) {
+            throw new Error(t('err.dragStartOffscreen', { from: describeDragEnd(from) }), { cause: error })
+          }
+          if (/\bDRAG_END_OFFSCREEN\b/.test(msg)) {
+            throw new Error(t('err.dragOffscreen', { to: describeDragEnd(to) }), { cause: error })
+          }
+          if (/\bDRAG_NO_TARGET\b/.test(msg)) {
+            throw new Error(t('err.dragNoTarget'), { cause: error })
+          }
+          throw error
         }
         const ends = { from: describeDragEnd(from), to: describeDragEnd(to) }
         const text = r.html5 || r.native

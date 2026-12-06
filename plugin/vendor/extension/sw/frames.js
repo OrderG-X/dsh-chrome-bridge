@@ -166,13 +166,50 @@ export function scanPage(selector, scope, query, frame, options) {
   }
   const redact = frame || options ? redactWithin(document, 4) : text => text;
   const redactMeta = frame || options ? redactWithin(document, 6) : text => text;
-  const redactUrlParts = (raw) => {
-    const s = String(raw ?? '');
-    try {
-      const u = new URL(s, document.baseURI || location.href);
-      if (u.origin && u.origin !== 'null') return u.origin + redact(u.pathname + u.search + u.hash);
-    } catch {}
-    return redactMeta(s);
+  const redactUrlParts = (raw, depth = 0) => {
+    const s = String(raw ?? '').replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '').replace(/[\t\n\r]+/g, '');
+    if (!s) return '';
+    const cleanRest = (u) => redact((u.pathname + u.search + u.hash).replace(/(?:%E2%80%A2){4}/gi, '••••'));
+    const validBase = () => {
+      try {
+        const b = new URL(document.baseURI || location.href);
+        if (b.origin && b.origin !== 'null') {
+          new URL('//x.invalid/', b.href);
+          return b.href;
+        }
+      } catch {}
+      return 'https://redact.invalid/';
+    };
+    if (/^[/\\]{2}/.test(s)) {
+      try {
+        const u = new URL(s, validBase());
+        if (u.origin && u.origin !== 'null' && u.hostname !== 'redact.invalid') {
+          return '//' + u.host + cleanRest(u);
+        }
+      } catch {}
+      return '••••';
+    }
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
+      const base = validBase();
+      try {
+        const u = new URL(s, base);
+        if (u.protocol === 'blob:') {
+          if (depth > 0) return '••••';
+          const inner = redactUrlParts(u.pathname, 1);
+          return inner === '••••' ? '••••' : 'blob:' + inner;
+        }
+        if (u.origin && u.origin !== 'null') {
+          if (u.hostname === 'redact.invalid') return cleanRest(u);
+          if (/^(?:https?|wss?|ftp):(?![/\\]{2})/i.test(s) && u.origin !== new URL(base).origin) {
+            return (u.username || u.password) ? '••••' : redact(s);
+          }
+          return u.origin + cleanRest(u);
+        }
+        return (u.username || u.password) ? '••••' : redact(s);
+      } catch {}
+      return '••••';
+    }
+    return redact(s);
   };
   if (scope === 'frameText') {
     const rawText = redact(document.body?.innerText || '').trim();
@@ -425,8 +462,11 @@ export function scanPage(selector, scope, query, frame, options) {
     if (st.display === 'none') return;
     if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
       if (frame || !shown(el, st)) return;
-      const rawIframeAttr = el.getAttribute('src') || el.getAttribute('title') || el.getAttribute('name') || '';
-      const safeIframeAttr = redactUrlParts(rawIframeAttr);
+      const rawIframeSrc = el.getAttribute('src');
+      const hasIframeSrc = Boolean(rawIframeSrc && rawIframeSrc.replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, ''));
+      const safeIframeAttr = hasIframeSrc
+        ? redactUrlParts(rawIframeSrc)
+        : redact(el.getAttribute('title') || el.getAttribute('name') || '');
       const label = '[iframe] ' + cut(safeIframeAttr, 80);
       const context = !query && (!viewport || inViewport(el));
       const parent = el.ownerDocument.defaultView;
@@ -437,7 +477,7 @@ export function scanPage(selector, scope, query, frame, options) {
       if (doc?.body && doc.defaultView?.origin === parent.origin && depth < 5) {
         if (context) rows.push({
           line: label + ' ↓',
-          ...(swRedact && { raw: { kind: 'iframe', val: rawVal(safeIframeAttr), suffix: ' ↓' } }),
+          ...(swRedact && { raw: { kind: 'iframe', isUrl: hasIframeSrc, val: rawVal(safeIframeAttr), suffix: ' ↓' } }),
         });
         walk(doc.body, depth + 1, childPath);
         if (context) rows.push({ line: '[/iframe]' });
@@ -446,7 +486,7 @@ export function scanPage(selector, scope, query, frame, options) {
         rows.push({
           crossPath: childPath,
           line: context ? label + suffix : null,
-          ...(context && swRedact && { raw: { kind: 'iframe', val: rawVal(safeIframeAttr), suffix } }),
+          ...(context && swRedact && { raw: { kind: 'iframe', isUrl: hasIframeSrc, val: rawVal(safeIframeAttr), suffix } }),
         });
       }
       return;
@@ -1053,12 +1093,7 @@ async function collect({ tabId, paths, scope, query = '', mode, extraSecrets, ti
         if (res?.srcTooLong) {
           src = originOnly
         } else {
-          try {
-            const u = new URL(src)
-            src = u.origin && u.origin !== 'null' ? u.origin + mainTextRedactor(u.pathname + u.search + u.hash) : (mainMetaRedactor ? mainMetaRedactor(src) : src)
-          } catch {
-            if (mainMetaRedactor) src = mainMetaRedactor(src)
-          }
+          src = redactUrlWith(src, mainTextRedactor, f.href)
         }
         if (text != null) {
           text = mainTextRedactor(text)
@@ -1079,13 +1114,7 @@ async function collect({ tabId, paths, scope, query = '', mode, extraSecrets, ti
     const red = (s) => (mainTextRedactor ? mainTextRedactor(s) : String(s ?? ''))
     const redUrl = (u) => {
       if (!mainTextRedactor && !mainMetaRedactor) return String(u ?? '')
-      const s = String(u ?? '')
-      try {
-        const parsed = new URL(s)
-        if (parsed.origin && parsed.origin !== 'null') return parsed.origin + (mainTextRedactor ? mainTextRedactor(parsed.pathname + parsed.search + parsed.hash) : s.slice(parsed.origin.length))
-      } catch {}
-      if (s.startsWith('/')) return mainTextRedactor ? mainTextRedactor(s) : s
-      return mainTextRedactor ? mainTextRedactor(s) : (mainMetaRedactor ? mainMetaRedactor(s) : s)
+      return redactUrlWith(u, mainTextRedactor || mainMetaRedactor, f.href)
     }
     const rows = data.rows.map(row => {
       const ref = row.ref != null ? slot * 10000 + row.ref : undefined
@@ -1179,6 +1208,51 @@ async function act({ tabId, ref, timeoutMs, ...args }, action) {
   return { ...target, box, x, y, shadow: true, crossFrame: true, frameId: frame.frameId, documentId: frame.documentId }
 }
 
+export function redactUrlWith(raw, redactFn, baseUrl, depth = 0) {
+  const s = String(raw ?? '').replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '').replace(/[\t\n\r]+/g, '')
+  if (!s) return ''
+  const cleanRest = (u) => redactFn((u.pathname + u.search + u.hash).replace(/(?:%E2%80%A2){4}/gi, '••••'))
+  const base = (() => {
+    try {
+      const b = new URL(baseUrl)
+      if (b.origin && b.origin !== 'null') {
+        new URL('//x.invalid/', b.href)
+        return b.href
+      }
+    } catch {}
+    return 'https://redact.invalid/'
+  })()
+  if (/^[/\\]{2}/.test(s)) {
+    try {
+      const u = new URL(s, base)
+      if (u.origin && u.origin !== 'null' && u.hostname !== 'redact.invalid') {
+        return '//' + u.host + cleanRest(u)
+      }
+    } catch {}
+    return '••••'
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
+    try {
+      const u = new URL(s, base)
+      if (u.protocol === 'blob:') {
+        if (depth > 0) return '••••'
+        const inner = redactUrlWith(u.pathname, redactFn, 'https://redact.invalid/', 1)
+        return inner === '••••' ? '••••' : 'blob:' + inner
+      }
+      if (u.origin && u.origin !== 'null') {
+        if (u.hostname === 'redact.invalid') return cleanRest(u)
+        if (/^(?:https?|wss?|ftp):(?![/\\]{2})/i.test(s) && u.origin !== new URL(base).origin) {
+          return (u.username || u.password) ? '••••' : redactFn(s)
+        }
+        return u.origin + cleanRest(u)
+      }
+      return (u.username || u.password) ? '••••' : redactFn(s)
+    } catch {}
+    return '••••'
+  }
+  return redactFn(s)
+}
+
 export function formatRedactedRow(row, red, redUrl, mode, hasSecrets) {
   const swCut = (s, n) => { const str = String(s ?? ''); return str.length > n ? str.slice(0, n - 1) + '…' : str }
   const swQ = (s) => JSON.stringify(String(s ?? ''))
@@ -1193,7 +1267,7 @@ export function formatRedactedRow(row, red, redUrl, mode, hasSecrets) {
     const prefix = typeof row.line === 'string' && /^\[[+~-]\] /.test(row.line) ? row.line.slice(0, 4) : ''
     if (r.kind === 'h') line = '#'.repeat(r.level) + ' ' + swCut(safe(r.title), 80)
     else if (r.kind === 't') line = swCut(safe(r.text), 120)
-    else if (r.kind === 'iframe') line = '[iframe] ' + swCut(safe(r.val, true), 80) + (r.suffix || '')
+    else if (r.kind === 'iframe') line = '[iframe] ' + swCut(safe(r.val, r.isUrl !== false), 80) + (r.suffix || '')
     else {
       const st = r.st || {}
       let extra = ''

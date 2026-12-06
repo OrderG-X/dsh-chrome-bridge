@@ -2,6 +2,13 @@
 
 本文件汇总 `dsh-chrome-bridge` 历次正式发布记录，完整安装包与附件见 [GitHub Releases](https://github.com/OrderG-X/dsh-chrome-bridge/releases)。
 
+## [v2.1.1](https://github.com/OrderG-X/dsh-chrome-bridge/releases/tag/v2.1.1) — 修复全平台 E2E 回归（开页多余空白历史、拖拽国际化报错、相对路径 iframe 快照与 Windows 单测）（2026-12-06）
+
+- **新开页历史记录清理**：`ops.open(wait != "none")` 导航落稳后通过 `Page.resetNavigationHistory` 清除预开的 `about:blank` 条目（重定向链则记录条目 ID 由 `historyNav` 兜底拦截），修复新开页首次 `back` 退到空白页而不报「已经是历史第一页」的问题。
+- **单跳拖拽国际化报错与画布拖拽**：`sw/actions.js` `planDrag` 改为抛出结构化错误码（区分起点/终点缺失、同元素、起点/终点越界），`plugin/tools/drag.js` 映射到中/英/俄三语国际化提示，并允许同元素（如 `<canvas>`）不同坐标间的合法拖拽。
+- **相对路径 iframe 标签与二次脱敏**：`redactUrlParts` / `redactUrl` 不再对相对 `src="/frame"` 或纯 `title`/`name` 拼接基址，同时剥离协议相对 `//user:pass@host` 凭据并保留 `••••` 脱敏标记不被 URL 百分号重编码。
+- **跨平台测试修复**：Windows 单测改用命名管道路径，更新 `reload` E2E 正则适配默认 `observe="diff"` 输出，并新增 `test-v21-speed.mjs` 第 25 组回归用例。
+
 ## [v2.1.0](https://github.com/OrderG-X/dsh-chrome-bridge/releases/tag/v2.1.0) — 极速架构与模型提效大升级：单跳动作、`browser_batch`、默认增量回看与三档光标（2026-12-06）
 
 - **大幅减少模型思考回合**：

@@ -89,6 +89,8 @@ function freshState() {
     tabUrl: new Map(),
     frameGeneration: new Map(),
     mainNavGeneration: new Map(),
+    /** ops.open(wait!=none) 兜底记录的合成 about:blank 历史条目 id（若 resetNavigationHistory 跳过或失败，historyNav 仍禁止退回它） */
+    syntheticBlankEntry: new Map(),
     mainDocuments: new Map(),
     frameSnapshots: new Map(),
     /** tabId → { origin, expiresAt, values: Set<string> }：短期保留最近敏感输入以覆盖提交后的自动快照 */

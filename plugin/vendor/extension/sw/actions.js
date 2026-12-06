@@ -416,17 +416,21 @@ export async function act(args) {
 }
 
 async function planDrag(args, resolve, scroll, project, token) {
+  const byElement = end => end.ref != null || Boolean(end.selector) || Boolean(end.text)
+  const norm = v => String(v || '').replace(/\s+/g, ' ').trim()
   const target = end => {
     if (end.ref != null) return resolve(Number(end.ref), args.expectedDocId)
     if (end.selector) return document.querySelector(end.selector)
     if (end.text) {
+      const want = norm(end.text)
+      if (!want) return null
       let best = null, area = Infinity, exact = false
       for (const el of document.body.querySelectorAll('*')) {
-        const s = el.innerText?.trim()
-        if (!s?.includes(end.text)) continue
+        const s = norm(el.innerText)
+        if (!s || !s.includes(want)) continue
         const r = el.getBoundingClientRect(), size = r.width * r.height
-        if (!size || (exact && s !== end.text) || ((s === end.text) === exact && size >= area)) continue
-        best = el; area = size; exact = s === end.text
+        if (!size || (exact && s !== want) || ((s === want) === exact && size >= area)) continue
+        best = el; area = size; exact = s === want
       }
       return best
     }
@@ -434,8 +438,9 @@ async function planDrag(args, resolve, scroll, project, token) {
     return document.elementFromPoint(end.x, end.y)
   }
   const src = target(args.from), dst = target(args.to)
-  if (!src || !dst) throw new Error('找不到拖拽目标')
-  const byElement = end => end.ref != null || end.selector || end.text
+  if (byElement(args.from) && !src) throw new Error('DRAG_MISSING_FROM')
+  if (byElement(args.to) && !dst) throw new Error('DRAG_MISSING_TO')
+  if (byElement(args.from) && byElement(args.to) && src === dst) throw new Error('DRAG_SAME_TARGET')
   const chain = el => {
     const frames = []
     for (let view = el.ownerDocument.defaultView; view && view !== window; view = view.parent) frames.push(view.frameElement)
@@ -446,8 +451,8 @@ async function planDrag(args, resolve, scroll, project, token) {
     await scroll(src)
   }
   const position = (el, end) => {
+    if (!byElement(end)) return { x: Math.round(end.x), y: Math.round(end.y) }
     if (!el.isConnected) throw new Error('拖拽目标已失效')
-    if (!byElement(end)) return { x: end.x, y: end.y }
     if (end.ref != null && resolve(Number(end.ref), args.expectedDocId) !== el) throw new Error('REF_GONE ' + end.ref)
     const r = el.getBoundingClientRect()
     let x = r.left + r.width / 2, y = r.top + r.height / 2
@@ -460,14 +465,20 @@ async function planDrag(args, resolve, scroll, project, token) {
     return { x: Math.round(x), y: Math.round(y) }
   }
   const from = position(src, args.from), to = position(dst, args.to)
-  for (const p of [from, to]) if (p.x < 0 || p.y < 0 || p.x >= innerWidth || p.y >= innerHeight) throw new Error('拖拽目标在视口外')
-  if (from.x === to.x && from.y === to.y) throw new Error('拖拽起点与终点相同')
-  const draggable = src.closest?.('[draggable="true"]')
+  const inView = p => p.x >= 0 && p.y >= 0 && p.x < innerWidth && p.y < innerHeight
+  if (!inView(from)) throw new Error('DRAG_START_OFFSCREEN')
+  if (!inView(to)) throw new Error('DRAG_END_OFFSCREEN')
+  if (from.x === to.x && from.y === to.y) throw new Error('DRAG_SAME_TARGET')
+  const startEl = byElement(args.from) ? src : (src || document.elementFromPoint(from.x, from.y))
+  const endEl = byElement(args.to) ? dst : document.elementFromPoint(to.x, to.y)
+  const draggable = startEl?.closest?.('[draggable="true"]')
   const html5 = Boolean(args.html5 || draggable)
   if (html5) {
-    const source = draggable || src, transfer = new DataTransfer()
+    if (!startEl) throw new Error('DRAG_MISSING_FROM')
+    if (!endEl) throw new Error('DRAG_NO_TARGET')
+    const source = draggable || startEl, transfer = new DataTransfer()
     const dispatch = type => {
-      const el = type === 'dragstart' || type === 'dragend' ? source : dst
+      const el = type === 'dragstart' || type === 'dragend' ? source : endEl
       if (!el.isConnected) throw new Error('拖拽目标已失效')
       const pt = type === 'dragstart' ? from : to
       const box = el.getBoundingClientRect()
