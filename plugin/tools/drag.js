@@ -1,16 +1,18 @@
 import { t } from '../core/locale.js'
 import { call } from '../core/transport.js'
 import { defineTool, present, textOutput } from '../core/tooldef.js'
-import { cursorReady, emulateFocus, withCursor, hasBuiltinCursor } from '../core/ext.js'
+import { hasCap, emulateFocus, withCursor, hasBuiltinCursor } from '../core/ext.js'
 import { isFrameRef } from '../features/frames.js'
-import { locate } from '../refs.js'
-import { drag } from '../drag.js'
+import { expectedDocId, locate, staleRefHint } from '../refs.js'
+import { finishAction, observeParam, probeState, inBatch } from '../core/receipt.js'
+import { describeDragEnd, drag } from '../drag.js'
 
 export function buildDrag({ resolveTab, TAB, REF }) {
   return defineTool({
     name: 'browser_drag',
     description: t('tool.drag.desc'),
     parameters: {
+      observe: observeParam(),
       tab: { type: 'string', description: TAB },
       fromRef: { type: 'integer', description: t('tool.drag.fromRef', { ref: REF }) },
       fromSelector: { type: 'string', description: t('tool.drag.fromSelector') },
@@ -43,7 +45,31 @@ export function buildDrag({ resolveTab, TAB, REF }) {
       }
       const from = end('from')
       const to = end('to')
+      if (!isFrameRef(from.ref) && !isFrameRef(to.ref) && await hasCap('swDrag')) {
+        let r
+        try {
+          r = await call('dragGesture', {
+            tabId, from, to, steps: args.steps ?? 12, fromSelector: from.selector, toSelector: to.selector,
+            expectedDocId: from.ref != null || to.ref != null ? expectedDocId(tabId) : undefined, receipt: true,
+          })
+        } catch (error) {
+          const match = /\bREF_GONE\s+(\d+)\b/.exec(error.message)
+          if (!match) throw error
+          const refNum = Number(match[1])
+          const hint = inBatch() ? '' : await staleRefHint(call, tabId, refNum).catch(() => '')
+          throw new Error(t('err.refGone', { ref: refNum }) + hint, { cause: error })
+        }
+        const ends = { from: describeDragEnd(from), to: describeDragEnd(to) }
+        const text = r.html5 || r.native
+          ? t('res.drag.doneHtml5', { ...ends, verdict: t(r.accepted ? 'res.drag.accepted' : 'res.drag.notAccepted') })
+          : t('res.drag.doneCoords', {
+            ...ends, x1: r.from?.x ?? r.x1 ?? from.x ?? '—', y1: r.from?.y ?? r.y1 ?? from.y ?? '—',
+            x2: r.to?.x ?? r.x2 ?? to.x ?? '—', y2: r.to?.y ?? r.y2 ?? to.y ?? '—',
+          })
+        return finishAction(tabId, text, { result: r, observe: args.observe })
+      }
       await emulateFocus(tabId)
+      const before = await probeState(tabId)
       for (const target of [from, to]) {
         if (target.ref != null && isFrameRef(target.ref)) {
           const located = await locate(call, tabId, target.ref)
@@ -59,7 +85,6 @@ export function buildDrag({ resolveTab, TAB, REF }) {
       if (from.crossFrame && to.crossFrame) {
         throw new Error(t('err.dragCrossFrameUnsupported'))
       }
-      await cursorReady()
       const cursorArgs = withCursor()
       const cursor = hasBuiltinCursor() || cursorArgs.script
         ? {
@@ -72,7 +97,8 @@ export function buildDrag({ resolveTab, TAB, REF }) {
           up: (o = {}) => call('cursor', { tabId, action: 'up', ...(Number.isInteger(o.controlEpoch) ? { controlEpoch: o.controlEpoch } : {}), ...cursorArgs }),
         }
         : undefined
-      return { text: await drag(call, tabId, from, to, { steps: args.steps, cursor }) }
+      const text = await drag(call, tabId, from, to, { steps: args.steps, cursor })
+      return finishAction(tabId, text, { before, observe: args.observe })
     },
   })
 }

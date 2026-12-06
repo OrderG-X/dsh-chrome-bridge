@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as wait } from 'node:timers/promises'
+import vm from 'node:vm'
 
 import { setPluginLocale } from '../plugin/core/locale.js'
 import { mockHarAction, writeHar } from '../plugin/features/mock-har.js'
@@ -59,7 +60,12 @@ async function world(t) {
       detach: async () => {},
       sendCommand: async ({ tabId }, method, params) => {
         calls.push({ tabId, method, params })
-        return w.command(method, params, tabId)
+        const res = await w.command(method, params, tabId)
+        if (method === 'Runtime.evaluate' && res && typeof res === 'object' && !('result' in res) && !('exceptionDetails' in res) &&
+            String(params?.expression || '').includes('__dshDocToken')) {
+          return { result: { value: vm.runInNewContext(params.expression, { window: {}, performance: { timeOrigin: 1000 + tabId }, location: { href: w.tabUrl } }) } }
+        }
+        return res
       },
     },
   }

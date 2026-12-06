@@ -298,6 +298,7 @@ code { font: 500 12.5px var(--mono); letter-spacing: -0.2px; }
 
 /* ── 系统开关 ── */
 
+.cursor-pace { font: inherit; color: var(--label); background: var(--fill); border: 0; border-radius: 7px; padding: 5px; }
 .toggle { cursor: pointer; user-select: none; }
 .toggle input { position: absolute; opacity: 0; pointer-events: none; }
 .switch { position: relative; flex: none; width: 51px; height: 31px; border-radius: 16px; background: var(--track); transition: background 0.25s ease; }

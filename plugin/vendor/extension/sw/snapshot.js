@@ -1,0 +1,251 @@
+import { evaluate } from './cdp.js'
+import { getOps } from './ops.js'
+import { formatRedactedRow, isSensitiveField, scanPage } from './frames.js'
+import { getRecentSecrets, isOpaqueOrigin, makeSecretRedactor, originOf, pageAccess } from './page-access.js'
+import { S } from './state.js'
+import { areAllFramesAllowed, hasProtectedSites } from './confirm.js'
+import { RELEASED_MSG } from './cursor.js'
+import { timeLeft } from './util.js'
+
+function rowKeys(rows) {
+  const seen = new Map()
+  return rows.map(row => {
+    const key = row.ref != null ? 'ref:' + row.ref : row.key || JSON.stringify([row.framePath, row.crossPath, row.line])
+    const n = seen.get(key) || 0
+    seen.set(key, n + 1)
+    return key + ':' + n
+  })
+}
+
+function diffRows(previous, next, keysForRows = rowKeys) {
+  const oldKeys = keysForRows(previous), keys = keysForRows(next)
+  const old = new Map(oldKeys.map((key, i) => [key, previous[i]]))
+  const current = new Set(keys)
+  const surviving = oldKeys.filter(key => current.has(key))
+  let index = 0
+  const out = []
+  for (const [i, key] of keys.entries()) {
+    const row = next[i], prior = old.get(key)
+    const moved = prior && surviving[index++] !== key
+    if (!prior || moved || row.line !== prior.line) out.push({ ...row, line: (prior ? '[~] ' : '[+] ') + (row.line || '') })
+    old.delete(key)
+  }
+  for (const row of old.values()) out.push({ ...(row.raw && { raw: row.raw }), ref: row.ref, line: '[-] ' + (row.line || '') })
+  return out
+}
+
+function sliceRows(rows, args, cursor) {
+  const limit = Math.min(2000, Math.max(1, Math.trunc(args.limit) || 300))
+  const maxChars = Math.min(65536, Math.max(1, Math.trunc(args.maxChars) || 8000))
+  const maxLine = args.mode === 'page' ? Math.min(120, maxChars) : maxChars
+  const page = []
+  let chars = 0
+  for (const row of rows.slice(cursor, cursor + limit)) {
+    const length = Math.min(maxLine, (row.line || '').length) + Number(page.length > 0)
+    if (page.length && chars + length > maxChars) break
+    page.push({ ...(row.ref !== undefined && { ref: row.ref }), ...(row.crossPath && { crossPath: row.crossPath }), ...(row.framePath && { framePath: row.framePath }), ...(args.swRedact && row.raw && { raw: row.raw }),
+      line: row.line == null ? null : row.line.slice(0, maxLine) })
+    chars += length
+  }
+  const nextCursor = cursor + page.length, more = Math.max(0, rows.length - nextCursor)
+  return { page, more, nextCursor }
+}
+
+// Serialized once per document. Scans stay local, including the baseline for diffs.
+function installScanner(scan, rowKeys, diffRows, sliceRows, maskField) {
+  const cache = new Map()
+  window.__dshScan = { version: 3, read(args, cached = false) {
+    const { selector, scope = 'all', query = '', mode = 'interactive', diff, autoObserve } = args
+    const cursor = Math.max(0, Math.trunc(args.cursor) || 0)
+    const key = JSON.stringify([selector || '', scope, query, mode])
+    const swKey = Boolean(args.swRedact)
+    let state = cache.get(key)
+    const switchingToSwRedact = Boolean(swKey && state && !state.swKey)
+    if (!state || (!cursor && !cached) || switchingToSwRedact) {
+      const next = scan(selector, scope, query, null, { mode, maskField, ...(swKey ? { swRedact: true } : {}) })
+      if (next.error) return next
+      if (!state || switchingToSwRedact || state.url !== next.url || state.documentId !== next.documentId) {
+        state = { snapshotId: crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-'), revision: 0, rows: [], previous: null }
+      }
+      const changed = !state.revision || state.swKey !== swKey || state.title !== next.title || state.count !== next.count ||
+        state.outside !== next.outside || state.capped !== next.capped || state.rows.length !== next.rows.length ||
+        next.rows.some((r, i) => r.line !== state.rows[i].line || r.ref !== state.rows[i].ref || String(r.crossPath) !== String(state.rows[i].crossPath))
+      if (changed) {
+        state.previous = { revision: state.revision, rows: state.rows }
+        Object.assign(state, next, { swKey, revision: state.revision + 1, paths: next.rows.filter(r => r.crossPath).map(r => r.crossPath) })
+      }
+      cache.delete(key)
+      cache.set(key, state)
+      if (cache.size > 8) cache.delete(cache.keys().next().value)
+    }
+    let rows = state.rows, diffMode = 'full'
+    if (diff && cursor && state.diffPage) {
+      rows = state.diffPage.rows
+      diffMode = state.diffPage.mode
+    } else if (diff && args.prevSnapshotId === state.snapshotId) {
+      if (args.prevRevision === state.revision) { rows = []; diffMode = 'unchanged' }
+      else if (args.prevRevision === state.previous?.revision) { rows = diffRows(state.previous.rows, rows, rowKeys); diffMode = 'diff' }
+    }
+    const { page, more, nextCursor } = sliceRows(rows, args, cursor)
+    if (!cursor) state.diffPage = diff && more ? { rows, mode: diffMode } : null
+    const { snapshotId, revision, documentId, url, title, count, outside, capped, selfOrigin, rawTitle, rawUrl } = state
+    return { snapshotId, revision, documentId, url, title, count, outside, capped, diffMode, selfOrigin,
+      ...(swKey && { rawTitle, rawUrl }),
+      paths: !autoObserve ? state.paths : undefined, unchanged: diffMode === 'unchanged', lines: page.map(r => r.line).filter(Boolean),
+      ...((!autoObserve || swKey) && { rows: page }),
+      nextCursor, more, totalRows: rows.length }
+  } }
+}
+
+export async function snapshotScan({ tabId, timeoutMs = 15000, controlEpoch, ...args }) {
+  const id = Number(tabId), deadline = Date.now() + timeoutMs
+  const auto = args.autoObserve === true
+  const startEpoch = Number.isInteger(controlEpoch) ? controlEpoch : (S.controlEpoch.get(id) || 0)
+  const startReleaseAll = S.releaseAllEpoch
+  const skip = info => ({ skipped: true, reason: info.reason, url: info.url || '', title: info.title || '' })
+  const released = () => S.paused || S.releasing.has(id) || S.releaseAllEpoch !== startReleaseAll || (S.controlEpoch.get(id) || 0) !== startEpoch || (auto && !S.attached.has(id))
+  if (auto && released()) return skip({ reason: 'detached' })
+  const guard = () => { if (released()) throw new Error(RELEASED_MSG) }
+  const access = { autoObserve: auto, expectedOrigin: args.expectedOrigin }
+  const page = await pageAccess(id, access)
+  if (page.reason) {
+    if (auto) return skip(page)
+    throw new Error(page.reason === 'protected' ? 'USER_DENIED_SENSITIVE' : page.reason)
+  }
+  if (auto && released()) return skip({ reason: 'detached' })
+  const origin = originOf(page.url)
+  const opaque = isOpaqueOrigin(origin)
+  const recent = getRecentSecrets(id, origin)
+  // Never pass cached secrets into any page world; request untrimmed raw fields and redact in SW.
+  const scanArgs = recent.length ? { ...args, swRedact: true } : args
+  const check = opaque ? `location.href === ${JSON.stringify(page.url)}` : `location.origin === ${JSON.stringify(origin)}`
+  const read = `window.__dshScan.read(${JSON.stringify(scanArgs)})`
+  const miss = 'DSH_SCANNER_MISSING'
+  let result
+  try {
+    result = await evaluate(id, `${check} && (window.__dshScan?.version === 3 ? ${read} : '${miss}')`, false, timeLeft(deadline), guard)
+    if (result === miss) {
+      result = await evaluate(id, `${check} && ((${installScanner})(${scanPage}, ${rowKeys}, ${diffRows}, ${sliceRows}, ${isSensitiveField}), ${read})`, false, timeLeft(deadline), guard)
+    }
+    if (!auto && (result?.paths?.length || S.frameSnapshots.has(result?.snapshotId)) && getOps().frameSnapshot) {
+      result = await withFrames(id, scanArgs, result, check, deadline, guard)
+    }
+  } catch (error) {
+    if (auto && released()) return skip({ reason: 'detached' })
+    throw error
+  }
+  if (result) delete result.paths
+  if (auto && released()) return skip({ reason: 'detached' })
+  const genBeforeAfter = S.frameGeneration.get(id)
+  const after = await pageAccess(id, { ...access, expectedOrigin: origin, ...(opaque ? { expectedUrl: page.url } : {}) })
+  if (!after.reason && hasProtectedSites() && genBeforeAfter !== S.frameGeneration.get(id)) {
+    if (!await areAllFramesAllowed(id, auto)) {
+      after.reason = 'protected'
+      after.url = originOf(after.url)
+      after.title = ''
+    }
+  }
+  if (after.reason || result === false) {
+    if (auto) return skip(after.reason ? after : { ...after, title: '', reason: 'origin_changed' })
+    throw new Error(after.reason === 'protected' ? 'USER_DENIED_SENSITIVE' : '页面已变化')
+  }
+  const selfOrigin = typeof result?.selfOrigin === 'string' ? result.selfOrigin : ''
+  const sandboxedOpaque = result && typeof result === 'object' && 'selfOrigin' in result && isOpaqueOrigin(selfOrigin)
+  if (sandboxedOpaque) S.recentSecrets.delete(id)
+  const postRecent = sandboxedOpaque ? [] : [...new Set([...recent, ...getRecentSecrets(id, origin)])]
+  if (result && typeof result === 'object') {
+    if (postRecent.length) {
+      const redactText = makeSecretRedactor(postRecent, 4)
+      const redactMeta = makeSecretRedactor(postRecent, 6)
+      const redactUrl = (u) => {
+        const s = String(u ?? '')
+        try {
+          const p = new URL(s)
+          if (p.origin && p.origin !== 'null') return p.origin + redactText(p.pathname + p.search + p.hash)
+        } catch {}
+        if (s.startsWith('/')) return redactText(s)
+        return redactMeta(s)
+      }
+      if (result.rawUrl !== undefined) result.url = (result.rawUrl && result.rawUrl.tooLong) ? origin : redactUrl(result.rawUrl)
+      else if (typeof result.url === 'string') result.url = redactUrl(result.url)
+      if (result.rawTitle !== undefined) result.title = (result.rawTitle && result.rawTitle.tooLong) ? '••••' : redactMeta(result.rawTitle)
+      else if (typeof result.title === 'string') result.title = redactMeta(result.title)
+      if (Array.isArray(result.rows)) {
+        result.rows = result.rows.map(r => r ? formatRedactedRow(r, redactText, redactUrl, args.mode, true) : r)
+        result.lines = result.rows.map(r => r?.line).filter(Boolean)
+      } else if (Array.isArray(result.lines)) {
+        result.lines = result.lines.map(redactText)
+      }
+    } else if (Array.isArray(result.rows)) {
+      result.rows = result.rows.map(r => {
+        if (!r || !r.raw) return r
+        const { raw: _raw, ...rest } = r
+        return rest
+      })
+    }
+    delete result.rawTitle
+    delete result.rawUrl
+    delete result.selfOrigin
+    if (auto) delete result.rows
+  }
+  return result
+}
+
+// Keep cross-origin content exclusively in the worker. Only the main document's rows
+// are cached in its page world. Unresolved crossPath markers keep the legacy merge contract.
+async function withFrames(id, args, main, check, deadline, guard) {
+  const key = main.snapshotId
+  let state = S.frameSnapshots.get(key)
+  const cursor = Math.max(0, Math.trunc(args.cursor) || 0)
+  if (!state || !cursor) {
+    let mainRows = state?.mainRows
+    if (!mainRows || state.mainRevision !== main.revision) {
+      mainRows = []
+      let offset = 0
+      do {
+        const pageArgs = { ...args, diff: false, limit: 2000, maxChars: 65536, cursor: offset }
+        const data = await evaluate(id, `${check} && window.__dshScan?.read(${JSON.stringify(pageArgs)}, true)`, false, timeLeft(deadline), guard)
+        if (data?.snapshotId !== key || data.revision !== main.revision) throw new Error('快照已变化，请重试')
+        mainRows.push(...data.rows)
+        offset = data.more ? data.nextCursor : 0
+      } while (offset)
+    }
+    const groups = main.paths.length ? (await getOps().frameSnapshot({ tabId: id, mode: args.mode, scope: args.scope, query: args.query,
+      paths: main.paths, timeoutMs: timeLeft(deadline) })).groups : []
+    const paths = new Map()
+    let count = main.count, outside = main.outside, capped = main.capped
+    for (const group of groups) {
+      const path = group.path.join('.')
+      if (!paths.has(path)) paths.set(path, [])
+      paths.get(path).push(...group.rows.map(row => ({ ...row, framePath: group.path })))
+      count += group.count
+      outside += group.outside
+      capped ||= group.capped
+    }
+    const rows = mainRows.flatMap(row => paths.get(row.crossPath?.join('.')) || [row])
+    const changed = !state || state.mainRevision !== main.revision || state.count !== count ||
+      state.outside !== outside || state.capped !== capped || state.rows.length !== rows.length ||
+      rows.some((r, i) => r.ref !== state.rows[i].ref || r.line !== state.rows[i].line || String(r.framePath) !== String(state.rows[i].framePath))
+    if (changed) {
+      // A worker restart or eviction creates a new baseline, so an old revision can never match.
+      state = { tabId: id, snapshotId: state?.snapshotId || crypto.randomUUID(), rows, mainRows, mainRevision: main.revision, count, outside, capped,
+        revision: (state?.revision || 0) + 1, previous: state && { revision: state.revision, rows: state.rows } }
+    }
+    S.frameSnapshots.delete(key)
+    S.frameSnapshots.set(key, state)
+    if (S.frameSnapshots.size > 4) S.frameSnapshots.delete(S.frameSnapshots.keys().next().value)
+    state.page = state.rows
+    state.mode = 'full'
+    if (args.diff && args.prevSnapshotId === state.snapshotId) {
+      if (args.prevRevision === state.revision) { state.page = []; state.mode = 'unchanged' }
+      else if (state.previous && args.prevRevision === state.previous.revision) {
+        state.page = diffRows(state.previous.rows, state.rows)
+        state.mode = 'diff'
+      }
+    }
+  }
+  const { page, nextCursor, more } = sliceRows(state.page, args, cursor)
+  return { ...main, rows: page, lines: page.map(r => r.line).filter(Boolean), count: state.count,
+    outside: state.outside, capped: state.capped, snapshotId: state.snapshotId, revision: state.revision, diffMode: state.mode,
+    unchanged: state.mode === 'unchanged', more, nextCursor, totalRows: state.page.length }
+}

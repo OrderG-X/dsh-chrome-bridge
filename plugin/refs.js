@@ -12,12 +12,16 @@
 
 import { isSensitiveField, scanPage } from './vendor/extension/sw/frames.js'
 import { frameField, isFrameRef, locateFrame, mergeFrameSnapshot, mergeFrameTexts } from './features/frames.js'
+import { call as bridgeCall, resolveEndpoint } from './core/transport.js'
+import { hasCap } from './core/ext.js'
 import { tt } from './i18n/index.js'
 
 const ATTR = 'data-dsh-ref'
 
-const SNAPSHOT_JS = (selector, scope, query) =>
-  `(${scanPage})(${JSON.stringify(selector)}, ${JSON.stringify(scope)}, ${JSON.stringify(query)}, null)`
+const SNAPSHOT_JS = (selector, scope, query, mode, expectedOrigin) => `(() => {
+  if (${Boolean(expectedOrigin)} && location.origin !== ${JSON.stringify(expectedOrigin)}) return { skipped: true };
+  return (${scanPage})(${JSON.stringify(selector)}, ${JSON.stringify(scope)}, ${JSON.stringify(query)}, null, ${JSON.stringify({ mode })});
+})()`
 
 /** 在页面里跑：编号 → 元素。普通元素给选择器；shadow 里的给坐标（顺带滚进视口）。 */
 const LOCATE_JS = (ref, wantPoint, expectedDocId) => `(async () => {
@@ -74,9 +78,19 @@ export const refElementJs = (ref, expectedDocId) => `(() => {
 })()`
 
 const tabDocs = new Map()
-export const tabRefElementJs = (tabId, ref) => refElementJs(ref, tabDocs.get(tabId))
+const tabKey = (tabId) => {
+  try {
+    const host = resolveEndpoint()
+    return JSON.stringify([host.id || host.socket, tabId])
+  } catch {
+    return JSON.stringify([null, tabId])
+  }
+}
 
-const goneError = (ref) => new Error(tt('err.refGone', { ref }))
+export const expectedDocId = (tabId) => tabDocs.get(tabKey(tabId))
+export const tabRefElementJs = (tabId, ref) => refElementJs(ref, expectedDocId(tabId))
+
+const goneError = (ref) => Object.assign(new Error(tt('err.refGone', { ref })), { code: 'REF_GONE' })
 
 /**
  * 拍快照：返回给模型看的文本。
@@ -85,69 +99,169 @@ const goneError = (ref) => new Error(tt('err.refGone', { ref }))
 const snapshotHistory = new Map()
 const SNAPSHOT_CHARS = 8000
 
-export async function snapshot(call, tabId, { selector, scope = 'all', diff = false, query = '', cursor = 0, limit = 300, maxItems } = {}) {
-  const key = JSON.stringify([tabId, selector || '', scope, query.trim().toLowerCase()])
-  const previous = snapshotHistory.get(key)
-  const r = await call('eval', { tabId, expression: SNAPSHOT_JS(selector, scope, query.trim().toLowerCase()), userGesture: false })
-  const v = r.value
-  if (!v) throw new Error(tt('err.snapshotFailed'))
-  if (v.error === 'scope') throw new Error(tt('err.noElement', { sel: selector }))
-
-  await mergeFrameSnapshot(call, tabId, v, scope, query)
-
-  tabDocs.delete(tabId)
-  tabDocs.set(tabId, v.documentId)
+function rememberSnapshot(key, id, documentId, view) {
+  tabDocs.delete(id)
+  tabDocs.set(id, documentId)
   if (tabDocs.size > 256) tabDocs.delete(tabDocs.keys().next().value)
 
-  const old = previous?.url === v.url && previous.documentId === v.documentId ? previous : null
-  const lines = new Map(v.rows.filter(({ ref }) => ref !== undefined).map(({ ref, line }) => [ref, line]))
-  let rows = v.rows.map(({ line }) => line)
-  let mode = ''
-  if (diff) {
-    if (old && cursor > 0 && old.diffPage) {
-      ({ rows, mode } = old.diffPage)
-    } else if (old) {
-      rows = []
-      for (const [ref, line] of lines) {
-        if (!old.lines.has(ref)) rows.push(`[+] ${line}`)
-        else if (old.lines.get(ref) !== line) rows.push(`[~] ${line}`)
-      }
-      for (const [ref, line] of old.lines) if (!lines.has(ref)) rows.push(`[-] ${line}`)
-      mode = tt('res.snap.diff', { count: rows.length })
-    } else {
-      mode = tt('res.snap.full')
-    }
-  }
-
-  const head = [v.title, v.url, tt('res.snap.head', { count: v.count }), mode].filter(Boolean).join('\n')
-  const page = []
-  let chars = head.length
-  const end = Math.min(rows.length, cursor + (maxItems ?? limit))
-  for (let i = cursor; i < end; i++) {
-    if (page.length && chars + rows[i].length + 1 > SNAPSHOT_CHARS) break
-    page.push(rows[i])
-    chars += rows[i].length + 1
-  }
-  const next = cursor + page.length
   snapshotHistory.delete(key)
-  snapshotHistory.set(key, {
-    url: v.url,
-    documentId: v.documentId,
-    lines: cursor > 0 && old ? old.lines : lines,
-    diffPage: diff && next < rows.length ? { rows, mode } : null,
-  })
+  snapshotHistory.set(key, { id, documentId, ...view })
   let cachedRows = [...snapshotHistory.values()].reduce((sum, entry) => sum + entry.lines.size + (entry.diffPage?.rows.length || 0), 0)
-  for (const [view, entry] of snapshotHistory) {
+  for (const [viewKey, entry] of snapshotHistory) {
     if (snapshotHistory.size === 1 || snapshotHistory.size <= 16 && cachedRows <= 60_000) break
     cachedRows -= entry.lines.size + (entry.diffPage?.rows.length || 0)
-    snapshotHistory.delete(view)
+    snapshotHistory.delete(viewKey)
   }
-  const empty = diff && old ? tt('res.snap.noChanges') : tt('res.snap.nothing')
-  let text = `${head}\n\n${page.join('\n') || empty}`
-  if (next < rows.length) text += tt('res.snap.more', { more: rows.length - next, cursor: next })
+}
+
+const refFromLine = (line) => Number(/^\[(\d+)\]/.exec(line)?.[1]) || undefined
+const diffLines = (before, after) => [
+  ...[...after].flatMap(([ref, line]) => !before.has(ref) ? [`[+] ${line}`] : before.get(ref) !== line ? [`[~] ${line}`] : []),
+  ...[...before].flatMap(([ref, line]) => after.has(ref) ? [] : [`[-] ${line}`]),
+]
+
+export function observationBaseline(tabId, url) {
+  const id = tabKey(tabId)
+  const documentId = tabDocs.get(id)
+  return [...snapshotHistory.values()].reverse().find((entry) =>
+    entry.id === id && documentId && entry.documentId === documentId && (!url || entry.url === url) &&
+    entry.mode === 'interactive' && !entry.selector && !entry.query)
+}
+
+export async function snapshot(call, tabId, {
+  selector, scope = 'all', mode = 'interactive', diff = false, query = '', cursor = 0,
+  limit = 300, maxItems, maxChars = SNAPSHOT_CHARS, details = false, autoObserve = false, expectedOrigin, controlEpoch, persist = true,
+} = {}) {
+  const id = tabKey(tabId)
+  query = query.trim().toLowerCase()
+  const key = JSON.stringify([id, selector || '', scope, query, mode])
+  const previous = snapshotHistory.get(key)
+  const readLegacy = async () => {
+    if (autoObserve && !Number.isInteger(controlEpoch)) return { skipped: true }
+    return (await call('eval', {
+      tabId, expression: SNAPSHOT_JS(selector, scope, query, mode, expectedOrigin), userGesture: false,
+      ...(Number.isInteger(controlEpoch) ? { controlEpoch } : {}),
+    }, autoObserve ? 2500 : undefined, autoObserve)).value
+  }
+  const modern = call === bridgeCall && await hasCap('snapshotV2')
+  const v = modern
+    ? await call('snapshotScan', {
+      tabId, selector, scope, query, mode, diff, cursor, limit: maxItems ?? limit, maxChars,
+      prevSnapshotId: diff ? previous?.snapshotId : undefined,
+      prevRevision: diff ? previous?.revision : undefined,
+      ...(autoObserve ? { autoObserve, expectedOrigin } : {}),
+      ...(Number.isInteger(controlEpoch) ? { controlEpoch } : {}),
+    }, autoObserve ? 4000 : undefined, autoObserve)
+    : await readLegacy()
+  if (v?.skipped) return details ? { skipped: true } : ''
+  const validate = (result) => {
+    if (!result) throw new Error(tt('err.snapshotFailed'))
+    if (result.error === 'scope') throw new Error(tt('err.noElement', { sel: selector }))
+  }
+  validate(v)
+
+  if (modern) {
+    v.rows = (v.rows || v.lines || []).map((row) => typeof row === 'string' ? { ref: refFromLine(row), line: row } : row)
+  }
+
+  const old = previous?.url === v.url && previous.documentId === v.documentId ? previous : null
+  if (modern) {
+    const rows = v.rows.map(({ line }) => line).filter(Boolean)
+    const incremental = Boolean(diff && old && v.diffMode !== 'full' && v.diffMode !== 'reset')
+    const refs = incremental || cursor ? new Map(old?.lines) : new Map()
+    for (const line of rows) {
+      const marker = /^\[([+~-])\] (.*)$/.exec(line)
+      const row = marker ? marker[2] : line
+      const ref = refFromLine(row)
+      if (ref === undefined) continue
+      if (marker?.[1] === '-') refs.delete(ref)
+      else refs.set(ref, row)
+    }
+    if (persist) {
+      rememberSnapshot(key, id, v.documentId, {
+        url: v.url, mode, scope, selector, query, lines: refs, snapshotId: v.snapshotId, revision: v.revision,
+        partial: Boolean(cursor || v.more),
+      })
+    }
+    const tooLong = rows.join('\n').length > maxChars
+    const page = fitRows(rows, maxChars, maxItems ?? limit)
+    const response = {
+      incremental, unchanged: Boolean(v.unchanged || incremental && !rows.length),
+      more: Boolean(v.more || tooLong), rows: page, documentId: v.documentId,
+    }
+    response.text = formatSnapshot(v, page, diff, incremental, v.totalRows ?? rows.length, v.nextCursor, v.more)
+    return details ? response : response.text
+  }
+
+  const legacyFrames = !autoObserve && v.rows.some(({ crossPath }) => crossPath)
+  if (!autoObserve) await mergeFrameSnapshot(call, tabId, v, scope, query, mode)
+  const legacyOld = old?.partial ? null : old
+  const refs = new Map(v.rows.filter(({ ref }) => ref !== undefined).map(({ ref, line }) => [ref, line]))
+  let rows = v.rows.map(({ line }) => line).filter(Boolean)
+  if (diff && legacyOld) {
+    const baseline = autoObserve
+      ? new Map([...legacyOld.lines].filter(([ref]) => !isFrameRef(ref)))
+      : legacyOld.lines
+    rows = cursor > 0 && legacyOld.diffPage ? legacyOld.diffPage.rows : diffLines(baseline, refs)
+  }
+  const page = fitRows(rows.slice(cursor), maxChars, maxItems ?? limit)
+  const next = cursor + page.length
+  const more = next < rows.length
+  if (autoObserve && legacyOld?.frameView) {
+    for (const [ref, line] of legacyOld.lines) if (isFrameRef(ref)) refs.set(ref, line)
+  }
+  if (persist) {
+    rememberSnapshot(key, id, v.documentId, {
+      url: v.url, mode, scope, selector, query, lines: cursor > 0 && legacyOld ? legacyOld.lines : refs,
+      frameView: legacyFrames || autoObserve && legacyOld?.frameView, legacyFrames,
+      diffPage: diff && more ? { rows } : null,
+    })
+  }
+  const text = formatSnapshot(v, page, diff, Boolean(legacyOld), rows.length, next, more)
+  return details ? { text, rows: page, incremental: Boolean(diff && legacyOld), unchanged: Boolean(diff && legacyOld && !rows.length), more, documentId: v.documentId } : text
+}
+
+function fitRows(rows, maxChars, limit) {
+  const page = []
+  let chars = 0
+  for (const row of rows) {
+    const add = row.length + Number(page.length > 0)
+    if (page.length >= limit || (page.length > 0 && chars + add > maxChars)) break
+    page.push(row)
+    chars += add
+  }
+  return page
+}
+
+function formatSnapshot(v, rows, diff, incremental, total, next, more) {
+  const mode = diff ? incremental ? tt('res.snap.diff', { count: total }) : tt('res.snap.full') : ''
+  const head = [v.title, v.url, tt('res.snap.head', { count: v.count }), mode].filter(Boolean).join('\n')
+  let text = `${head}\n\n${rows.join('\n') || (incremental && diff ? tt('res.snap.noChanges') : tt('res.snap.nothing'))}`
+  if (more && Number.isInteger(next)) text += tt('res.snap.more', { more: Math.max(0, total - next), cursor: next })
   if (v.outside) text += tt('res.snap.outside', { count: v.outside })
   if (v.capped) text += tt('res.snap.scanCap')
   return text
+}
+
+export async function staleRefHint(call, tabId, ref) {
+  const id = tabKey(tabId)
+  const old = [...snapshotHistory.values()].reverse().find((entry) => entry.id === id && entry.lines.has(ref))
+  if (!old) return ''
+  if (!await hasCap('snapshotV2')) {
+    const panel = await call('panel', {}, 1500, true)
+    if (panel?.protectedCount !== 0) return ''
+    const tabs = await call('tabs', {}, 1500, true)
+    const current = tabs.find(({ id }) => id === tabId)
+    if (!current || new URL(current.url).origin !== new URL(old.url).origin) return ''
+  }
+  let expectedOrigin
+  try { expectedOrigin = new URL(old.url).origin } catch { return '' }
+  const label = (line) => line.replace(/^\[\d+\]\s+/, '').match(/^([^"]+"[^"]+")/)?.[1]?.toLowerCase()
+  const fingerprint = label(old.lines.get(ref))
+  if (!fingerprint) return ''
+  const view = await snapshot(call, tabId, { scope: 'viewport', details: true, autoObserve: true, expectedOrigin, persist: false })
+  const matches = (view.rows || []).filter((line) => label(line) === fingerprint && refFromLine(line) !== ref)
+  return matches.length === 1 ? tt('res.action.refHint', { candidate: refFromLine(matches[0]) }) : ''
 }
 
 /**
@@ -159,7 +273,7 @@ export async function locate(call, tabId, ref, { wantPoint = false } = {}) {
   const n = Number(ref)
   if (!Number.isInteger(n) || n < 1) throw new Error(tt('err.refNotInt', { ref }))
   if (isFrameRef(n)) return locateFrame(call, tabId, n)
-  const r = await call('eval', { tabId, expression: LOCATE_JS(n, wantPoint, tabDocs.get(tabId)), userGesture: false })
+  const r = await call('eval', { tabId, expression: LOCATE_JS(n, wantPoint, expectedDocId(tabId)), userGesture: false })
   const v = r.value
   if (!v || v.gone) throw goneError(n)
   return v
@@ -207,9 +321,12 @@ export async function focusShadow(call, tabId, ref) {
 export async function selectInPage(call, tabId, ref, value) {
   if (isFrameRef(ref)) return frameField(call, tabId, 'frameSelect', { ref, value: String(value) })
   const n = Number(ref)
-  const r = await call('eval', {
-    tabId,
-    expression: `(() => {
+  const r = await call('eval', { tabId, expression: selectFieldJs(tabId, n, value), userGesture: false, requireControl: true })
+  const v = r.value
+  return selectResult(n, v)
+}
+
+const selectFieldJs = (tabId, n, value) => `(() => {
       const el = ${tabRefElementJs(tabId, n)};
       if (!el) return null;
       if (el.tagName !== 'SELECT') return { ok: false, why: ${JSON.stringify(tt('err.selectNotSelect'))} };
@@ -225,10 +342,9 @@ export async function selectInPage(call, tabId, ref, value) {
       el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
       return { ok: true, value: hit.value, label: (hit.textContent || '').trim() };
-    })()`,
-    userGesture: false,
-  })
-  const v = r.value
+    })()`
+
+function selectResult(n, v) {
   if (v === null) throw goneError(n)
   if (!v.ok) {
     throw new Error(
@@ -246,18 +362,96 @@ export async function frameTexts(call, tabId) {
   const r = await call('eval', {
     tabId,
     expression: `(() => {
+      const secrets = new Set();
+      const collectSecrets = (root) => {
+        for (const el of root.querySelectorAll('*')) {
+          if (secrets.size >= 50) return;
+          if (el.shadowRoot) collectSecrets(el.shadowRoot);
+          if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
+            try { if (el.contentDocument?.body) collectSecrets(el.contentDocument); } catch {}
+          }
+          if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA' && !el.isContentEditable) continue;
+          const view = el.ownerDocument?.defaultView || window;
+          if ((${isSensitiveField})(el, view.getComputedStyle(el), true)) {
+            for (const v of [el.value, el.innerText, el.tagName === 'TEXTAREA' && el.defaultValue]) {
+              const s = v ? String(v) : '';
+              if (s.length >= 4) secrets.add(s.slice(0, 512));
+            }
+          }
+        }
+      };
+      collectSecrets(document);
+      const escRe = (s) => s.replace(/[.*+?^{}()|[\\]\\\\$]/g, '\\\\$&');
+      const enc = typeof TextEncoder === 'function' ? new TextEncoder() : null;
+      const makeRules = (minLen) => [...secrets].filter((s) => s.length >= minLen).sort((a, b) => b.length - a.length).map((value) => {
+        if (enc && value.length <= 256) {
+          let pat = '';
+          for (const ch of value) {
+            if (ch === ' ') { pat += '(?: |%20|\\\\+)'; continue; }
+            if (/^[a-zA-Z0-9]$/.test(ch)) { pat += ch; continue; }
+            let pct = '';
+            for (const b of enc.encode(ch)) {
+              const h = b.toString(16).padStart(2, '0');
+              pct += '%' + h.replace(/[a-f]/g, (c) => '[' + c + c.toUpperCase() + ']');
+            }
+            pat += '(?:' + escRe(ch) + '|' + pct + ')';
+          }
+          return { value, re: new RegExp(pat, 'g'), extras: [] };
+        }
+        const extras = new Set();
+        try {
+          const e1 = encodeURIComponent(value);
+          if (e1 && e1 !== value) { extras.add(e1); if (e1.includes('%20')) extras.add(e1.replace(/%20/g, '+')); }
+          const e2 = typeof URLSearchParams === 'function' ? new URLSearchParams([['x', value]]).toString().slice(2) : '';
+          if (e2 && e2 !== value) { extras.add(e2); if (e2.includes('+')) extras.add(e2.replace(/\\+/g, '%20')); }
+        } catch {}
+        return { value, re: null, extras: [...extras].map((v) => new RegExp(escRe(v), 'gi')) };
+      });
+      const applyRules = (text, rules) => {
+        let out = String(text || '');
+        for (const { value, re, extras } of rules) {
+          if (re) out = out.replace(re, '••••');
+          else {
+            out = out.replaceAll(value, '••••');
+            for (const x of extras) out = out.replace(x, '••••');
+          }
+        }
+        return out;
+      };
+      const metaRules = makeRules(6);
+      const textRules = makeRules(4);
+      const safeSrc = (f, doc, cross) => {
+        const rawSrc = f.getAttribute('src') || '';
+        if (cross && rawSrc) {
+          try {
+            const u = new URL(rawSrc, doc.baseURI || location.href);
+            if (u.origin && u.origin !== 'null') return u.origin.slice(0, 120);
+          } catch {}
+          return '';
+        }
+        if (rawSrc) {
+          try {
+            const u = new URL(rawSrc, doc.baseURI || location.href);
+            if (u.origin && u.origin !== 'null') return (u.origin + applyRules(u.pathname + u.search + u.hash, textRules)).slice(0, 120);
+          } catch {}
+        }
+        const raw = rawSrc || f.getAttribute('title') || f.getAttribute('name') || '';
+        return applyRules(raw, metaRules).slice(0, 120);
+      };
       const out = [];
       const walk = (doc, depth, path) => {
         for (const f of doc.querySelectorAll('iframe, frame')) {
           const b = f.getBoundingClientRect();
           if (b.width < 2 || b.height < 2) continue;
-          const src = (f.getAttribute('src') || f.getAttribute('title') || f.getAttribute('name') || '').slice(0, 120);
           const index = Array.prototype.indexOf.call(doc.defaultView.frames || [], f.contentWindow);
           const childPath = [...path, index];
           let d = null;
           try { d = f.contentDocument; } catch {}
-          if (!d?.body || d.defaultView?.origin !== doc.defaultView.origin) { out.push({ src, cross: true, path: childPath }); continue; }
-          out.push({ src, text: (d.body.innerText || '').trim() });
+          if (!d?.body || d.defaultView?.origin !== doc.defaultView.origin) {
+            out.push({ src: safeSrc(f, doc, true), cross: true, path: childPath });
+            continue;
+          }
+          out.push({ src: safeSrc(f, doc, false), text: applyRules((d.body.innerText || '').trim(), textRules) });
           if (depth < 4) walk(d, depth + 1, childPath);
         }
       };
@@ -277,14 +471,9 @@ function missingTarget({ ref, selector }) {
   return ref != null ? goneError(ref) : new Error(tt('err.noElement', { sel: selector || tt('res.input.active') }))
 }
 
-export async function setField(call, tabId, args) {
+const changeFieldJs = (tabId, args) => {
   const { action, checked, value } = args
-  if (action === 'select') return selectInPage(call, tabId, args.ref, value)
-  if (isFrameRef(args.ref)) return frameField(call, tabId, 'frameSetField', args)
-  const { value: result } = await call('eval', {
-    tabId,
-    userGesture: false,
-    expression: `(async () => {
+  return `(async () => {
       const el = ${elementFor(tabId, args)};
       if (!el || !el.isConnected) return null;
       if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') return 'disabled';
@@ -319,12 +508,59 @@ export async function setField(call, tabId, args) {
       if (!el.isConnected) return null;
       if (el.value !== value) return 'rejected';
       return 'ok';
-    })()`,
+    })()`
+}
+
+export async function setField(call, tabId, args) {
+  const { action, value } = args
+  if (action === 'select') return selectInPage(call, tabId, args.ref, value)
+  if (isFrameRef(args.ref)) return frameField(call, tabId, 'frameSetField', args)
+  const { value: result } = await call('eval', {
+    tabId, userGesture: false, requireControl: true, expression: changeFieldJs(tabId, args),
   })
+  checkFieldResult(args, result)
+}
+
+function checkFieldResult(args, result) {
   if (result == null) throw missingTarget(args)
   if (result === 'disabled') throw new Error(tt('err.fieldDisabled'))
   if (result === 'wrong') throw new Error(tt('err.fieldWrong'))
   if (result !== 'ok') throw new Error(tt('err.fieldRejected'))
+}
+
+export async function setFields(call, tabId, fields) {
+  const ops = fields.map((field) => field.action === 'select'
+    ? `() => ${selectFieldJs(tabId, field.ref, field.value)}`
+    : `() => ${changeFieldJs(tabId, field)}`)
+  const { value } = await call('eval', {
+    tabId, userGesture: false, requireControl: true,
+    expression: `(async () => {
+      const ops = [${ops.join(',')}];
+      for (let i = 0; i < ops.length; i++) {
+        try {
+          const status = await ops[i]();
+          if (status !== 'ok' && !status?.ok) {
+            return { completed: i, status: typeof status === 'object' && status !== null ? { why: status.why } : status };
+          }
+        } catch {
+          return { completed: i, status: 'rejected' };
+        }
+      }
+      return { completed: ops.length };
+    })()`,
+  })
+  if (!value || !Number.isInteger(value.completed)) throw new Error(tt('err.fieldRejected'))
+  if (value.completed === fields.length) return value
+  const field = fields[value.completed]
+  try {
+    if (field.action === 'select') {
+      if (value.status === 'rejected') throw new Error(tt('err.fieldRejected'))
+      selectResult(field.ref, value.status)
+    } else checkFieldResult(field, value.status)
+  } catch (error) {
+    return { ...value, error }
+  }
+  return { ...value, error: new Error(tt('err.fieldRejected')) }
 }
 
 export async function scrollElement(call, tabId, args) {

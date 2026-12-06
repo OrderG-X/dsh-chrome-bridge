@@ -4,7 +4,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { installHint, assistInstall } from '../setup.js'
-import { bridgeDir, resolveHost, tokenLines } from './hosts.js'
+import { bridgeDir, resolveHost } from './hosts.js'
 import { t } from './locale.js'
 
 // socket / token / 日志都在只有当前用户进得去的 /tmp/dsh-bridge-<uid>/（和宿主、cb 同一个约定）：
@@ -15,6 +15,13 @@ const WIN = process.platform === 'win32'
 const UID = typeof process.getuid === 'function' ? process.getuid() : null
 
 let sessionHostGetter = null
+let forgetClosedTab = null
+let cachedEndpoint
+const ENDPOINT_TTL_MS = 1000
+
+export function setClosedTabHandler(fn) {
+  forgetClosedTab = fn
+}
 export function setSessionHostGetter(fn) {
   sessionHostGetter = typeof fn === 'function' ? fn : null
 }
@@ -22,9 +29,22 @@ export function setSessionHostGetter(fn) {
 // 统一按 host/profile、当前调用上下文（callInfo.host）、会话绑定宿主、最近聚焦宿主或旧单路径解析目标。
 export function resolveEndpoint(host) {
   const store = callInfo.getStore()
-  const explicit = host !== undefined && host !== null && host !== '' ? host : (store?.host || null)
-  const sessionHost = !explicit && sessionHostGetter ? sessionHostGetter() : null
-  return resolveHost({ host: explicit, sessionHost })
+  const selectedHost = host || store?.host || null
+  const explicit = Boolean(selectedHost)
+  const sessionHost = !selectedHost && sessionHostGetter ? sessionHostGetter() : null
+  const env = JSON.stringify([bridgeDir(), process.env.DSH_BRIDGE_SOCK, process.env.DSH_BRIDGE_TOKEN])
+  const route = selectedHost || sessionHost
+  if (cachedEndpoint?.env === env && performance.now() < cachedEndpoint.until &&
+      cachedEndpoint.explicit === explicit &&
+      (cachedEndpoint.route === route || (route !== null && route === cachedEndpoint.endpoint.id))) {
+    return cachedEndpoint.endpoint
+  }
+  cachedEndpoint = undefined
+  const endpoint = resolveHost({ host: selectedHost, sessionHost })
+  if (typeof route !== 'object' || route === null) {
+    cachedEndpoint = { route, explicit, env, endpoint, until: performance.now() + ENDPOINT_TTL_MS }
+  }
+  return endpoint
 }
 
 /** 宿主起没起：socket 文件在不在；Windows 看 token 文件或注册表里有没有管道名（宿主退出时会删掉） */
@@ -108,6 +128,21 @@ const HINT = () => installHint() + firstAid()
  */
 export function call(op, args = {}, timeoutMs = 65000, quiet = false, opts = {}) {
   const hint = () => (quiet ? '' : HINT())
+  const store = callInfo.getStore()
+  if (store?.batch?.tabId === args.tabId && Number.isInteger(store?.batch?.controlEpoch)) {
+    args = { ...args, controlEpoch: store.batch.controlEpoch }
+    if (op === 'eval') args.requireControl = true
+    if (store.batch.stopOnNav && ['act', 'click', 'dragGesture', 'waitCondition', 'networkIdle'].includes(op) &&
+        (store.batch.expectedUrlHash || store.batch.expectedDocToken != null || Number.isInteger(store.batch.expectedNavGen))) {
+      if (store.batch.expectedUrlHash && args.expectedUrlHash === undefined) args.expectedUrlHash = store.batch.expectedUrlHash
+      if (store.batch.expectedDocToken != null && args.expectedDocToken === undefined) {
+        args.expectedDocToken = store.batch.expectedDocToken
+      }
+      if (Number.isInteger(store.batch.expectedNavGen) && args.expectedNavGen === undefined) {
+        args.expectedNavGen = store.batch.expectedNavGen
+      }
+    }
+  }
   return new Promise((resolve, reject) => {
     let endpoint
     try {
@@ -115,12 +150,16 @@ export function call(op, args = {}, timeoutMs = 65000, quiet = false, opts = {})
     } catch (e) {
       return reject(e)
     }
+    const fail = (error) => {
+      if (cachedEndpoint?.endpoint === endpoint) cachedEndpoint = undefined
+      reject(error)
+    }
     const { socket, tokenFile, dir } = endpoint
     if (!hostUp(endpoint)) {
-      return reject(new Error(t('err.bridgeDown', { sock: socket || tokenFile || dir, hint: hint() })))
+      return fail(new Error(t('err.bridgeDown', { sock: socket || tokenFile || dir, hint: hint() })))
     }
-    try { checkDir(WIN ? dir : path.dirname(socket)) } catch (e) { return reject(e) }
-    const token = endpoint.token || (tokenFile ? tokenLines(tokenFile)[0] : null) || null
+    try { checkDir(WIN ? dir : path.dirname(socket)) } catch (e) { return fail(e) }
+    const token = endpoint.token || null
     const id = crypto.randomUUID()
     const sock = net.connect(socket)
     let acc = ''
@@ -134,10 +173,9 @@ export function call(op, args = {}, timeoutMs = 65000, quiet = false, opts = {})
       fn(v)
     }
     sock.setEncoding('utf8')
-    const store = callInfo.getStore()
     let client = BASE_CLIENT
     if (store) {
-      const { host: _host, ...rest } = store
+      const { host: _host, batch: _batch, ...rest } = store
       client = rest
     }
     // timeoutMs 也带给宿主：它按这个等扩展，不再一律 45 秒（等元素、截图这类慢操作以前必定被它掐掉）
@@ -147,23 +185,35 @@ export function call(op, args = {}, timeoutMs = 65000, quiet = false, opts = {})
       const i = acc.indexOf('\n')
       if (i < 0) return
       let msg
-      try { msg = JSON.parse(acc.slice(0, i)) } catch { return finish(reject, new Error(t('err.badJson'))) }
+      try { msg = JSON.parse(acc.slice(0, i)) } catch { return finish(fail, new Error(t('err.badJson'))) }
       if (msg.ok) return finish(resolve, msg.result)
       const message = String(msg.error || t('err.unknownHostError'))
+      const tabId = args.tabId ?? args.openerTabId
+      if (tabId != null && /No tab with id|tab (?:has been |was |is )?closed|标签页已经不存在|标签页(?:已被|已|被)关闭|вкладка закрыта/i.test(message)) {
+        forgetClosedTab?.(tabId, endpoint.id)
+        const error = new Error(t('err.noTab'))
+        error.code = 'NO_TAB'
+        return finish(fail, error)
+      }
       if (message.startsWith('USER_ACTIVE ')) {
         const error = new Error(t('err.userActive'))
         error.code = 'USER_ACTIVE'
-        return finish(reject, error)
+        return finish(fail, error)
       }
       if (message.startsWith('USER_DENIED_SENSITIVE')) {
         const error = new Error(t('err.userDeniedSensitive'))
         error.code = 'USER_DENIED_SENSITIVE'
-        return finish(reject, error)
+        return finish(fail, error)
       }
       if (message.startsWith('CONFIRM_LATE')) {
         const error = new Error(t('err.confirmLate'))
         error.code = 'CONFIRM_LATE'
-        return finish(reject, error)
+        return finish(fail, error)
+      }
+      if (message.startsWith('BATCH_NAVIGATED')) {
+        const error = new Error(message)
+        error.code = 'BATCH_NAVIGATED'
+        return finish(fail, error)
       }
       const disconnected = /扩展未连接|扩展.{0,12}(?:没装|未装|被停用)|extension.{0,20}(?:not connected|not installed|disabled)/i
       const hostTimeout = /扩展 (\d+ms) 没回|CDP .+? (\d+) 秒没回应/i.exec(message)
@@ -172,19 +222,19 @@ export function call(op, args = {}, timeoutMs = 65000, quiet = false, opts = {})
         : message + (disconnected.test(message) ? hint() : '')
       const failure = new Error(error)
       if (hostTimeout) failure.code = 'EXTENSION_TIMEOUT'
-      finish(reject, failure)
+      finish(fail, failure)
     })
     sock.on('error', (e) => {
       const message = e.code === 'ECONNREFUSED' ? t('err.staleSocket')
         : ['ECONNRESET', 'EPIPE'].includes(e.code) ? t('err.closed')
           : t('err.connect', { message: e.message, hint: hint() })
-      finish(reject, new Error(message))
+      finish(fail, new Error(message))
     })
-    sock.on('close', () => finish(reject, new Error(t('err.closed'))))
+    sock.on('close', () => finish(fail, new Error(t('err.closed'))))
     timer = setTimeout(() => {
       const err = new Error(t('err.timeout', { ms: `${timeoutMs}ms` }))
       err.code = 'EXTENSION_TIMEOUT'
-      finish(reject, err)
+      finish(fail, err)
     }, timeoutMs)
   })
 }

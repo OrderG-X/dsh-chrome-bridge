@@ -48,7 +48,7 @@ function currentHostKey() {
 function hostEntry(key = currentHostKey()) {
   let entry = hostVersions.get(key)
   if (!entry) {
-    entry = { version: undefined, probe: undefined, lastProbe: 0 }
+    entry = { version: undefined, caps: undefined, probe: undefined, lastProbe: 0 }
     hostVersions.set(key, entry)
     if (hostVersions.size > 32) hostVersions.delete(hostVersions.keys().next().value)
   }
@@ -61,9 +61,15 @@ function checkExtensionVersion() {
   entry.lastProbe = Date.now()
   entry.probe = call('version', {}, 1200, true).then((r) => {
     entry.version = r?.version
+    entry.caps = r?.caps
     return r || {}
   }).catch(() => ({})).finally(() => { entry.probe = undefined })
   return entry.probe
+}
+
+export async function hasCap(name) {
+  await cursorReady()
+  return hostVersions.get(currentHostKey())?.caps?.[name] === true
 }
 
 export function getExtVersion() {
@@ -113,6 +119,7 @@ export async function refreshExtension() {
     if (version === want) return
     await call('reload', {}, 5000)
     entry.version = undefined
+    entry.caps = undefined
     entry.lastProbe = 0
     trace(`扩展 ${version} → ${want}：已让它重载`)
   } catch (e) {

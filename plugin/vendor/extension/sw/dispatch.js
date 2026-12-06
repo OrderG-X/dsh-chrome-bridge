@@ -37,6 +37,7 @@ async function trackOpened(id, run, hasChooser = false) {
       }
       return { id: t.id, url, title: tab.title || '' }
     }))
+    if (result.receipt && result.openedTabs) result.receipt.openedTabs = result.openedTabs
     return result
   } finally {
     S.tabCreated.delete(listener)
@@ -75,9 +76,12 @@ async function handle(msg) {
   const isDragReleaseCleanup = op === 'cdp' && args.method === 'Input.dispatchMouseEvent' &&
     args.params?.type === 'mouseReleased' && Number.isInteger(args.releaseOnlyForAttachSeq)
   const controlledEval = op === 'eval' && args.requireControl === true
-  const guardedOp = !isDragReleaseCleanup && (TAKEOVER_OPS.has(op) || rawInput || op === 'cursor' || controlledEval)
+  const guardedOp = !isDragReleaseCleanup && (TAKEOVER_OPS.has(op) || rawInput || op === 'cursor' || op === 'waitCondition' || op === 'networkIdle' || op === 'nav' || op === 'historyNav' || op === 'dialog' || controlledEval)
   const reqEpoch = Number.isInteger(tabId) ? (S.controlEpoch.get(tabId) || 0) : null
   const reqReleaseAll = S.releaseAllEpoch
+  if (isDragReleaseCleanup && !Number.isInteger(args.controlEpoch) && reqEpoch !== null) {
+    args.controlEpoch = reqEpoch
+  }
   const expectedEpoch = Number.isInteger(args.controlEpoch) ? args.controlEpoch : reqEpoch
   try {
     const ops = getOps()
@@ -123,6 +127,7 @@ async function handle(msg) {
       }
       if (args.timeoutMs !== undefined) args.timeoutMs = timeLeft(tExec + args.timeoutMs)
       if (Number.isInteger(tabId)) S.tabSessions.set(tabId, clientKey(client))
+      if (op === 'act') return fn(args) // tracks only its triggering action, before expect and receipt
       return OPEN_TRACKED.has(op) ? trackOpened(tabId, () => fn(args), Boolean(args.chooser)) : fn(args)
     }
     const result = await (QUEUED.has(op) || rawInput || controlledEval ? enqueue(tabId, run) : run())

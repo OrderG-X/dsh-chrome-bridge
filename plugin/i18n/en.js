@@ -57,7 +57,7 @@ export default {
   'param.ref': 'Element ref: the [N] numbers listed by browser_read(what=snapshot). Most reliable — when you have a ref, do not guess a selector',
 
   // ── browser_tabs ───────────────────────────────────────────────────────
-  'tool.tabs.desc': 'List / find / open / close / switch Chrome tabs. Every other browser_* tool takes a tab argument, so call this first to get an id. It drives the user\'s real Chrome (logins intact) and never spins up a clean browser. Pages opened with open go by default into a separate "DSH work window" in the background without stealing focus, so the page the user is looking at is left alone.',
+  'tool.tabs.desc': 'List / find / open / close / switch Chrome tabs. Every other browser_* tool takes a tab argument, so call this first to get an id. It drives the user\'s real Chrome (logins intact) and never spins up a clean browser. Pages opened with open go by default into a separate "DSH work window" in the background without stealing focus, so the page the user is looking at is left alone. Use page changes in the action receipt. Use browser_batch for a known sequence.',
   'tool.tabs.action': 'list all; find filters by title/URL; open opens a new tab (background work window by default); close closes it; activate brings it to the front (that pulls the window in front of the user — do not use it unless asked); profiles lists all connected Chrome profiles/browsers',
   'tool.tabs.query': 'Keyword for action=find (matches title or URL)',
   'tool.tabs.url': 'URL to open when action=open',
@@ -71,7 +71,7 @@ export default {
   'tool.read.limit': "Snapshot rows per page (default 300). Other reads use characters (default 6000).",
 
   // ── browser_click ──────────────────────────────────────────────────────
-  'tool.click.desc': 'Click something on the page. Most reliable is ref (the number browser_read what=snapshot gave you); next selector or text (find by visible text); failing that, fall back to x/y coordinates. It sends real mouse events (can trigger new windows, dialogs, focus), not synthetic JS clicks. A small cursor appears on the user\'s screen while clicking.',
+  'tool.click.desc': 'Click something on the page. Most reliable is ref (the number browser_read what=snapshot gave you); next selector or text (find by visible text); failing that, fall back to x/y coordinates. It sends real mouse events (can trigger new windows, dialogs, focus), not synthetic JS clicks. A small cursor appears on the user\'s screen while clicking. Use page changes in the action receipt. Use browser_batch for a known sequence.',
   'tool.click.selector': 'CSS selector',
   'tool.click.text': 'Find the element by its visible text and click it (survives redesigns better than a selector)',
   'tool.click.x': 'Viewport X coordinate (with y)',
@@ -79,7 +79,7 @@ export default {
   'tool.click.count': 'Number of clicks; default 1 (2 = double click)',
 
   // ── browser_input ──────────────────────────────────────────────────────
-  'tool.input.desc': 'Type into the page: type enters text (focusing selector first if given), key presses keys (combos like meta+a work), select picks a dropdown option, upload attaches files, focus focuses, hover hovers, scroll scrolls the page or a container, fill replaces text, and check sets the checked state.',
+  'tool.input.desc': 'Type into the page: type enters text (focusing selector first if given), key presses keys (combos like meta+a work), select picks a dropdown option, upload attaches files, focus focuses, hover hovers, scroll scrolls the page or a container, fill replaces text, and check sets the checked state. Use page changes in the action receipt. Use browser_batch for a known sequence.',
   'tool.input.action': 'Input action to perform',
   'tool.input.text': "Text to enter with type or fill.",
   'tool.input.ref': '%ref; can replace selector',
@@ -93,7 +93,7 @@ export default {
   'tool.input.y': 'Viewport Y for action=hover when no selector is given',
 
   // ── browser_nav ────────────────────────────────────────────────────────
-  'tool.nav.desc': 'Go to a URL (action=go, the default), or go back, forward or reload. All of them wait for the page to finish loading.',
+  'tool.nav.desc': "Go to a URL (action=go by default), go back or forward, or reload. Go waits for document readiness by default. Use page changes in the action receipt. Use browser_batch for a known sequence.",
   'tool.nav.action': 'go navigates to url (default); back / forward / reload need no url',
   'tool.nav.url': 'Target URL when action=go',
 
@@ -117,12 +117,12 @@ export default {
   'tool.wait.timeoutMs': 'Timeout in milliseconds; default 15000, max %max',
 
   // ── browser_dialog ─────────────────────────────────────────────────────
-  'tool.dialog.desc': 'Handle alert / confirm / prompt dialogs. A blocking dialog freezes every later action on the page, so when browser_read(what=info) reports one, call this first.',
+  'tool.dialog.desc': 'Handle alert / confirm / prompt dialogs. A blocking dialog freezes every later action on the page, so when browser_read(what=info) reports one, call this first. Use page changes in the action receipt. Use browser_batch for a known sequence.',
   'tool.dialog.action': 'accept confirms, dismiss cancels',
   'tool.dialog.text': 'Text to enter into a prompt dialog',
 
   // ── browser_drag ───────────────────────────────────────────────────────
-  'tool.drag.desc': 'Drag something to another place: sortable lists, kanban cards, sliders, canvases and so on. Give the start and the end each as a ref (snapshot number), selector, text (visible text) or x/y coordinates; drop zones ("drop here" boxes) usually have no ref, so toText is the easiest way to find them. Both HTML5 draggable drag-and-drop and mouse-driven components are handled; screenshot or read the page afterwards to confirm the result.',
+  'tool.drag.desc': 'Drag something to another place: sortable lists, kanban cards, sliders, canvases and so on. Give the start and the end each as a ref (snapshot number), selector, text (visible text) or x/y coordinates; drop zones ("drop here" boxes) usually have no ref, so toText is the easiest way to find them. Both HTML5 draggable drag-and-drop and mouse-driven components are handled. Use page changes in the action receipt. Use browser_batch for a known sequence.',
   'tool.drag.fromRef': 'Start: %ref',
   'tool.drag.fromSelector': 'Start: CSS selector',
   'tool.drag.fromText': 'Start: find the element by visible text',
@@ -361,7 +361,7 @@ export default {
   'tool.read.query': "Filter snapshot text, roles and values, ignoring case.",
   'tool.read.cursor': "Resume a snapshot from this row offset, default 0.",
   'tool.input.checked': "Desired checked state for check.",
-  'tool.fill.desc': "Fill text fields, select options or set checkbox states by snapshot ref. Stops on the first failure. Optionally click a submit button after all fields succeed.",
+  'tool.fill.desc': "Fill text fields, select options or set checkbox states by snapshot ref. Stops on the first failure. Optionally click a submit button after all fields succeed. Use page changes in the action receipt. Use browser_batch for a known sequence.",
   'tool.fill.fields': "1–30 fields in order. Use value for fill (default) and select, and checked for check.",
   'tool.fill.submitRef': "Click this ref only after every field succeeds.",
   'tool.screenshot.quality': "JPEG quality from 1 to 100, default 75.",
@@ -462,4 +462,31 @@ export default {
   'res.shot.marksUnavailable': '\nlegend (image unmarked): %legend%more',
   'res.shot.marksMore': '… (%count more)',
   'res.shot.marksEmpty': 'no markable elements in viewport',
+  'card.batch': "Browser batch",
+  'param.observe': "Observe after the action. The default diff shows changes or the viewport when there is no baseline. Choose viewport, page with prose and refs, or none.",
+  'param.expect': "Optional post-action condition. Supply exactly one of selector, text, or url. Set gone to wait for it to disappear.",
+  'param.navWait': "Navigation wait phase. The default dom waits for document readiness, load for full load, idle for network quiet, and none returns immediately.",
+  'tool.input.clear': "Clear the target before typing.",
+  'tool.input.submit': "Press Enter after typing.",
+  'tool.read.mode': "Snapshot defaults to interactive elements. Page mode interleaves short prose and interactive refs in reading order.",
+  'tool.batch.desc': "Run 1–12 known steps in order on one tab. Stops on errors, dialogs, and by default navigation. Observes once at the end.",
+  'tool.batch.steps': "Supports click, type, key, select, check, fill, hover, scroll, wait, and nav. Use the matching single-tool parameters.",
+  'tool.batch.stopOnNav': "Stop after navigation. Defaults to true.",
+  'err.batchCount': "Provide 1 to 12 batch steps.",
+  'err.batchOptions': "Invalid batch stopOnNav or observe option.",
+  'err.batchStep': "Invalid step action or parameters.",
+  'err.batchControl': "Could not verify control of this tab.",
+  'err.expect': "Expect requires exactly one valid selector, text, or url condition.",
+  'err.navWait': "Wait must be dom, load, idle, or none.",
+  'res.hint.steps': "%n steps",
+  'res.batch.completed': "Completed the first %count steps.",
+  'res.batch.stopped': "Stopped at step %step (%reason).",
+  'res.batch.dialog': "a dialog opened",
+  'res.batch.navigated': "the page navigated",
+  'res.batch.unverified': "could not verify page state",
+  'res.action.unchanged': "Page elements unchanged.",
+  'res.action.expectMet': "Expected condition met.",
+  'res.action.expectUnmet': "Expected condition unmet.",
+  'res.action.refHint': " A similar element is now [%candidate].",
+  'res.batch.protected': "the page is protected",
 }

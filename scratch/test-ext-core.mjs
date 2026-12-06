@@ -40,10 +40,20 @@ async function world(t, { debugged = [], lang = 'en' } = {}) {
       attach: noop, detach: async ({ tabId }) => detached.push(tabId), onDetach: event(), onEvent: event() },
     scripting: { executeScript: async details => { injections.push(details) } },
   }
+  const docContexts = new Map()
+  const docCtx = id => {
+    if (!docContexts.has(id)) docContexts.set(id, vm.createContext({ window: {}, performance: { timeOrigin: 1000 + id }, location: { href: tab(id).url } }))
+    return docContexts.get(id)
+  }
   const w = { chrome, port, calls, posted, saved, injections, badges, detached, tab, timers, command: async () => ({}) }
   chrome.debugger.sendCommand = async ({ tabId }, method, params) => {
     calls.push({ tabId, method, params })
-    return w.command(method, params, tabId)
+    const res = await w.command(method, params, tabId)
+    if (method === 'Runtime.evaluate' && res && typeof res === 'object' && !('result' in res) && !('exceptionDetails' in res) &&
+        String(params?.expression || '').includes('__dshDocToken')) {
+      return { result: { value: vm.runInContext(params.expression, docCtx(tabId)) } }
+    }
+    return res
   }
   const originalChrome = globalThis.chrome
   globalThis.chrome = chrome

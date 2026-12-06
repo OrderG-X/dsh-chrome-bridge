@@ -433,6 +433,7 @@ try {
           else if (op === 'shot') result = { data: 'aW1hZ2U=', format: args.format }
           else if (op === 'text') result = { text: 'Page fixture' }
           else if (op === 'tabs') result = [{ id: 8, url: publicPage, title: 'Fixture' }]
+          else if (op === 'panel') result = { protectedCount: 0 }
           else if (args.method === 'Page.captureScreenshot') result = { result: { data: 'aW1hZ2U=' } }
           else if (args.method === 'Network.getCookies') return reply({ ok: false, error: 'Cookie read failed' })
           else result = {}
@@ -459,7 +460,7 @@ try {
     applyFixture('en')
     try {
       const run = (name, params) => tools.get(name).execute({ tab: '8', ...params }, { sessionId: 'fixture' })
-      assert.equal(tools.size, 15)
+      assert.equal(tools.size, 16)
       const partial = await run('browser_fill', {
         fields: [{ ref: ref(field), value: 'changed' }, { ref: 999999, value: 'gone' }, { ref: ref(checkbox), action: 'check', checked: true }],
         submitRef: ref(button),
@@ -605,7 +606,7 @@ try {
 
       const alert = make('DIV', { role: 'alert' }, 'Old text')
       append(body, alert)
-      const unchanged = await run('browser_click', { text: 'Submit later', count: 2, button: 'middle' })
+      const unchanged = await run('browser_click', { text: 'Submit later', count: 2, button: 'middle', observe: 'none' })
       assert.doesNotMatch(unchanged.text, /\n/)
       assert.deepEqual(records.findLast(({ op }) => op === 'clickText').args, {
         tabId: 8, clickCount: 2, button: 'middle', chooser: true, text: 'Submit later', exact: false,
@@ -624,18 +625,22 @@ try {
       })
       assert.match(changed.text, /→ Changed title https:\/\/app\.example\.org\/changed/)
       assert.match(changed.text, /\[12\].*details.*Use tab/)
-      assert.match(changed.text, /obscured by div Modal overlay.*confirm.*Continue.*Untrusted page message “Export queued”/)
+      assert.match(changed.text, /obscured by div Modal overlay.*confirm.*Continue/)
       assert.equal(changed.text.split('\n').length, 4)
 
       pendingDialog = undefined
+      onAction = () => { alert.innerText = 'Export finished' }
+      const withLive = await run('browser_click', { ref: ref(button), observe: 'none' })
+      assert.match(withLive.text, /obscured by div Modal overlay.*Untrusted page message “Export finished”/)
+
       onAction = () => {}
       ignoreActionProbes = true
-      const pressed = await run('browser_input', { action: 'key', key: 'Enter' })
+      const pressed = await run('browser_input', { action: 'key', key: 'Enter', observe: 'none' })
       assert.match(pressed.text, /Enter.*\n.*details/)
       assert.match(pressed.text, /obscured by div Modal overlay/)
       ignoreActionProbes = false
       onAction = () => { ctx.location.href = 'https://app.example.org/target' }
-      assert.match((await run('browser_nav', { url: 'https://app.example.org/target' })).text, /→ .*target/)
+      assert.match((await run('browser_nav', { url: 'https://app.example.org/target', observe: 'none' })).text, /→ .*target/)
       onAction = () => {}
       actionResult = {}
 

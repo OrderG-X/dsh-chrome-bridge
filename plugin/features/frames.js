@@ -23,10 +23,13 @@ export async function frameField(call, tabId, operation, args) {
   throw new Error(tt(errors[result] || 'err.fieldRejected'))
 }
 
-export async function mergeFrameSnapshot(call, tabId, v, scope, query) {
+export async function mergeFrameSnapshot(call, tabId, v, scope, query, mode = 'interactive') {
   const paths = v.rows.filter(row => row.crossPath).map(row => row.crossPath)
   if (paths.length) {
-    const extra = await frameOp(call, 'frameSnapshot', tabId, { paths, scope, query: query.trim().toLowerCase() })
+    const extra = await frameOp(call, 'frameSnapshot', tabId, {
+      paths, scope, query: query.trim().toLowerCase(),
+      ...(mode && mode !== 'interactive' ? { mode } : {}),
+    })
     const byPath = new Map()
     for (const group of extra?.groups || []) {
       const key = group.path.join('.')

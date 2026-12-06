@@ -1,4 +1,5 @@
 import { t } from '../core/locale.js'
+import { buildBatch } from './batch.js'
 import { buildTabs } from './tabs.js'
 import { buildRead } from './read.js'
 import { buildClick } from './click.js'
@@ -18,7 +19,7 @@ import { buildRecord } from './record.js'
 export function buildTools(deps) {
   // 好几处参数说明共用这两段，按当前语言取一次。
   const toolDeps = { ...deps, TAB: t('param.tab'), REF: t('param.ref') }
-  return [
+  const tools = [
     buildTabs(toolDeps),
     buildRead(toolDeps),
     buildClick(toolDeps),
@@ -35,4 +36,5 @@ export function buildTools(deps) {
     buildDevtools(toolDeps),
     buildRecord(toolDeps),
   ]
+  return [...tools, buildBatch(toolDeps, tools)]
 }

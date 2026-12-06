@@ -63,6 +63,7 @@ export function hintOf(name, a = {}) {
         ? t('res.hint.typing', { n: String(a.text ?? a.value ?? '').length }) + (a.ref != null || a.selector ? ` → ${el()}` : '')
         : a.action === 'key' ? t('res.hint.key', { key: a.key || '' })
           : `${a.action} ${el()}`.trim()
+    case 'browser_batch': return t('res.hint.steps', { n: a.steps?.length || 0 })
     case 'browser_fill': return t('res.hint.fields', { n: a.fields?.length || 0 })
     case 'browser_nav': return (a.action && a.action !== 'go') ? a.action : short(a.url, 50)
     case 'browser_screenshot': return [a.mode === 'element' ? t('res.hint.element', { el: el() }) : a.mode || '', a.marks ? 'marks' : ''].filter(Boolean).join(' ')
@@ -95,8 +96,14 @@ export function hintOf(name, a = {}) {
 }
 
 /** 等价于 dsh-tools 的 defineTool（只用它的产出形状，不依赖它） */
+const toolImplementations = new WeakMap()
+
+export function executeInScope(tool, args, exec) {
+  return toolImplementations.get(tool)(args, exec)
+}
+
 export function defineTool(options) {
-  return {
+  const tool = {
     name: options.name,
     description: options.description,
     parameters: specToJsonSchema(options.parameters),
@@ -116,6 +123,8 @@ export function defineTool(options) {
       return callInfo.run(info, () => options.execute(args, exec))
     },
   }
+  toolImplementations.set(tool, options.execute)
+  return tool
 }
 
 export const pageContent = (text) => `${t('res.pageUntrusted')}\n${text}`

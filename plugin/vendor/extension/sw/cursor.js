@@ -1,4 +1,4 @@
-import { evaluate, send } from './cdp.js'
+import { ensure, evaluate, send } from './cdp.js'
 import { withChooser } from './chooser.js'
 import { PAUSED_MSG, S } from './state.js'
 import { CURSOR_ICON, CURSOR_TAB_TITLE, IDLE_ICON, labels, setTabFavicon } from './tabui.js'
@@ -103,6 +103,23 @@ async function cursorMove(tabId, x, y, opts = {}) {
     if (opts.deadline !== undefined && (Date.now() >= opts.deadline || isTimeoutError(e))) throw e
     return null
   }
+}
+
+// Chrome's focus emulation makes document.hasFocus() unsuitable here.
+async function moveForAction(tabId, x, y, opts) {
+  let foreground
+  try {
+    const tab = await chrome.tabs.get(Number(tabId))
+    if (tab.active === false) foreground = false
+    else if (tab.active === true) foreground = (await chrome.windows.get(tab.windowId)).focused
+  } catch {}
+  opts.check?.()
+  const d = await cursorMove(tabId, x, y, { ...opts, ...(foreground === false && { duration: 0 }) })
+  // Older hosts that cannot report foreground status keep the original demonstration timing.
+  if (d !== null && foreground !== false && (S.cursorPace === 'smooth' || foreground === undefined)) {
+    await (opts.deadline ? within(settle(d), timeLeft(opts.deadline), '等待光标超时') : settle(d))
+  }
+  return d
 }
 
 /** 光标的其它表情（click / down / up / label / scroll）：只在光标已经在页面里时做，出错不管 */
@@ -441,6 +458,62 @@ function makeClickGuard(tabId, deadline, extraCheck) {
   }
 }
 
+const DOC_HASH_JS = `function(u){const s=String(u||'');let h1=0x811c9dc5,h2=0x9e3779b9;for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);h1=Math.imul(h1^c,0x01000193);h2=Math.imul(h2^c,0x85ebca6b)}return (h1>>>0).toString(16).padStart(8,'0')+(h2>>>0).toString(16).padStart(8,'0')}`
+const validDocToken = (tok) => (typeof tok === 'number' && Number.isFinite(tok)) || (typeof tok === 'string' && tok.length > 0)
+
+async function readDocBinding(id, timeoutMs = 400) {
+  let timer
+  try {
+    const res = await Promise.race([
+      chrome.debugger.sendCommand({ tabId: id }, 'Runtime.evaluate', {
+        expression: `(() => {
+          const tok = globalThis.performance?.timeOrigin ?? (typeof window !== 'undefined' ? (window.__dshDocToken ||= Math.random().toString(36).slice(2)) : null);
+          const href = typeof location !== 'undefined' && location?.href ? location.href : '';
+          return ((typeof tok === 'number' && Number.isFinite(tok)) || (typeof tok === 'string' && tok.length > 0))
+            ? { expectedDocToken: tok, ...(href ? { expectedUrlHash: (${DOC_HASH_JS})(href) } : {}) }
+            : null;
+        })()`,
+        returnByValue: true,
+      }),
+      new Promise((resolve) => { timer = setTimeout(() => resolve(null), timeoutMs) }),
+    ])
+    if (!res || res.exceptionDetails || !('result' in res)) return { failed: true }
+    const val = res.result?.value
+    if (!val || typeof val !== 'object' || !validDocToken(val.expectedDocToken)) return { failed: true }
+    return { binding: val }
+  } catch {
+    return { failed: true }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function docBindingOk(id, docBinding, timeoutMs = 300) {
+  let timer
+  try {
+    const res = await Promise.race([
+      chrome.debugger.sendCommand({ tabId: id }, 'Runtime.evaluate', {
+        expression: `(() => {
+          const tok = globalThis.performance?.timeOrigin ?? (typeof window !== 'undefined' ? window.__dshDocToken : null);
+          const href = typeof location !== 'undefined' && location?.href ? location.href : '';
+          const hash = (${DOC_HASH_JS})(href);
+          return ((typeof tok === 'number' && Number.isFinite(tok)) || (typeof tok === 'string' && tok.length > 0)) &&
+            (${docBinding.expectedDocToken != null ? `tok === ${JSON.stringify(docBinding.expectedDocToken)}` : 'true'}) &&
+            (${docBinding.expectedUrl ? `href === ${JSON.stringify(docBinding.expectedUrl)}` : 'true'}) &&
+            (${docBinding.expectedUrlHash ? `hash === ${JSON.stringify(docBinding.expectedUrlHash)}` : 'true'});
+        })()`,
+        returnByValue: true,
+      }),
+      new Promise((resolve) => { timer = setTimeout(() => resolve(null), timeoutMs) }),
+    ])
+    return !res?.exceptionDetails && res?.result?.value === true
+  } catch {
+    return false
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 async function clickPoint(tabId, x, y, opts = {}) {
   const id = Number(tabId)
   const n = Number(opts.clickCount || 1)
@@ -452,9 +525,8 @@ async function clickPoint(tabId, x, y, opts = {}) {
 
   // 先让光标飞过去，人眼看得见，再发真实点击
   if (opts.cursor && S.showCursor) {
-    const d = await cursorMove(tabId, base.x, base.y, { label: opts.cursor.label, deadline: opts.deadline })
+    const d = await moveForAction(tabId, base.x, base.y, { label: opts.cursor.label, deadline: opts.deadline, check: opts.check })
     if (d !== null) {
-      await (opts.deadline ? within(settle(d), budget(), '等待光标超时') : settle(d))
       if (typeof opts.check === 'function') opts.check()
       await cursorFx(tabId, `(window.__dshCursor.beginAgent && window.__dshCursor.beginAgent(1500), window.__dshCursor.click(${base.x}, ${base.y}, ${n}), 1)`, opts.deadline)
       if (S.cursorReady.has(id)) S.pageAgentUntil.set(id, Date.now() + 1500)
@@ -462,22 +534,66 @@ async function clickPoint(tabId, x, y, opts = {}) {
   }
 
   if (typeof opts.check === 'function') opts.check()
-  await send(tabId, 'Input.dispatchMouseEvent', { ...base, type: 'mouseMoved', buttons: 0 }, budget(), opts.check)
+  const pressCheck = typeof opts.pressCheck === 'function' ? opts.pressCheck : opts.check
+  if (typeof opts.verifyFrames === 'function') await opts.verifyFrames()
+  if (typeof pressCheck === 'function') pressCheck()
+  await send(tabId, 'Input.dispatchMouseEvent', { ...base, type: 'mouseMoved', buttons: 0 }, budget(), pressCheck, opts.docBinding ? { docBinding: opts.docBinding } : undefined)
   await new Promise(r => setTimeout(r, 12))
   return withChooser(tabId, opts.chooser, async () => {
     if (typeof opts.check === 'function') opts.check()
-    if (typeof opts.beforePress === 'function') {
-      await opts.beforePress()
-      if (typeof opts.check === 'function') opts.check()
+    if (typeof opts.beforePress === 'function') await opts.beforePress()
+    if (typeof opts.verifyFrames === 'function') await opts.verifyFrames()
+    if (typeof pressCheck === 'function') pressCheck()
+    let relBinding = opts.releaseBinding || opts.docBinding
+    let probedNavGen
+    if (!relBinding || !validDocToken(relBinding.expectedDocToken)) {
+      probedNavGen = S.mainNavGeneration.get(id) || 0
+      const probed = await readDocBinding(id, Math.min(400, budget() ?? 400))
+      if (probed.failed) throw new Error('无法核实当前文档状态，已中止输入')
+      relBinding = { ...probed.binding, ...relBinding, expectedDocToken: probed.binding.expectedDocToken }
+      if (typeof pressCheck === 'function') pressCheck()
     }
-    const pressMeta = {}
-    await send(tabId, 'Input.dispatchMouseEvent', { ...base, type: 'mousePressed', buttons: ({ left: 1, right: 2, middle: 4, back: 8, forward: 16 })[button] || 1 }, budget(), opts.check, pressMeta)
+    const relNavGen = opts.releaseNavGen ?? opts.expectedNavGen ?? probedNavGen
+    const bindErr = opts.docBinding ? 'BATCH_NAVIGATED 页面在步骤之间已变化或刷新，已停止后续步骤' : '无法核实当前文档状态，已中止输入'
+    const pressGuard = () => {
+      if (typeof pressCheck === 'function') pressCheck()
+      if (relNavGen !== undefined && (S.mainNavGeneration.get(id) || 0) !== relNavGen) throw new Error(bindErr)
+    }
+    pressGuard()
+    const startReleaseAll = S.releaseAllEpoch
+    const prePressFrames = typeof opts.pressVerifyFramesOnly === 'function' ? opts.pressVerifyFramesOnly : opts.verifyFramesOnly
+    const pressMeta = {
+      docBinding: opts.docBinding ? { ...relBinding, ...opts.docBinding, expectedDocToken: opts.docBinding.expectedDocToken ?? relBinding.expectedDocToken } : relBinding,
+      ...(opts.docBinding ? {} : { docBindingError: bindErr }),
+      ...(typeof prePressFrames === 'function' ? { verifyFramesOnly: prePressFrames } : {}),
+    }
+    await send(tabId, 'Input.dispatchMouseEvent', { ...base, type: 'mousePressed', buttons: ({ left: 1, right: 2, middle: 4, back: 8, forward: 16 })[button] || 1 }, budget(), pressGuard, pressMeta)
     const pressSeq = pressMeta.attachSeq
     await new Promise(r => setTimeout(r, 24))
-    // 仅在按下所属的同一个调试会话仍附着时补发 mouseReleased；已放开或换了新会话绝不重连也不跨会话释放
-    if (!S.attached.has(id) || !pressSeq || S.attachSeq.get(id) !== pressSeq) {
+    const sessionOk = () => S.attached.has(id) && pressSeq && S.attachSeq.get(id) === pressSeq &&
+      !S.releasing.has(id) && !S.paused && S.releaseAllEpoch === startReleaseAll
+    if (!sessionOk()) {
       if (typeof opts.check === 'function') opts.check()
       throw new Error(RELEASED_MSG)
+    }
+    if (typeof opts.verifyFramesOnly === 'function') await opts.verifyFramesOnly()
+    // 仅在按下所属的同一个调试会话仍附着且未被放开/暂停时补发 mouseReleased；已放开或换了新会话绝不重连也不跨会话释放
+    if (!sessionOk()) {
+      if (typeof opts.check === 'function') opts.check()
+      throw new Error(RELEASED_MSG)
+    }
+    if (relNavGen !== undefined && (S.mainNavGeneration.get(id) || 0) !== relNavGen) {
+      return { x: base.x, y: base.y, button }
+    }
+    if (relBinding) {
+      if (!(await docBindingOk(id, relBinding, 300))) return { x: base.x, y: base.y, button }
+      if (!sessionOk()) {
+        if (typeof opts.check === 'function') opts.check()
+        throw new Error(RELEASED_MSG)
+      }
+      if (relNavGen !== undefined && (S.mainNavGeneration.get(id) || 0) !== relNavGen) {
+        return { x: base.x, y: base.y, button }
+      }
     }
     const relTimeout = opts.deadline ? Math.max(1, opts.deadline - Date.now()) : 15000
     let relTimer
@@ -530,16 +646,61 @@ async function pressKey(tabId, spec, opts = {}) {
   const id = Number(tabId)
   const budget = () => (opts.deadline !== undefined ? timeLeft(opts.deadline) : undefined)
   if (typeof opts.check === 'function') opts.check()
-  const pressMeta = {}
+  let relBinding = opts.releaseBinding || opts.docBinding
+  let probedNavGen
+  if (!relBinding || !validDocToken(relBinding.expectedDocToken)) {
+    if (!S.attached.has(id)) {
+      await (budget() !== undefined ? within(ensure(id), budget(), '等待调试器超时') : ensure(id))
+      if (typeof opts.check === 'function') opts.check()
+    }
+    probedNavGen = S.mainNavGeneration.get(id) || 0
+    const probed = await readDocBinding(id, Math.min(400, budget() ?? 400))
+    if (probed.failed) throw new Error('无法核实当前文档状态，已中止输入')
+    relBinding = { ...probed.binding, ...relBinding, expectedDocToken: probed.binding.expectedDocToken }
+    if (typeof opts.check === 'function') opts.check()
+  }
+  const relNavGen = opts.releaseNavGen ?? opts.expectedNavGen ?? probedNavGen
+  const bindErr = opts.docBinding ? 'BATCH_NAVIGATED 页面在步骤之间已变化或刷新，已停止后续步骤' : '无法核实当前文档状态，已中止输入'
+  const keyGuard = () => {
+    if (typeof opts.check === 'function') opts.check()
+    if (relNavGen !== undefined && (S.mainNavGeneration.get(id) || 0) !== relNavGen) throw new Error(bindErr)
+  }
+  keyGuard()
+  const startReleaseAll = S.releaseAllEpoch
+  const pressMeta = {
+    docBinding: opts.docBinding ? { ...relBinding, ...opts.docBinding, expectedDocToken: opts.docBinding.expectedDocToken ?? relBinding.expectedDocToken } : relBinding,
+    ...(opts.docBinding ? {} : { docBindingError: bindErr }),
+    ...(typeof opts.verifyFramesOnly === 'function' ? { verifyFramesOnly: opts.verifyFramesOnly } : {}),
+  }
   await send(tabId, 'Input.dispatchKeyEvent', {
     ...base, type: suppressText ? 'rawKeyDown' : 'keyDown',
     ...(suppressText ? {} : { text, unmodifiedText: text }),
-  }, budget(), opts.check, pressMeta)
+  }, budget(), keyGuard, pressMeta)
   const pressSeq = pressMeta.attachSeq
   await new Promise(r => setTimeout(r, 12))
-  if (!S.attached.has(id) || !pressSeq || S.attachSeq.get(id) !== pressSeq) {
+  const sessionOk = () => S.attached.has(id) && pressSeq && S.attachSeq.get(id) === pressSeq &&
+    !S.releasing.has(id) && !S.paused && S.releaseAllEpoch === startReleaseAll
+  if (!sessionOk()) {
     if (typeof opts.check === 'function') opts.check()
     throw new Error(RELEASED_MSG)
+  }
+  if (typeof opts.verifyFramesOnly === 'function') await opts.verifyFramesOnly()
+  if (!sessionOk()) {
+    if (typeof opts.check === 'function') opts.check()
+    throw new Error(RELEASED_MSG)
+  }
+  if (relNavGen !== undefined && (S.mainNavGeneration.get(id) || 0) !== relNavGen) {
+    return { key: spec, modifiers, navigated: true }
+  }
+  if (relBinding) {
+    if (!(await docBindingOk(id, relBinding, 300))) return { key: spec, modifiers, navigated: true }
+    if (!sessionOk()) {
+      if (typeof opts.check === 'function') opts.check()
+      throw new Error(RELEASED_MSG)
+    }
+    if (relNavGen !== undefined && (S.mainNavGeneration.get(id) || 0) !== relNavGen) {
+      return { key: spec, modifiers, navigated: true }
+    }
   }
   await chrome.debugger.sendCommand({ tabId: id }, 'Input.dispatchKeyEvent', { ...base, type: 'keyUp' })
   S.postReleaseAt.set(id, Date.now())
@@ -558,6 +719,7 @@ async function unmountHandoff(tabId, id) {
 }
 
 export {
+  moveForAction,
   RELEASED_MSG, bumpControlEpoch, injectCursor, cursorDo, cursorMove, cursorFx, settle, hidePageCursor, markCursor,
   installInputListener, mountHandoff, refreshControls, agentInputSpec, agentInputKinds, beginAgentInput, endAgentInput,
   cancelAgentInput, isAgentInputActive, agentInput, makeClickGuard, clickPoint, MODS, NAMED_KEYS, pressKey, unmountHandoff,
