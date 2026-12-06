@@ -244,6 +244,7 @@ export async function performAct(tabId, args) {
   try {
     return await call('act', { tabId, ...args, receipt: true, timeoutMs: actionTimeout(args.expect) - 65_000 }, actionTimeout(args.expect))
   } catch (error) {
+    if (/\bTARGET_CHANGED\b/.test(error.message)) throw new Error(t('err.targetChanged'), { cause: error })
     const match = /\bREF_GONE\s+(\d+)\b/.exec(error.message)
     if (!match) throw error
     const ref = Number(match[1])

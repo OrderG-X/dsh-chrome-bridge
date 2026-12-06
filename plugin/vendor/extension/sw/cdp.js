@@ -120,6 +120,7 @@ async function send(tabId, method, params, timeoutMs = CDP_TIMEOUT_MS[method] ||
       if (docBinding) {
         const bindErr = meta?.docBindingError || 'BATCH_NAVIGATED 页面在步骤之间已变化或刷新，已停止后续步骤'
         const hashFn = `function(u){const s=String(u||'');let h1=0x811c9dc5,h2=0x9e3779b9;for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);h1=Math.imul(h1^c,0x01000193);h2=Math.imul(h2^c,0x85ebca6b)}return (h1>>>0).toString(16).padStart(8,'0')+(h2>>>0).toString(16).padStart(8,'0')}`
+        const pressTargetJs = meta?.pressTargetJs
         const checkDocOnce = async (syncCursor) => {
           const bindMs = Math.min(800, Math.max(50, timeLeft(deadline)))
           let res
@@ -136,6 +137,7 @@ async function send(tabId, method, params, timeoutMs = CDP_TIMEOUT_MS[method] ||
                     (${docBinding.expectedUrlHash ? `hash === ${JSON.stringify(docBinding.expectedUrlHash)}` : 'true'});
                   if (!ok) return { ok: false };
                   const synced = ${syncCursor ? 'Boolean(window.__dshCursor && window.__dshCursor.beginAgent && (window.__dshCursor.beginAgent(1500), true))' : 'false'};
+                  ${pressTargetJs ? `try { ${pressTargetJs} } catch (err) { return { ok, synced, targetError: String(err.message) }; }` : ''}
                   return { ok: true, synced };
                 })()`,
                 returnByValue: true,
@@ -150,6 +152,7 @@ async function send(tabId, method, params, timeoutMs = CDP_TIMEOUT_MS[method] ||
             throw new Error(bindErr)
           }
           if (res.result.value.synced) S.pageAgentUntil.set(id, Date.now() + 1500)
+          if (res.result.value.targetError) throw new Error(res.result.value.targetError)
         }
         // Converge cross-frame guard and document-token check so no async gap remains before Input.*.
         for (let tries = 0; tries < 3; tries++) {
@@ -159,6 +162,8 @@ async function send(tabId, method, params, timeoutMs = CDP_TIMEOUT_MS[method] ||
           const genBeforeDoc = S.frameGeneration.get(id)
           const listBeforeDoc = S.protectedListEpoch
           await checkDocOnce(needCursorSync && tries === 0)
+          // Isolated frame refs need a separate document-targeted probe immediately before pressing.
+          if (typeof meta?.verifyPressTarget === 'function') await meta.verifyPressTarget()
           if (S.paused) throw new Error(PAUSED_MSG)
           if ((S.controlEpoch.get(id) || 0) !== epoch) throw new Error(RELEASED_MSG)
           if (typeof meta?.verifyFramesOnly === 'function' &&

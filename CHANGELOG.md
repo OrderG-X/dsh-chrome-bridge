@@ -2,6 +2,13 @@
 
 本文件汇总 `dsh-chrome-bridge` 历次正式发布记录，完整安装包与附件见 [GitHub Releases](https://github.com/OrderG-X/dsh-chrome-bridge/releases)。
 
+## [v2.1.2](https://github.com/OrderG-X/dsh-chrome-bridge/releases/tag/v2.1.2) — 快照编号防误点、图标补名与画布提示（2026-12-07）
+
+- 快照的文档绑定与增量基线按 DSH 会话隔离。旧文档或过期分页会提示重读。
+- 记录控件的静态名称与列表行身份，点击按下前再次复核。虚拟列表复用节点后，旧编号会失效。
+- 显式快照按需查询少量无名控件的 Chrome 无障碍名称。大面积画布且控件稀少时，快照提示改用编号截图或坐标。
+- README 与中英俄商店文案突出 v2.1 单跳动作、批处理和纯文字工作流，并说明 Chrome 调试提示条与 DSH 内置 Node.js。Chrome 权限零新增。
+
 ## [v2.1.1](https://github.com/OrderG-X/dsh-chrome-bridge/releases/tag/v2.1.1) — 修复全平台 E2E 回归（开页多余空白历史、拖拽国际化报错、相对路径 iframe 快照与 Windows 单测）（2026-12-06）
 
 - **新开页历史记录清理**：`ops.open(wait != "none")` 导航落稳后通过 `Page.resetNavigationHistory` 清除预开的 `about:blank` 条目（重定向链则记录条目 ID 由 `historyNav` 兜底拦截），修复新开页首次 `back` 退到空白页而不报「已经是历史第一页」的问题。

@@ -10,9 +10,9 @@ export function sensitiveValue(text) {
 }
 
 // Standalone helper serialized by refs.js locate() and ops.js type().
-export function isSensitiveField(el, style, frame) {
+export function isSensitiveField(el, style, frame, staticOnly = false) {
   if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA' && !el.isContentEditable) return false;
-  const value = String(el.isContentEditable ? el.innerText || '' : el.value || '');
+  const value = staticOnly ? '' : String(el.isContentEditable ? el.innerText || '' : el.value || '');
   const doc = el.ownerDocument || (typeof document !== 'undefined' ? document : null);
   const root = typeof el.getRootNode === 'function' ? el.getRootNode() : null;
   const getById = (id) => (root && typeof root.getElementById === 'function' && root.getElementById(id)) ||
@@ -46,18 +46,18 @@ export function isSensitiveField(el, style, frame) {
   ].join(' ');
   return ['password', 'tel'].includes(el.type) ||
     (style.webkitTextSecurity && style.webkitTextSecurity !== 'none') ||
-    (/^numeric$/i.test(el.getAttribute('inputmode') || '') && !!value) ||
+    (/^numeric$/i.test(el.getAttribute('inputmode') || '') && (staticOnly || !!value)) ||
     /(?:^|[\s_-])pin(?:$|[\s_-])|otp|passcode|verif|2fa|mfa|sms[_-]?code|auth[_-]?code|cvv|cvc|card|secret|token|api[_-]?key|pwd|pass(?:word|wd)?|验证码|校验码|动态码|安全码|口令|密码|密钥|银行卡|卡号|令牌|парол|код\s*(?:подтвержд|доступа|безопасн|проверк)|смс[- ]?код|пин[- ]?код|секрет|токен|номер\s*карт/i.test(fields) ||
     /(?:^|\s)(?:one-time-code|cc-number|cc-csc)(?:\s|$)/i.test(fields) ||
-    (/(?:^|[\s_-])code(?:$|[\s_-])/i.test(fields) && (Boolean(frame) || /^[a-z0-9]{4,10}$/i.test(value.trim()))) ||
+    (/(?:^|[\s_-])code(?:$|[\s_-])/i.test(fields) && (staticOnly || Boolean(frame) || /^[a-z0-9]{4,10}$/i.test(value.trim()))) ||
     /(?:\d[\s-]?){11}\d/.test(value);
 }
 
 // Serialized by Chrome for isolated frames and by refs.js for the main snapshot.
 export function scanPage(selector, scope, query, frame, options) {
-  const sensitive = options?.maskField || ((el, style) => {
+  const maskField = options?.maskField || ((el, style, frame, staticOnly = false) => {
     if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA' && !el.isContentEditable) return false;
-    const value = String(el.isContentEditable ? el.innerText || '' : el.value || '');
+    const value = staticOnly ? '' : String(el.isContentEditable ? el.innerText || '' : el.value || '');
     const doc = el.ownerDocument || (typeof document !== 'undefined' ? document : null);
     const root = typeof el.getRootNode === 'function' ? el.getRootNode() : null;
     const getById = (id) => (root && typeof root.getElementById === 'function' && root.getElementById(id)) ||
@@ -91,16 +91,17 @@ export function scanPage(selector, scope, query, frame, options) {
     ].join(' ');
     return ['password', 'tel'].includes(el.type) ||
       (style.webkitTextSecurity && style.webkitTextSecurity !== 'none') ||
-      (/^numeric$/i.test(el.getAttribute('inputmode') || '') && !!value) ||
+      (/^numeric$/i.test(el.getAttribute('inputmode') || '') && (staticOnly || !!value)) ||
       /(?:^|[\s_-])pin(?:$|[\s_-])|otp|passcode|verif|2fa|mfa|sms[_-]?code|auth[_-]?code|cvv|cvc|card|secret|token|api[_-]?key|pwd|pass(?:word|wd)?|验证码|校验码|动态码|安全码|口令|密码|密钥|银行卡|卡号|令牌|парол|код\s*(?:подтвержд|доступа|безопасн|проверк)|смс[- ]?код|пин[- ]?код|секрет|токен|номер\s*карт/i.test(fields) ||
       /(?:^|\s)(?:one-time-code|cc-number|cc-csc)(?:\s|$)/i.test(fields) ||
-      (/(?:^|[\s_-])code(?:$|[\s_-])/i.test(fields) && (Boolean(frame) || /^[a-z0-9]{4,10}$/i.test(value.trim()))) ||
+      (/(?:^|[\s_-])code(?:$|[\s_-])/i.test(fields) && (staticOnly || Boolean(frame) || /^[a-z0-9]{4,10}$/i.test(value.trim()))) ||
       /(?:\d[\s-]?){11}\d/.test(value);
   });
+  const sensitive = (el, style, staticOnly = false) => maskField(el, style, frame, staticOnly);
   if (scope === 'mask') return sensitive(selector, query);
   // innerText on an ancestor can include a masked editable child's contents.
   // Redact before query matching or truncation as well as before returning text.
-  function redactWithin(root, minLen = 4) {
+  function secretsWithin(root, minLen) {
     const hiddenValues = new Set();
     for (const extra of (options?.extraSecrets || [])) {
       if (typeof extra === 'string' && extra.length >= minLen) hiddenValues.add(extra.slice(0, 512));
@@ -122,6 +123,13 @@ export function scanPage(selector, scope, query, frame, options) {
     }
     collectSecrets(root);
     if (root.shadowRoot) collectSecrets(root.shadowRoot);
+    return [...hiddenValues].sort((a, b) => b.length - a.length);
+  }
+  if (scope === 'axSecrets') {
+    const secrets = secretsWithin(document, 4);
+    return secrets.reduce((size, text) => size + text.length, 0) <= 64_000 ? secrets : null;
+  }
+  function redactWithin(root, minLen = 4) {
     const escRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const enc = typeof TextEncoder === 'function' ? new TextEncoder() : null;
     const buildRegex = (secret) => {
@@ -139,7 +147,7 @@ export function scanPage(selector, scope, query, frame, options) {
       }
       return new RegExp(pat, 'g');
     };
-    const secrets = [...hiddenValues].sort((a, b) => b.length - a.length);
+    const secrets = secretsWithin(root, minLen);
     const rules = secrets.map(secret => {
       const re = buildRegex(secret);
       if (re) return { secret, re, extras: [] };
@@ -289,7 +297,8 @@ export function scanPage(selector, scope, query, frame, options) {
     const r = el.getRootNode();
     return (r.getElementById && r.getElementById(id)) || document.getElementById(id);
   };
-  const nameOf = (el, masked) => {
+  const nameOf = (el, masked, staticOnly = false) => {
+    if (staticOnly && masked) return '••••';
     const aria = norm(el.getAttribute('aria-label'));
     if (aria) return aria;
     const lb = el.getAttribute('aria-labelledby');
@@ -301,10 +310,12 @@ export function scanPage(selector, scope, query, frame, options) {
       const t = norm([...el.labels].map((l) => l.innerText).join(' '));
       if (t) return t;
     }
-    if (el.tagName === 'INPUT' && ['button', 'submit', 'reset'].includes(el.type)) return masked ? '••••' : norm(el.value || el.type);
+    if (el.tagName === 'INPUT' && ['button', 'submit', 'reset'].includes(el.type)) {
+      return masked ? '••••' : norm((staticOnly ? el.getAttribute('value') : el.value) || el.type);
+    }
     if (el.tagName === 'INPUT' && el.type === 'image') return norm(el.alt || el.title || 'image');
-    if (!FORM.has(el.tagName) && !masked) {
-      const t = norm(el.innerText);
+    if (!FORM.has(el.tagName) && !masked && !(staticOnly && el.isContentEditable)) {
+      const t = norm(staticOnly ? el.textContent : el.innerText);
       if (t) return t;
       const img = el.querySelector('img[alt]');
       if (img && norm(img.alt)) return norm(img.alt);
@@ -313,6 +324,57 @@ export function scanPage(selector, scope, query, frame, options) {
     }
     return norm(el.getAttribute('title'));
   };
+  const scrubDynamic = (s) => norm(String(s || '')
+    .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, '')
+    .replace(/\b\d+(?:\.\d+)?\s*(?:ms|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?)(?:\s+ago)?\b/gi, '')
+    .replace(/\d+(?:\.\d+)?\s*(?:秒|分钟?|小时|天)(?:前|后)?/g, '')
+    .replace(/\d+(?:\.\d+)?\s*(?:сек(?:унд[ауы]?)?|мин(?:ут[ауы]?)?|час(?:а|ов)?|дн(?:я|ей)?)(?:\s+назад)?/gi, '')
+    .replace(/\d+(?:\.\d+)?%/g, '')
+    .replace(/\(\s*\d+\+?\s*\)/g, ''));
+  const volatileRowNode = (node) => {
+    const tag = node.tagName;
+    if (tag === 'TIME' || tag === 'PROGRESS') return true;
+    const role = (node.getAttribute('role') || '').toLowerCase();
+    if (role === 'timer' || role === 'status' || role === 'progressbar') return true;
+    const live = (node.getAttribute('aria-live') || '').toLowerCase();
+    return Boolean((live && live !== 'off') || node.hasAttribute('data-countdown'));
+  };
+  const pureCounterRe = /^[($£€¥￥₹₽+\-.,\s]?\d[\d.,:\s+/%]*[)）+]?$/;
+  const rowSelector = 'tr, [role="row"], [role="listitem"], li, [data-row-key], [data-index], [aria-rowindex]';
+  const parentOf = (node) => node.assignedSlot || node.parentElement || node.getRootNode().host;
+  const rowOf = (el) => {
+    for (let node = el; node; node = parentOf(node)) {
+      if (node.matches(rowSelector)) return node;
+    }
+    return null;
+  };
+  const rowContext = (row) => {
+    const key = norm(row.getAttribute('data-row-key'));
+    const idx = norm(row.getAttribute('data-index'));
+    const ariaIdx = norm(row.getAttribute('aria-rowindex'));
+    if (key) return [key, '', ''];
+    const parts = [];
+    let chars = 0;
+    const text = (node) => {
+      if (chars >= 512) return;
+      if (node.nodeType !== 1 && node.nodeType !== 3) return;
+      if (node.nodeType === 1 && (FORM.has(node.tagName) || SKIP.has(node.tagName) || node.isContentEditable || volatileRowNode(node))) return;
+      if (node.childNodes?.length && node.nodeType !== 3) {
+        for (const child of node.childNodes) {
+          text(child);
+          if (chars >= 512) break;
+        }
+      } else {
+        const rawText = norm(node.nodeValue || node.textContent);
+        if (!rawText || pureCounterRe.test(rawText)) return;
+        const value = scrubDynamic(rawText);
+        if (value && !pureCounterRe.test(value)) { parts.push(value.slice(0, 512 - chars)); chars += value.length + 1; }
+      }
+    };
+    text(row);
+    return ['', idx || ariaIdx, parts.join(' ')];
+  };
+  const rowCache = new WeakMap();
   const hrefOf = (el) => {
     const h = el.getAttribute('href');
     if (!h || h.startsWith('javascript:')) return '';
@@ -320,6 +382,18 @@ export function scanPage(selector, scope, query, frame, options) {
       const u = new URL(h, el.baseURI);
       return u.origin === location.origin ? (u.pathname + u.search + u.hash) : (u.host + u.pathname);
     } catch { return h; }
+  };
+  const identityOf = (el, style, scanning) => {
+    const row = rowOf(el);
+    let context = row && scanning && rowCache.get(row);
+    if (row && !context) {
+      context = rowContext(row);
+      if (scanning) rowCache.set(row, context);
+    }
+    const idAttr = !row && norm(el.getAttribute('id'));
+    const name = idAttr ? '#' + idAttr : scrubDynamic(nameOf(el, sensitive(el, style, true), true));
+    const href = el.tagName === 'A' ? hrefOf(el) : '';
+    return JSON.stringify([el.tagName.toLowerCase(), roleOf(el), name, href, context || null]);
   };
   const swRedact = Boolean(options?.swRedact);
   const rawVal = (s) => { const str = String(s ?? ''); return str.length > 16384 ? { tooLong: true } : str; };
@@ -381,14 +455,19 @@ export function scanPage(selector, scope, query, frame, options) {
 
   S.ids ||= new WeakMap();
   S.refs ||= new Map();
+  S.identities ||= new Map();
+  S.matches = (ref, el) => S.identities.get(ref) === identityOf(el, css(el), false);
+  const discard = (ref) => { S.refs.delete(ref); S.shadow.delete(ref); S.identities.delete(ref); };
   for (const [ref, weak] of S.refs) {
-    if (!weak.deref()?.isConnected) { S.refs.delete(ref); S.shadow.delete(ref); }
+    if (!weak.deref()?.isConnected) discard(ref);
   }
-  const assign = (el) => {
+  const assign = (el, style) => {
     let n = S.ids.get(el);
-    if (!frame && n >= 10000 && n % 10000) {
-      S.refs.delete(n);
-      S.shadow.delete(n);
+    const identity = identityOf(el, style, true);
+    // Once a node represents a different item, a later read must not retarget an old ref.
+    if (n && (S.identities.get(n) !== identity || !frame && n >= 10000 && n % 10000)) {
+      discard(n);
+      S.ids.delete(el);
       n = null;
     }
     if (frame && !n && S.next >= 10000) return null;
@@ -397,19 +476,19 @@ export function scanPage(selector, scope, query, frame, options) {
       if (!frame && n >= 10000) n = (n - 9999) * 10000;
       S.ids.set(el, n);
     }
+    S.identities.set(n, identity);
     if (!frame && el.getAttribute(ATTR) !== String(n)) el.setAttribute(ATTR, String(n));
     if (!S.refs.has(n)) S.refs.set(n, new WeakRef(el));
     if (el.getRootNode() !== document) S.shadow.set(n, S.refs.get(n));
     return n;
   };
-  const inViewport = (el) => {
+  const visibleRect = (el) => {
     const rect = el.getBoundingClientRect();
     let left = rect.left, top = rect.top, right = rect.right, bottom = rect.bottom;
     if (frame?.clip) {
       left = Math.max(left, frame.clip.left); top = Math.max(top, frame.clip.top);
       right = Math.min(right, frame.clip.right); bottom = Math.min(bottom, frame.clip.bottom);
     }
-    const parentOf = (node) => node.parentElement || node.getRootNode().host;
     let node = el;
     for (let view = el.ownerDocument.defaultView; view;) {
       for (let parent = parentOf(node); parent; parent = parentOf(parent)) {
@@ -431,7 +510,7 @@ export function scanPage(selector, scope, query, frame, options) {
       right = Math.min(view.innerWidth, right);
       bottom = Math.min(view.innerHeight, bottom);
       if (right <= left || bottom <= top) return false;
-      if (view === window) return true;
+      if (view === window) return { width: right - left, height: bottom - top };
       const frame = view.frameElement;
       if (!frame) return false;
       const bounds = frame.getBoundingClientRect();
@@ -442,6 +521,7 @@ export function scanPage(selector, scope, query, frame, options) {
     }
     return false;
   };
+  const inViewport = (el) => Boolean(visibleRect(el));
 
   const rows = [];
   const pageMode = options?.mode === 'page';
@@ -453,6 +533,7 @@ export function scanPage(selector, scope, query, frame, options) {
   };
 
   let count = 0, outside = 0, scanned = 0, capped = false;
+  let visibleControls = 0, maxCanvasArea = 0, totalCanvasArea = 0;
   const scanLimit = 30000;
   const walk = (el, depth = 0, path = [], captureText = false) => {
     if (scanned >= scanLimit || SKIP.has(el.tagName) || el.id === '__dsh_cursor__') return;
@@ -502,6 +583,15 @@ export function scanPage(selector, scope, query, frame, options) {
         });
       }
       const clickable = interactive(el, st);
+      if (el.tagName === 'CANVAS' && el.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) !== false) {
+        const canvas = visibleRect(el);
+        if (canvas) {
+          const area = canvas.width * canvas.height;
+          totalCanvasArea += area;
+          if (canvas.width >= 300 && canvas.height >= 200) maxCanvasArea = Math.max(maxCanvasArea, area);
+        }
+      }
+      if (clickable && visibleControls <= 5 && inViewport(el)) visibleControls++;
       const semantic = textTags.test(el.tagName);
       const metric = pageMode && !el.children.length && /^(SPAN|DIV|STRONG|B)$/.test(el.tagName) && /[0-9¥￥$€£₽%]/.test(el.innerText || '');
       const readable = pageMode && !clickable && !heading && !masked &&
@@ -536,12 +626,13 @@ export function scanPage(selector, scope, query, frame, options) {
         if (!query || (role + ' ' + name + ' ' + value + ' ' + state).toLowerCase().includes(query)) {
           if (viewport && !inViewport(el)) outside++;
           else {
-            const ref = assign(el);
+            const ref = assign(el, st);
             if (ref === null) capped = true;
             else {
               const list = pageMode && role === 'link' && (el.closest?.('ul,ol,nav,[role=list]') || el.parentElement);
               rows.push({
                 ...(list && { linkGroup: nodeId(list) }), ref,
+                ...(options?.axNames && !masked && !name && !norm(el.getAttribute('placeholder')) && { axCandidate: true }),
                 line: '[' + ref + '] ' + role + (name ? ' ' + q(cut(name, 80)) : '') + state,
                 ...(swRedact && { raw: { kind: 'el', role, name: rawVal(name), st: stateObj(el, role, masked) } }),
               });
@@ -579,6 +670,7 @@ export function scanPage(selector, scope, query, frame, options) {
   }
   return {
     rows, count, outside, capped: capped || scanned >= scanLimit,
+    canvasHint: count <= 5 && visibleControls <= 5 && totalCanvasArea > 0 && maxCanvasArea >= window.innerWidth * window.innerHeight * 0.35,
     title: options ? redactMeta(document.title) : document.title,
     url: options ? redactUrlParts(location.href) : location.href,
     selfOrigin: typeof self !== 'undefined' && typeof self.origin === 'string' ? self.origin : location.origin,
@@ -697,6 +789,7 @@ export async function frameAction(local, action, args, mainElement) {
   const store = window.__dshFrameSnap
   const el = mainElement || store?.refs.get(local)?.deref()
   if (!el?.isConnected || (!mainElement && (el.ownerDocument !== document || store.ids.get(el) !== local))) return null
+  if (!mainElement && store.matches && !store.matches(local, el)) return { targetChanged: true }
   if (action === 'locate') {
     if (!args?.verifyHit && !args?.verifyPoint) el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' })
     const r = el.getBoundingClientRect()
@@ -1137,8 +1230,12 @@ async function act({ tabId, ref, timeoutMs, ...args }, action) {
   const frame = [...frames.values()].find(f => f.documentId === entry.documentId && f.frameId === entry.frameId)
   if (!frame) return { gone: true }
   await allow(frames, frame.path, entry)
-  const apply = () => tabSlots.get(tabId)?.get(slot) === entry
-    ? inDocument(tabId, entry, frameAction, [ref % 10000, action, args]) : null
+  const apply = async (operation = action, options = args) => {
+    if (tabSlots.get(tabId)?.get(slot) !== entry) return null
+    const result = await inDocument(tabId, entry, frameAction, [ref % 10000, operation, options])
+    if (result?.targetChanged) throw new Error('TARGET_CHANGED 目标内容已变化，请重新读取快照')
+    return result
+  }
   if (action !== 'locate') {
     // Confirm the frame still has the active document after the prompt.
     // Pin the write to its document ID to also cover the injection race.
@@ -1176,8 +1273,7 @@ async function act({ tabId, ref, timeoutMs, ...args }, action) {
       px = mapped.x
       py = mapped.y
     }
-    const childHitOk = tabSlots.get(tabId)?.get(slot) === entry
-      ? await inDocument(tabId, entry, frameAction, [ref % 10000, 'verifyPoint', { x: px, y: py, expectedPath: frame.path }]) : false
+    const childHitOk = await apply('verifyPoint', { x: px, y: py, expectedPath: frame.path })
     if (!childHitOk) return { gone: true, reason: 'moved' }
     return { ...target, x: vp.x, y: vp.y, shadow: true, crossFrame: true, frameId: frame.frameId, documentId: frame.documentId }
   }
@@ -1192,8 +1288,7 @@ async function act({ tabId, ref, timeoutMs, ...args }, action) {
   let x = localX, y = localY
   // Verify the exact clipped hit point inside the target child document before checking parent overlays.
   if (args?.verifyHit) {
-    const childHitOk = tabSlots.get(tabId)?.get(slot) === entry
-      ? await inDocument(tabId, entry, frameAction, [ref % 10000, 'verifyPoint', { x: localX, y: localY, expectedPath: frame.path }]) : false
+    const childHitOk = await apply('verifyPoint', { x: localX, y: localY, expectedPath: frame.path })
     if (!childHitOk) return { gone: true }
   }
   // The iframe's center can be visible while an overlay covers the control.
@@ -1285,8 +1380,12 @@ export function formatRedactedRow(row, red, redUrl, mode, hasSecrets) {
   } else {
     const rawLine = row.line == null ? null : String(row.line)
     if (rawLine == null) line = null
-    else if (ref != null && rawLine.startsWith('[') && rawLine.includes(']')) line = '[' + ref + ']' + red(rawLine.slice(rawLine.indexOf(']') + 1))
-    else line = red(rawLine)
+    else {
+      const diffPrefix = /^\[[+~-]\] /.test(rawLine) ? rawLine.slice(0, 4) : ''
+      const body = diffPrefix ? rawLine.slice(4) : rawLine
+      if (ref != null && body.startsWith('[') && body.includes(']')) line = diffPrefix + '[' + ref + ']' + red(body.slice(body.indexOf(']') + 1))
+      else line = diffPrefix + red(body)
+    }
   }
   return {
     ...(row.key && { key: row.key }),

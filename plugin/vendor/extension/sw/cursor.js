@@ -566,6 +566,8 @@ async function clickPoint(tabId, x, y, opts = {}) {
       docBinding: opts.docBinding ? { ...relBinding, ...opts.docBinding, expectedDocToken: opts.docBinding.expectedDocToken ?? relBinding.expectedDocToken } : relBinding,
       ...(opts.docBinding ? {} : { docBindingError: bindErr }),
       ...(typeof prePressFrames === 'function' ? { verifyFramesOnly: prePressFrames } : {}),
+      verifyPressTarget: opts.verifyPressTarget,
+      pressTargetJs: opts.pressTargetJs,
     }
     await send(tabId, 'Input.dispatchMouseEvent', { ...base, type: 'mousePressed', buttons: ({ left: 1, right: 2, middle: 4, back: 8, forward: 16 })[button] || 1 }, budget(), pressGuard, pressMeta)
     const pressSeq = pressMeta.attachSeq

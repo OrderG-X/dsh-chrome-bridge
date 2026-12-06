@@ -1,4 +1,4 @@
-import { evaluate } from './cdp.js'
+import { evaluate, send } from './cdp.js'
 import { getOps } from './ops.js'
 import { formatRedactedRow, isSensitiveField, redactUrlWith, scanPage } from './frames.js'
 import { getRecentSecrets, isOpaqueOrigin, makeSecretRedactor, originOf, pageAccess } from './page-access.js'
@@ -44,6 +44,7 @@ function sliceRows(rows, args, cursor) {
     const length = Math.min(maxLine, (row.line || '').length) + Number(page.length > 0)
     if (page.length && chars + length > maxChars) break
     page.push({ ...(row.ref !== undefined && { ref: row.ref }), ...(row.crossPath && { crossPath: row.crossPath }), ...(row.framePath && { framePath: row.framePath }), ...(args.swRedact && row.raw && { raw: row.raw }),
+      ...(!args.autoObserve && row.axCandidate && { axCandidate: true }),
       line: row.line == null ? null : row.line.slice(0, maxLine) })
     chars += length
   }
@@ -54,22 +55,22 @@ function sliceRows(rows, args, cursor) {
 // Serialized once per document. Scans stay local, including the baseline for diffs.
 function installScanner(scan, rowKeys, diffRows, sliceRows, maskField) {
   const cache = new Map()
-  window.__dshScan = { version: 4, read(args, cached = false) {
+  window.__dshScan = { version: 5, read(args, cached = false) {
     const { selector, scope = 'all', query = '', mode = 'interactive', diff, autoObserve } = args
     const cursor = Math.max(0, Math.trunc(args.cursor) || 0)
-    const key = JSON.stringify([selector || '', scope, query, mode])
+    const key = JSON.stringify([args.snapshotNamespace || '', selector || '', scope, query, mode])
     const swKey = Boolean(args.swRedact)
     let state = cache.get(key)
     const switchingToSwRedact = Boolean(swKey && state && !state.swKey)
     if (!state || (!cursor && !cached) || switchingToSwRedact) {
-      const next = scan(selector, scope, query, null, { mode, maskField, ...(swKey ? { swRedact: true } : {}) })
+      const next = scan(selector, scope, query, null, { mode, maskField, axNames: true, ...(swKey ? { swRedact: true } : {}) })
       if (next.error) return next
       if (!state || switchingToSwRedact || state.url !== next.url || state.documentId !== next.documentId) {
         state = { snapshotId: crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-'), revision: 0, rows: [], previous: null }
       }
       const changed = !state.revision || state.swKey !== swKey || state.title !== next.title || state.count !== next.count ||
-        state.outside !== next.outside || state.capped !== next.capped || state.rows.length !== next.rows.length ||
-        next.rows.some((r, i) => r.line !== state.rows[i].line || r.ref !== state.rows[i].ref || String(r.crossPath) !== String(state.rows[i].crossPath))
+        state.outside !== next.outside || state.capped !== next.capped || state.canvasHint !== next.canvasHint || state.rows.length !== next.rows.length ||
+        next.rows.some((r, i) => r.line !== state.rows[i].line || r.ref !== state.rows[i].ref || r.axCandidate !== state.rows[i].axCandidate || String(r.crossPath) !== String(state.rows[i].crossPath))
       if (changed) {
         state.previous = { revision: state.revision, rows: state.rows }
         Object.assign(state, next, { swKey, revision: state.revision + 1, paths: next.rows.filter(r => r.crossPath).map(r => r.crossPath) })
@@ -88,8 +89,8 @@ function installScanner(scan, rowKeys, diffRows, sliceRows, maskField) {
     }
     const { page, more, nextCursor } = sliceRows(rows, args, cursor)
     if (!cursor) state.diffPage = diff && more ? { rows, mode: diffMode } : null
-    const { snapshotId, revision, documentId, url, title, count, outside, capped, selfOrigin, rawTitle, rawUrl } = state
-    return { snapshotId, revision, documentId, url, title, count, outside, capped, diffMode, selfOrigin,
+    const { snapshotId, revision, documentId, url, title, count, outside, capped, canvasHint, selfOrigin, rawTitle, rawUrl } = state
+    return { snapshotId, revision, documentId, url, title, count, outside, capped, canvasHint, diffMode, selfOrigin,
       ...(swKey && { rawTitle, rawUrl }),
       paths: !autoObserve ? state.paths : undefined, unchanged: diffMode === 'unchanged', lines: page.map(r => r.line).filter(Boolean),
       ...((!autoObserve || swKey) && { rows: page }),
@@ -123,7 +124,7 @@ export async function snapshotScan({ tabId, timeoutMs = 15000, controlEpoch, ...
   const miss = 'DSH_SCANNER_MISSING'
   let result
   try {
-    result = await evaluate(id, `${check} && (window.__dshScan?.version === 4 ? ${read} : '${miss}')`, false, timeLeft(deadline), guard)
+    result = await evaluate(id, `${check} && (window.__dshScan?.version === 5 ? ${read} : '${miss}')`, false, timeLeft(deadline), guard)
     if (result === miss) {
       result = await evaluate(id, `${check} && ((${installScanner})(${scanPage}, ${rowKeys}, ${diffRows}, ${sliceRows}, ${isSensitiveField}), ${read})`, false, timeLeft(deadline), guard)
     }
@@ -154,6 +155,10 @@ export async function snapshotScan({ tabId, timeoutMs = 15000, controlEpoch, ...
   if (sandboxedOpaque) S.recentSecrets.delete(id)
   const postRecent = sandboxedOpaque ? [] : [...new Set([...recent, ...getRecentSecrets(id, origin)])]
   if (result && typeof result === 'object') {
+    if (!auto && !sandboxedOpaque && !opaque) {
+      await addAxNames(id, result, args, check, deadline, guard, postRecent)
+      guard()
+    } else for (const row of result.rows || []) delete row.axCandidate
     if (postRecent.length) {
       const redactText = makeSecretRedactor(postRecent, 4)
       const redactMeta = makeSecretRedactor(postRecent, 6)
@@ -181,6 +186,74 @@ export async function snapshotScan({ tabId, timeoutMs = 15000, controlEpoch, ...
     if (auto) delete result.rows
   }
   return result
+}
+
+// Work only on unnamed refs in the returned page. The DOM cache and automatic observations stay local.
+async function addAxNames(id, result, args, originCheck, deadline, guard, recent) {
+  const candidates = (result.rows || []).filter(row => row.axCandidate).slice(0, 15)
+  for (const row of result.rows || []) delete row.axCandidate
+  if (!candidates.length) return
+  const budget = Math.min(deadline, Date.now() + 800)
+  const nav = S.mainNavGeneration.get(id), frame = S.frameGeneration.get(id)
+  const list = S.protectedListEpoch, attached = S.attachSeq.get(id)
+  const check = () => {
+    guard()
+    if (!S.attached.has(id) || S.attachSeq.get(id) !== attached || S.mainNavGeneration.get(id) !== nav ||
+        S.frameGeneration.get(id) !== frame || S.protectedListEpoch !== list) throw new Error('页面已变化')
+  }
+  const isControlError = (err) => err && (err.message === RELEASED_MSG || err.message === '页面已变化' || err.message === 'USER_DENIED_SENSITIVE')
+  const releaseCheck = () => {
+    if (!S.attached.has(id) || S.attachSeq.get(id) !== attached) throw new Error('detached')
+  }
+  const docCheck = `${originCheck} && window.__dshSnap?.documentId === ${JSON.stringify(result.documentId)}`
+  const objectGroup = 'dsh-snapshot-ax-' + crypto.randomUUID()
+  let usedGroup = false
+  try {
+    // Redact both current sensitive fields and recent secrets in the worker before truncating the AX name.
+    const secrets = await evaluate(id, `${docCheck} ? (${scanPage})(null, 'axSecrets', '', null, { maskField: ${isSensitiveField} }) : null`, false, timeLeft(budget), check)
+    if (!Array.isArray(secrets)) return
+    const redactText = makeSecretRedactor([...secrets, ...recent], 4)
+    const found = []
+    for (const row of candidates) {
+      check()
+      if (Date.now() >= budget) break
+      try {
+        const object = await send(id, 'Runtime.evaluate', {
+          expression: `(() => {
+            if (!(${docCheck})) return null;
+            const ref = ${JSON.stringify(row.ref)}, state = window.__dshSnap, el = state.refs.get(ref)?.deref();
+            return el?.isConnected && state.ids.get(el) === ref && state.matches(ref, el) ? el : null;
+          })()`, objectGroup, silent: true,
+        }, timeLeft(budget), check)
+        const objectId = object?.result?.objectId
+        if (!objectId || object.exceptionDetails) continue
+        usedGroup = true
+        const { node } = await send(id, 'DOM.describeNode', { objectId }, timeLeft(budget), check)
+        if (!node?.backendNodeId) continue
+        const { nodes } = await send(id, 'Accessibility.getPartialAXTree', {
+          backendNodeId: node.backendNodeId, fetchRelatives: false,
+        }, timeLeft(budget), check)
+        const value = nodes?.find(item => item.backendDOMNodeId === node.backendNodeId && !item.ignored)?.name?.value
+        if (typeof value !== 'string') continue
+        const name = redactText(value).replace(/\s+/g, ' ').trim()
+        if (name) found.push([row, name])
+      } catch (err) {
+        if (isControlError(err)) throw err
+      }
+    }
+    check()
+    for (const [row, name] of found) {
+      if (row.raw) row.raw = { ...row.raw, name }
+      const label = JSON.stringify(name.length > 80 ? name.slice(0, 79) + '…' : name)
+      row.line = row.line.replace(/^(?:\[\+\]|\[~\])?\s*\[\d+\] \S+/, prefix => `${prefix} ${label}`)
+      row.line = row.line.slice(0, args.mode === 'page' ? 120 : 65536)
+    }
+    result.lines = result.rows.map(row => row.line).filter(Boolean)
+  } catch (err) {
+    if (isControlError(err)) throw err
+  } finally {
+    if (usedGroup) await send(id, 'Runtime.releaseObjectGroup', { objectGroup }, Math.min(100, Math.max(1, deadline - Date.now())), releaseCheck).catch(() => {})
+  }
 }
 
 // Keep cross-origin content exclusively in the worker. Only the main document's rows

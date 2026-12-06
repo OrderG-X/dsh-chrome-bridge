@@ -10,9 +10,10 @@
  *   · 同一个元素再快照沿用旧编号（模型手里的旧编号继续有效）；页面跳转后全部失效
  */
 
+import { createHash } from 'node:crypto'
 import { isSensitiveField, scanPage } from './vendor/extension/sw/frames.js'
 import { frameField, isFrameRef, locateFrame, mergeFrameSnapshot, mergeFrameTexts } from './features/frames.js'
-import { call as bridgeCall, resolveEndpoint } from './core/transport.js'
+import { call as bridgeCall, callInfo, resolveEndpoint } from './core/transport.js'
 import { hasCap } from './core/ext.js'
 import { tt } from './i18n/index.js'
 
@@ -74,23 +75,38 @@ export const refElementJs = (ref, expectedDocId) => `(() => {
   if (${expectedDocId !== undefined} && state?.documentId !== ${JSON.stringify(expectedDocId)}) return null;
   const el = state?.refs?.get(number)?.deref();
   if (!el || !el.isConnected || !el.ownerDocument.defaultView || state.ids?.get(el) !== number) return null;
+  if (state.matches && !state.matches(number, el)) throw new Error(${JSON.stringify(tt('err.targetChanged'))});
   return el;
 })()`
 
 const tabDocs = new Map()
+const snapshotSession = () => callInfo.getStore()?.session || null
 const tabKey = (tabId) => {
   try {
     const host = resolveEndpoint()
-    return JSON.stringify([host.id || host.socket, tabId])
+    return JSON.stringify([host.id || host.socket, tabId, snapshotSession()])
   } catch {
-    return JSON.stringify([null, tabId])
+    return JSON.stringify([null, tabId, snapshotSession()])
   }
 }
 
-export const expectedDocId = (tabId) => tabDocs.get(tabKey(tabId))
+export function expectedDocId(tabId) {
+  const id = tabDocs.get(tabKey(tabId))
+  if (!id && snapshotSession()) throw Object.assign(new Error(tt('err.refReadFirst')), { code: 'REF_GONE' })
+  return id
+}
 export const tabRefElementJs = (tabId, ref) => refElementJs(ref, expectedDocId(tabId))
 
 const goneError = (ref) => Object.assign(new Error(tt('err.refGone', { ref })), { code: 'REF_GONE' })
+const boundFrameField = async (call, tabId, operation, args) => {
+  expectedDocId(tabId)
+  try {
+    return await frameField(call, tabId, operation, args)
+  } catch (error) {
+    if (/\bTARGET_CHANGED\b/.test(String(error?.message || ''))) throw new Error(tt('err.targetChanged'), { cause: error })
+    throw error
+  }
+}
 
 /**
  * 拍快照：返回给模型看的文本。
@@ -136,6 +152,8 @@ export async function snapshot(call, tabId, {
   query = query.trim().toLowerCase()
   const key = JSON.stringify([id, selector || '', scope, query, mode])
   const previous = snapshotHistory.get(key)
+  const stale = () => new Error(tt('err.snapshotStale'))
+  if (cursor && snapshotSession() && (!previous || previous.documentId !== tabDocs.get(id))) throw stale()
   const readLegacy = async () => {
     if (autoObserve && !Number.isInteger(controlEpoch)) return { skipped: true }
     return (await call('eval', {
@@ -147,8 +165,9 @@ export async function snapshot(call, tabId, {
   const v = modern
     ? await call('snapshotScan', {
       tabId, selector, scope, query, mode, diff, cursor, limit: maxItems ?? limit, maxChars,
-      prevSnapshotId: diff ? previous?.snapshotId : undefined,
-      prevRevision: diff ? previous?.revision : undefined,
+      prevSnapshotId: diff || cursor ? previous?.snapshotId : undefined,
+      prevRevision: diff || cursor ? previous?.revision : undefined,
+      ...(snapshotSession() && { snapshotNamespace: createHash('sha256').update(id).digest('hex') }),
       ...(autoObserve ? { autoObserve, expectedOrigin } : {}),
       ...(Number.isInteger(controlEpoch) ? { controlEpoch } : {}),
     }, autoObserve ? 4000 : undefined, autoObserve)
@@ -159,6 +178,8 @@ export async function snapshot(call, tabId, {
     if (result.error === 'scope') throw new Error(tt('err.noElement', { sel: selector }))
   }
   validate(v)
+  if (cursor && previous && (v.documentId !== previous.documentId ||
+      modern && (v.snapshotId !== previous.snapshotId || v.revision !== previous.revision))) throw stale()
 
   if (modern) {
     v.rows = (v.rows || v.lines || []).map((row) => typeof row === 'string' ? { ref: refFromLine(row), line: row } : row)
@@ -240,12 +261,16 @@ function formatSnapshot(v, rows, diff, incremental, total, next, more) {
   if (more && Number.isInteger(next)) text += tt('res.snap.more', { more: Math.max(0, total - next), cursor: next })
   if (v.outside) text += tt('res.snap.outside', { count: v.outside })
   if (v.capped) text += tt('res.snap.scanCap')
+  if (v.canvasHint && v.count <= 5) text += tt('res.snap.canvasHint')
   return text
 }
 
 export async function staleRefHint(call, tabId, ref) {
   const id = tabKey(tabId)
-  const old = [...snapshotHistory.values()].reverse().find((entry) => entry.id === id && entry.lines.has(ref))
+  const documentId = tabDocs.get(id)
+  if (!documentId) return ''
+  const old = [...snapshotHistory.values()].reverse().find((entry) =>
+    entry.id === id && entry.documentId === documentId && entry.lines.has(ref))
   if (!old) return ''
   if (!await hasCap('snapshotV2')) {
     const panel = await call('panel', {}, 1500, true)
@@ -260,6 +285,7 @@ export async function staleRefHint(call, tabId, ref) {
   const fingerprint = label(old.lines.get(ref))
   if (!fingerprint) return ''
   const view = await snapshot(call, tabId, { scope: 'viewport', details: true, autoObserve: true, expectedOrigin, persist: false })
+  if (view.documentId !== documentId) return ''
   const matches = (view.rows || []).filter((line) => label(line) === fingerprint && refFromLine(line) !== ref)
   return matches.length === 1 ? tt('res.action.refHint', { candidate: refFromLine(matches[0]) }) : ''
 }
@@ -272,8 +298,9 @@ export async function staleRefHint(call, tabId, ref) {
 export async function locate(call, tabId, ref, { wantPoint = false } = {}) {
   const n = Number(ref)
   if (!Number.isInteger(n) || n < 1) throw new Error(tt('err.refNotInt', { ref }))
+  const documentId = expectedDocId(tabId)
   if (isFrameRef(n)) return locateFrame(call, tabId, n)
-  const r = await call('eval', { tabId, expression: LOCATE_JS(n, wantPoint, expectedDocId(tabId)), userGesture: false })
+  const r = await call('eval', { tabId, expression: LOCATE_JS(n, wantPoint, documentId), userGesture: false })
   const v = r.value
   if (!v || v.gone) throw goneError(n)
   return v
@@ -302,7 +329,7 @@ export async function elementBox(call, tabId, { ref, selector }) {
 
 /** 选择器无法定位时，直接聚焦快照记录的元素。 */
 export async function focusShadow(call, tabId, ref) {
-  if (isFrameRef(ref)) return frameField(call, tabId, 'frameSetField', { ref, action: 'focus' })
+  if (isFrameRef(ref)) return boundFrameField(call, tabId, 'frameSetField', { ref, action: 'focus' })
   const n = Number(ref)
   const r = await call('eval', {
     tabId,
@@ -319,7 +346,7 @@ export async function focusShadow(call, tabId, ref) {
 
 /** shadow DOM / 框架里的下拉框：直接在页面里选（扩展的 select 只认 document.querySelector 找得到的）。 */
 export async function selectInPage(call, tabId, ref, value) {
-  if (isFrameRef(ref)) return frameField(call, tabId, 'frameSelect', { ref, value: String(value) })
+  if (isFrameRef(ref)) return boundFrameField(call, tabId, 'frameSelect', { ref, value: String(value) })
   const n = Number(ref)
   const r = await call('eval', { tabId, expression: selectFieldJs(tabId, n, value), userGesture: false, requireControl: true })
   const v = r.value
@@ -514,7 +541,7 @@ const changeFieldJs = (tabId, args) => {
 export async function setField(call, tabId, args) {
   const { action, value } = args
   if (action === 'select') return selectInPage(call, tabId, args.ref, value)
-  if (isFrameRef(args.ref)) return frameField(call, tabId, 'frameSetField', args)
+  if (isFrameRef(args.ref)) return boundFrameField(call, tabId, 'frameSetField', args)
   const { value: result } = await call('eval', {
     tabId, userGesture: false, requireControl: true, expression: changeFieldJs(tabId, args),
   })
@@ -567,7 +594,7 @@ export async function scrollElement(call, tabId, args) {
   const dx = Number.isFinite(Number(args.dx)) ? Number(args.dx) : 0
   const dy = Number.isFinite(Number(args.dy)) ? Number(args.dy) : 600
   if (args.ref != null && isFrameRef(args.ref)) {
-    return frameField(call, tabId, 'frameScroll', { ref: args.ref, dx, dy })
+    return boundFrameField(call, tabId, 'frameScroll', { ref: args.ref, dx, dy })
   }
   const r = await call('eval', {
     tabId,

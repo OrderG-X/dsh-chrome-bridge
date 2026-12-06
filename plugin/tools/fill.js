@@ -69,6 +69,8 @@ export function buildFill({ resolveTab, TAB }) {
             const refNum = Number(goneMatch[1])
             const hint = inBatch() ? '' : await staleRefHint(call, tabId, refNum).catch(() => '')
             error = new Error(t('err.refGone', { ref: refNum }) + hint)
+          } else if (/\bTARGET_CHANGED\b/.test(String(r.reason || ''))) {
+            error = new Error(t('err.targetChanged'))
           } else {
             error = new Error(String(r.reason || r.error || t('err.fieldRejected')))
           }

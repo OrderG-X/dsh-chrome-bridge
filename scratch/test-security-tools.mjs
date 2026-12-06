@@ -461,6 +461,7 @@ try {
     try {
       const run = (name, params) => tools.get(name).execute({ tab: '8', ...params }, { sessionId: 'fixture' })
       assert.equal(tools.size, 16)
+      await run('browser_read', { what: 'snapshot' })
       const partial = await run('browser_fill', {
         fields: [{ ref: ref(field), value: 'changed' }, { ref: 999999, value: 'gone' }, { ref: ref(checkbox), action: 'check', checked: true }],
         submitRef: ref(button),
@@ -487,7 +488,7 @@ try {
       const rich = make('DIV', { id: 'rich', contenteditable: 'true' })
       rich.isContentEditable = true
       append(body, guarded, rich)
-      await snapshot(call, 91, {})
+      await run('browser_read', { what: 'snapshot' })
       const reverted = await run('browser_fill', {
         fields: [{ ref: ref(guarded), value: 'should-revert' }],
         submitRef: ref(button),
