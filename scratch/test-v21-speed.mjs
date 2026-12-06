@@ -1266,7 +1266,9 @@ test('14. Astra audit P1-1..P1-9 regressions (release safety, batch docToken, dy
   if (process.platform !== 'win32') fs.chmodSync(tmpHostDir, 0o700)
   fs.mkdirSync(path.join(tmpHostDir, 'hosts'), { recursive: true, mode: 0o700 })
   if (process.platform !== 'win32') fs.chmodSync(path.join(tmpHostDir, 'hosts'), 0o700)
-  const fakeSock = path.join(tmpHostDir, 'default.sock')
+  const fakeSock = process.platform === 'win32'
+    ? `\\\\.\\pipe\\dsh-p18-${process.pid}-${Date.now()}`
+    : path.join(tmpHostDir, 'default.sock')
   const fakeSrv = net.createServer()
   await new Promise((res, rej) => fakeSrv.listen(fakeSock, res).once('error', rej))
   fs.writeFileSync(path.join(tmpHostDir, 'hosts', 'default.json'), JSON.stringify({
@@ -3319,6 +3321,258 @@ test('24. Astra round-10 + Sol round-9 final micro-closures (post-verifyPoint fr
   assert.equal(press24b, 0, 'Sol #2: re-check must catch late-nav reload and send 0 mousePressed')
   w.onCdp = null; delete w.saved.protectedSites; resetConfirm()
 })
+
+test('25. v2.1.1 CI regressions (relative iframe src preservation + redaction, dragGesture i18n errors & canvas drag, ops.open synthetic about:blank history cleanup + redirect fallback)', async (t) => {
+  const w = await createBridgeWorld(t)
+
+  // 1. Relative iframe src="/frame" stays "[iframe] /frame ↓", protocol-relative strips userinfo, title stays plain, secrets still redacted
+  const { rememberSecrets } = await import('../plugin/vendor/extension/sw/page-access.js')
+  w.setTab('https://app.example.org/page', 'Iframe Test')
+  w.page.doc.body.children = []
+  const pw25 = w.page.makeEl('INPUT', { type: 'password', id: 'pw-25' }, '', { left: 10, top: 10, width: 100, height: 24 })
+  pw25.value = 'PageSec25!'
+  const relIf = w.page.makeEl('IFRAME', { src: '/frame' }, '', { left: 10, top: 40, width: 200, height: 100 })
+  const relBody = w.page.makeEl('BODY', {}, '', { left: 0, top: 0, width: 200, height: 100 })
+  relIf.contentDocument = {
+    body: relBody,
+    querySelectorAll: (sel) => relBody.querySelectorAll(sel),
+    defaultView: { origin: w.page.doc.defaultView.origin, getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }), frames: [] },
+  }
+  const relBtn = w.page.makeEl('BUTTON', { id: 'fb-25' }, '框架按钮', { left: 10, top: 10, width: 80, height: 24 })
+  relBody.append(relBtn)
+  relBtn.ownerDocument = relIf.contentDocument
+  relBody.ownerDocument = relIf.contentDocument
+  const relSecretIf = w.page.makeEl('IFRAME', { src: '/sec?k=PageSec25!&c=Cached25!' }, '', { left: 10, top: 150, width: 200, height: 40 })
+  relSecretIf.contentDocument = null
+  const protoIf = w.page.makeEl('IFRAME', { src: '//alice:toppass@child.example.net/f?t=PageSec25!' }, '', { left: 10, top: 200, width: 200, height: 40 })
+  protoIf.contentDocument = null
+  const titleIf = w.page.makeEl('IFRAME', { title: 'My Widget' }, '', { left: 10, top: 250, width: 200, height: 40 })
+  titleIf.contentDocument = null
+  w.page.doc.body.append(pw25, relIf, relSecretIf, protoIf, titleIf)
+  rememberSecrets(1, 'https://app.example.org', ['Cached25!'])
+  const snap25 = await w.request('snapshotScan', { tabId: 1, scope: 'all', autoObserve: false })
+  const snapText25 = snap25.lines.join('\n')
+  assert.ok(snapText25.includes('[iframe] /frame ↓'), `relative iframe src must stay /frame: ${snapText25}`)
+  assert.ok(snapText25.includes('[iframe] /sec?k=••••&c=••••'), `relative iframe query must redact both page and SW secrets: ${snapText25}`)
+  assert.ok(snapText25.includes('[iframe] //child.example.net/f?t=••••'), `protocol-relative iframe must strip userinfo and redact secret: ${snapText25}`)
+  assert.ok(!snapText25.includes('toppass'), 'protocol-relative iframe must not leak password')
+  assert.ok(snapText25.includes('[iframe] My Widget'), `title-only iframe must not get base origin prepended: ${snapText25}`)
+  S.recentSecrets.delete(1)
+  w.page.doc.body.children = []
+
+  // 2. dragGesture i18n error mapping (missing from/to, same element, offscreen) + canvas coordinate drag on same element
+  const itemA = w.page.makeEl('DIV', { id: 'd25-a' }, 'Item A', { left: 20, top: 20, width: 80, height: 30 })
+  const itemB = w.page.makeEl('DIV', { id: 'd25-b' }, 'Item B', { left: 20, top: 80, width: 80, height: 30 })
+  const offEl = w.page.makeEl('DIV', { id: 'd25-off' }, 'Off', { left: 5000, top: 20, width: 80, height: 30 })
+  const canvas = w.page.makeEl('CANVAS', { id: 'd25-canvas' }, '', { left: 10, top: 150, width: 400, height: 200 })
+  w.page.doc.body.append(itemA, itemB, offEl, canvas)
+  await assert.rejects(w.run('browser_drag', { fromSelector: '#nope25', toSelector: '#d25-b', observe: 'none' }), /没找到起点|could not find the start/)
+  await assert.rejects(w.run('browser_drag', { fromSelector: '#d25-a', toSelector: '#nope25', observe: 'none' }), /没找到终点|could not find the end/)
+  await assert.rejects(w.run('browser_drag', { fromText: 'Item B', toText: 'Item B', observe: 'none' }), /同一个元素|same element/)
+  await assert.rejects(w.run('browser_drag', { fromSelector: '#d25-a', toSelector: '#d25-off', observe: 'none' }), /终点.*不在当前屏幕里|end #d25-off is off screen/)
+  await assert.rejects(w.run('browser_drag', { fromX: -10, fromY: 10, toX: 100, toY: 100, observe: 'none' }), /起点.*不在当前屏幕里|start \(-10, 10\) is off screen/)
+  const canvasDrag = await w.run('browser_drag', { fromX: 30, fromY: 180, toX: 250, toY: 180, steps: 2, observe: 'none' })
+  assert.match(canvasDrag.text, /30, 180.*250, 180/, 'coordinate drag across same canvas element must succeed')
+
+  // 3. ops.open(wait='dom') prunes synthetic about:blank via Page.resetNavigationHistory
+  let histEntries = []
+  let histIdx = 0
+  let resetCalls = 0
+  w.onCdp = (method, params) => {
+    if (method === 'Page.navigate') {
+      histEntries = [{ id: 10, url: 'about:blank' }, { id: 11, url: params.url }]
+      histIdx = 1
+      return undefined // fall through to default lifecycle emission
+    }
+    if (method === 'Page.getNavigationHistory') {
+      return { currentIndex: histIdx, entries: histEntries }
+    }
+    if (method === 'Page.resetNavigationHistory') {
+      resetCalls++
+      histEntries = [histEntries[histIdx]]
+      histIdx = 0
+      return {}
+    }
+  }
+  const opened25a = await w.request('open', { url: 'https://app.example.org/p1', wait: 'dom', active: true })
+  assert.equal(resetCalls, 1, 'ops.open(wait=dom) must call Page.resetNavigationHistory when entries=[about:blank, url]')
+  assert.equal(S.inflight.has(opened25a.tabId), false, 'Astra/GLM: S.inflight key must be deleted when count reaches 0')
+  assert.equal(histEntries.length, 1)
+  assert.equal(histIdx, 0)
+  await assert.rejects(w.request('historyNav', { tabId: opened25a.tabId, action: 'back' }), /NAV_HISTORY_FIRST/)
+
+  // 4. Redirect chain [about:blank, p1, p2] must NOT wipe p1, and must still block back into synthetic about:blank
+  resetCalls = 0
+  w.onCdp = (method, params) => {
+    if (method === 'Page.navigate') {
+      histEntries = [{ id: 20, url: 'about:blank' }, { id: 21, url: params.url }, { id: 22, url: 'https://app.example.org/p2' }]
+      histIdx = 2
+      return undefined
+    }
+    if (method === 'Page.getNavigationHistory') {
+      return { currentIndex: histIdx, entries: histEntries }
+    }
+    if (method === 'Page.resetNavigationHistory') {
+      resetCalls++
+      return {}
+    }
+    if (method === 'Page.navigateToHistoryEntry') {
+      const idx = histEntries.findIndex((e) => e.id === params.entryId)
+      if (idx >= 0) histIdx = idx
+      return {}
+    }
+  }
+  const opened25b = await w.request('open', { url: 'https://app.example.org/p1', wait: 'dom', active: true })
+  assert.equal(resetCalls, 0, 'redirect chain must NOT call Page.resetNavigationHistory')
+  assert.equal(S.syntheticBlankEntry.get(opened25b.tabId), 20, 'synthetic about:blank entry id must be recorded')
+  await w.request('historyNav', { tabId: opened25b.tabId, action: 'back' })
+  assert.equal(histIdx, 1, 'first back must land on p1')
+  await assert.rejects(w.request('historyNav', { tabId: opened25b.tabId, action: 'back' }), /NAV_HISTORY_FIRST/)
+  // Cleanup on tab close
+  w.chrome.tabs.onRemoved.emit(opened25b.tabId)
+  assert.equal(S.syntheticBlankEntry.has(opened25b.tabId), false, 'syntheticBlankEntry must clean up on tab removal')
+
+  // 5. Astra #1: release during open(wait=dom, receipt=true) history check must throw RELEASED_MSG and NOT re-attach debugger
+  let attachCount25 = 0
+  const origAttach25 = w.chrome.debugger.attach
+  w.chrome.debugger.attach = async (...a) => { attachCount25++; return origAttach25(...a) }
+  w.onCdp = async (method, params, cdpTabId) => {
+    if (method === 'Page.navigate') {
+      histEntries = [{ id: 30, url: 'about:blank' }, { id: 31, url: params.url }]
+      histIdx = 1
+      return undefined
+    }
+    if (method === 'Page.getNavigationHistory') {
+      // Simulate user clicking Release while history check is in flight
+      await w.request('detach', { tabId: cdpTabId })
+      return { currentIndex: histIdx, entries: histEntries }
+    }
+  }
+  await assert.rejects(w.request('open', { url: 'https://app.example.org/rel25', wait: 'dom', active: true, receipt: true }), /放开|松手/)
+  assert.equal(attachCount25, 1, 'Astra #1: open must NOT attach debugger a second time after release during history check')
+  w.chrome.debugger.attach = origAttach25
+
+  // 6. Astra #3 + Grok red-team: leading whitespace, backslash protocol-relative, https:secret without //, malformed auth, and •••• with 0 cached secrets
+  w.setTab('https://app.example.org/page', 'NoCache Test')
+  w.page.doc.body.children = []
+  S.recentSecrets.delete(1)
+  const pw25b = w.page.makeEl('INPUT', { type: 'password', id: 'pw-25b' }, '', { left: 10, top: 10, width: 80, height: 20 })
+  pw25b.value = 'GrokSec25!'
+  const spProto = w.page.makeEl('IFRAME', { src: '  //bob:pw99@child.example.net/f?k=••••' }, '', { left: 10, top: 40, width: 200, height: 30 })
+  spProto.contentDocument = null
+  const bulletUrl = w.page.makeEl('IFRAME', { src: ' https://child.example.net/x?m=••••' }, '', { left: 10, top: 80, width: 200, height: 30 })
+  bulletUrl.contentDocument = null
+  const bsProto = w.page.makeEl('IFRAME', { src: '\\\\u1:topsecret@child.example.net/b' }, '', { left: 10, top: 120, width: 200, height: 30 })
+  bsProto.contentDocument = null
+  const mixProto = w.page.makeEl('IFRAME', { src: '/\\u2:topsecret2@child.example.net/m' }, '', { left: 10, top: 160, width: 200, height: 30 })
+  mixProto.contentDocument = null
+  const noSlashScheme = w.page.makeEl('IFRAME', { src: 'https:GrokSec25!' }, '', { left: 10, top: 200, width: 200, height: 30 })
+  noSlashScheme.contentDocument = null
+  const badAuthUrl = w.page.makeEl('IFRAME', { src: '//u3:badsecret@bad host/z' }, '', { left: 10, top: 240, width: 200, height: 30 })
+  badAuthUrl.contentDocument = null
+  w.page.doc.body.append(pw25b, spProto, bulletUrl, bsProto, mixProto, noSlashScheme, badAuthUrl)
+  const snapNoCache = await w.request('snapshotScan', { tabId: 1, scope: 'all', autoObserve: false })
+  const snapNoCacheText = snapNoCache.lines.join('\n')
+  assert.ok(!snapNoCacheText.includes('bob:pw99') && snapNoCacheText.includes('[iframe] //child.example.net/f?k=••••'), `Astra #3: leading-space // src must strip auth and preserve ••••: ${snapNoCacheText}`)
+  assert.ok(snapNoCacheText.includes('[iframe] https://child.example.net/x?m=••••'), `Astra #3: absolute URL with •••• must not percent-encode bullets: ${snapNoCacheText}`)
+  assert.ok(!snapNoCacheText.includes('topsecret') && snapNoCacheText.includes('[iframe] //child.example.net/b'), `Grok: \\\\user:pass@host must strip auth: ${snapNoCacheText}`)
+  assert.ok(!snapNoCacheText.includes('topsecret2') && snapNoCacheText.includes('[iframe] //child.example.net/m'), `Grok: /\\user:pass@host must strip auth: ${snapNoCacheText}`)
+  assert.ok(!snapNoCacheText.includes('GrokSec25!') && !snapNoCacheText.toLowerCase().includes('groksec25'), `Grok: https:secret without // must redact secret: ${snapNoCacheText}`)
+  assert.ok(!snapNoCacheText.includes('badsecret'), `Grok: malformed //user:pass@bad host must fail closed: ${snapNoCacheText}`)
+
+  // 7. Astra #4: redirect to protected site skips history check during open, still blocks back to about:blank once unprotected
+  await addProtectedSite('prot25.example.com')
+  w.redirectMap = { 'https://app.example.org/to-prot': 'https://prot25.example.com/vault' }
+  let histCallsProt = 0
+  w.onCdp = (method) => {
+    if (method === 'Page.navigate') {
+      histEntries = [{ id: 40, url: 'about:blank' }, { id: 41, url: 'https://prot25.example.com/vault' }]
+      histIdx = 1
+      return undefined
+    }
+    if (method === 'Page.getNavigationHistory') { histCallsProt++; return { currentIndex: histIdx, entries: histEntries } }
+  }
+  const openedProt = await w.request('open', { url: 'https://app.example.org/to-prot', wait: 'dom', active: true })
+  assert.equal(histCallsProt, 0, 'Astra #4: protected redirect must NOT call Page.getNavigationHistory during open')
+  assert.equal(S.syntheticBlankEntry.get(openedProt.tabId), true, 'Astra #4: protected redirect must retain pending synthetic blank mark')
+  await removeProtectedSite('prot25.example.com')
+  await assert.rejects(w.request('historyNav', { tabId: openedProt.tabId, action: 'back' }), /NAV_HISTORY_FIRST/)
+  assert.equal(S.syntheticBlankEntry.get(openedProt.tabId), 40, 'Astra #4: first allowed historyNav must pin exact about:blank entry id')
+  w.redirectMap = null; delete w.saved.protectedSites; resetConfirm()
+
+  // 8. Astra #5: pre-existing v2.1.0 in-page scanner (version: 3) must be replaced by version: 4 on snapshotScan
+  w.onCdp = null
+  w.setTab('https://app.example.org/upgrade', 'Upgrade Test')
+  w.page.doc.body.children = []
+  const upIf = w.page.makeEl('IFRAME', { src: '/frame' }, '', { left: 10, top: 10, width: 200, height: 40 })
+  upIf.contentDocument = null
+  w.page.doc.body.append(upIf)
+  vm.runInContext('window.__dshScan = { version: 3, read: () => ({ snapshotId: "old", revision: 1, lines: ["[iframe] https://app.example.org/frame"] }) };', w.page.ctx)
+  const snapUp = await w.request('snapshotScan', { tabId: 1, scope: 'all', autoObserve: false })
+  assert.equal(vm.runInContext('window.__dshScan.version', w.page.ctx), 4, 'Astra #5: scanner version must upgrade from 3 to 4')
+  assert.ok(snapUp.lines.join('\n').includes('[iframe] /frame'), `Astra #5: upgraded scanner must output relative /frame: ${snapUp.lines.join('\n')}`)
+
+  // 9. Astra Round-2 #1: Release All during tabs.create must NOT attach debugger; release during pageAccess with waited=true, receipt=false must reject
+  let attachR2 = 0
+  const origAttachR2 = w.chrome.debugger.attach
+  w.chrome.debugger.attach = async (...a) => { attachR2++; return origAttachR2(...a) }
+  const origCreateR2 = w.chrome.tabs.create
+  w.chrome.tabs.create = async (spec) => {
+    S.releaseAllEpoch++
+    return origCreateR2(spec)
+  }
+  await assert.rejects(w.request('open', { url: 'https://app.example.org/relall25', wait: 'dom', active: true }), /放开|松手/)
+  assert.equal(attachR2, 0, 'Astra R2 #1: Release All during tabs.create must attach debugger 0 times')
+  w.chrome.tabs.create = origCreateR2
+  const origTabsGetR2 = w.chrome.tabs.get
+  let getCallsR2 = 0
+  w.chrome.tabs.get = async (id) => {
+    getCallsR2++
+    const res = await origTabsGetR2(id)
+    if (getCallsR2 === 2) S.releaseAllEpoch++ // release during post-nav pageAccess(frames:false)
+    return res
+  }
+  await assert.rejects(w.request('open', { url: 'https://app.example.org/relpost25', wait: 'dom', active: true, receipt: false }), /放开|松手/)
+  // Astra R3 #1: release during first pageAccess with receipt=true & protectedSites enabled must stop BEFORE receiptState probes frames
+  await addProtectedSite('other25r3.example.com')
+  let frameProbeR3 = 0
+  const origExecR3 = w.chrome.scripting.executeScript
+  w.chrome.scripting.executeScript = async (spec) => {
+    if (spec.target?.allFrames) frameProbeR3++
+    return origExecR3(spec)
+  }
+  getCallsR2 = 0
+  await assert.rejects(w.request('open', { url: 'https://app.example.org/relpost25r3', wait: 'dom', active: true, receipt: true }), /放开|松手/)
+  assert.equal(frameProbeR3, 0, 'Astra R3 #1: release during landed pageAccess must reject before receiptState probes frames')
+  w.chrome.scripting.executeScript = origExecR3
+  delete w.saved.protectedSites; resetConfirm()
+  w.chrome.tabs.get = origTabsGetR2
+  w.chrome.debugger.attach = origAttachR2
+
+  // 10. Astra Round-2 #2, #3, #4 + Round-3 #2: custom scheme userinfo, blob:https: base, spaced nested blob: depth limit, cross-origin frameText src preserves ••••
+  const { redactUrlWith } = await import('../plugin/vendor/extension/sw/frames.js')
+  const redFn25 = (s) => String(s ?? '').replaceAll('MainSec25!', '••••')
+  assert.equal(redactUrlWith('custom://alice:pw@host/path', redFn25, 'https://app.example.org/'), '••••', 'Astra R2 #2: custom scheme with userinfo must fail closed')
+  assert.equal(redactUrlWith('sftp://:pw@host/path', redFn25, 'https://app.example.org/'), '••••', 'Astra R2 #2: custom scheme with password must fail closed')
+  assert.equal(redactUrlWith('//child.example/path', redFn25, 'blob:https://example.com/uuid-1'), '//child.example/path', 'Astra R2 #3: blob:https: base must keep //child.example/path')
+  assert.equal(redactUrlWith('blob:  blob:https://example.com/x', redFn25, 'https://app.example.org/'), '••••', 'Astra R3 #2: spaced nested blob: must stop at depth 1 and return ••••')
+  assert.equal(redactUrlWith('blob:https://user:pw@example.com/uuid-MainSec25!', redFn25, 'https://app.example.org/'), 'blob:https://example.com/uuid-••••', 'blob: inner URL strips userinfo and redacts secret')
+  assert.equal(redactUrlWith('https://child.example/p?a=••••&b=MainSec25!', redFn25, 'https://child.example/p'), 'https://child.example/p?a=••••&b=••••', 'Astra R2 #4: cross-frame src redaction must preserve •••• without percent-encoding')
+  // Also verify in-page scanPage on blob:https: document + custom:// userinfo
+  w.setTab('blob:https://example.com/uuid-25', 'Blob Page')
+  w.page.doc.body.children = []
+  const blobProtoIf = w.page.makeEl('IFRAME', { src: '//child.example/path' }, '', { left: 10, top: 10, width: 200, height: 30 })
+  blobProtoIf.contentDocument = null
+  const customAuthIf = w.page.makeEl('IFRAME', { src: 'custom://user:secretpw@host/x' }, '', { left: 10, top: 50, width: 200, height: 30 })
+  customAuthIf.contentDocument = null
+  w.page.doc.body.append(blobProtoIf, customAuthIf)
+  const snapBlob = await w.request('snapshotScan', { tabId: 1, scope: 'all', autoObserve: false })
+  const snapBlobText = snapBlob.lines.join('\n')
+  assert.ok(snapBlobText.includes('[iframe] //child.example/path'), `Astra R2 #3 in-page: blob:https: must keep //child.example/path: ${snapBlobText}`)
+  assert.ok(!snapBlobText.includes('secretpw'), `Astra R2 #2 in-page: custom:// userinfo must not leak: ${snapBlobText}`)
+  w.onCdp = null
+})
+
 
 
 

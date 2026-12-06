@@ -1,6 +1,6 @@
 import { evaluate } from './cdp.js'
 import { getOps } from './ops.js'
-import { formatRedactedRow, isSensitiveField, scanPage } from './frames.js'
+import { formatRedactedRow, isSensitiveField, redactUrlWith, scanPage } from './frames.js'
 import { getRecentSecrets, isOpaqueOrigin, makeSecretRedactor, originOf, pageAccess } from './page-access.js'
 import { S } from './state.js'
 import { areAllFramesAllowed, hasProtectedSites } from './confirm.js'
@@ -54,7 +54,7 @@ function sliceRows(rows, args, cursor) {
 // Serialized once per document. Scans stay local, including the baseline for diffs.
 function installScanner(scan, rowKeys, diffRows, sliceRows, maskField) {
   const cache = new Map()
-  window.__dshScan = { version: 3, read(args, cached = false) {
+  window.__dshScan = { version: 4, read(args, cached = false) {
     const { selector, scope = 'all', query = '', mode = 'interactive', diff, autoObserve } = args
     const cursor = Math.max(0, Math.trunc(args.cursor) || 0)
     const key = JSON.stringify([selector || '', scope, query, mode])
@@ -123,7 +123,7 @@ export async function snapshotScan({ tabId, timeoutMs = 15000, controlEpoch, ...
   const miss = 'DSH_SCANNER_MISSING'
   let result
   try {
-    result = await evaluate(id, `${check} && (window.__dshScan?.version === 3 ? ${read} : '${miss}')`, false, timeLeft(deadline), guard)
+    result = await evaluate(id, `${check} && (window.__dshScan?.version === 4 ? ${read} : '${miss}')`, false, timeLeft(deadline), guard)
     if (result === miss) {
       result = await evaluate(id, `${check} && ((${installScanner})(${scanPage}, ${rowKeys}, ${diffRows}, ${sliceRows}, ${isSensitiveField}), ${read})`, false, timeLeft(deadline), guard)
     }
@@ -157,15 +157,7 @@ export async function snapshotScan({ tabId, timeoutMs = 15000, controlEpoch, ...
     if (postRecent.length) {
       const redactText = makeSecretRedactor(postRecent, 4)
       const redactMeta = makeSecretRedactor(postRecent, 6)
-      const redactUrl = (u) => {
-        const s = String(u ?? '')
-        try {
-          const p = new URL(s)
-          if (p.origin && p.origin !== 'null') return p.origin + redactText(p.pathname + p.search + p.hash)
-        } catch {}
-        if (s.startsWith('/')) return redactText(s)
-        return redactMeta(s)
-      }
+      const redactUrl = (u) => redactUrlWith(u, redactText, page.url)
       if (result.rawUrl !== undefined) result.url = (result.rawUrl && result.rawUrl.tooLong) ? origin : redactUrl(result.rawUrl)
       else if (typeof result.url === 'string') result.url = redactUrl(result.url)
       if (result.rawTitle !== undefined) result.title = (result.rawTitle && result.rawTitle.tooLong) ? '••••' : redactMeta(result.rawTitle)

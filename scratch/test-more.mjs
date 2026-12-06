@@ -209,7 +209,7 @@ try {
     assert.match(await run('browser_nav', { tab: nt, action: 'back' }), /已后退到 .*\/p1 — 第1页/)
     assert.match(await run('browser_nav', { tab: nt, action: 'forward' }), /已前进到 .*\/p2 — 第2页/)
     await run('browser_eval', { tab: nt, expression: 'window.keep = 1' })
-    assert.match(await run('browser_nav', { tab: nt, action: 'reload' }), /已刷新 .*\/p2 — 第2页$/)
+    assert.match(await run('browser_nav', { tab: nt, action: 'reload' }), /^已刷新 .*\/p2 — 第2页$/m)
     assert.equal((await run('browser_eval', { tab: nt, expression: 'String(window.keep)' })).trim(), 'undefined')
   })
   await verify('nav：单页应用的后退（同一个文档只改网址）', async () => {

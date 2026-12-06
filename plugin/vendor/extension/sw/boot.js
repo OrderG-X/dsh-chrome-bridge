@@ -80,6 +80,8 @@ export function boot() {
     S.recentTabs.delete(tabId)
     S.tabUrl.delete(tabId)
     S.frameGeneration.delete(tabId)
+    S.syntheticBlankEntry.delete(tabId)
+    S.inflight.delete(tabId)
     for (const sess of S.SESSIONS.values()) sess.tabs.delete(tabId)
     if (S.activeDownload?.tabId === tabId) S.activeDownload.interrupt()
     clearPending(tabId)

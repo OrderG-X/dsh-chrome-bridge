@@ -403,10 +403,15 @@ const OPS = {
     const own = S.ownWindow && !active
     const waited = !!url && phase !== 'none'
     const dest = waited ? 'about:blank' : url
+    const startReleaseAll = S.releaseAllEpoch
+    if (waited && S.paused) throw new Error(PAUSED_MSG)
     const t = own ? await openInAgentWindow(dest) : await chrome.tabs.create({ url: dest, active: !!active })
+    const startEpoch = S.controlEpoch.get(t.id) || 0
     const out = own ? { tabId: t.id, url: t.pendingUrl || t.url || url || '', window: 'agent' } : { tabId: t.id, url: t.url }
     if (waited) {
-      const startEpoch = S.controlEpoch.get(t.id) || 0, startReleaseAll = S.releaseAllEpoch
+      if (S.paused || S.releasing.has(t.id) || S.releaseAllEpoch !== startReleaseAll) {
+        throw new Error(S.paused ? PAUSED_MSG : RELEASED_MSG)
+      }
       try {
         Object.assign(out, await OPS.nav({ tabId: t.id, url, wait: phase, timeoutMs: timeLeft(deadline) }), { window: own ? 'agent' : 'current' })
       } catch (err) {
@@ -420,16 +425,59 @@ const OPS = {
         if (stillBlank) await chrome.tabs.remove(t.id).catch(() => {})
         throw err
       }
+      // 预开 about:blank 再 Page.navigate 会把 about:blank 留在历史第 0 项；先标记该标签页（受保护重定向场景后续获准时仍能拦截），再尝试立即清掉
+      S.syntheticBlankEntry.set(t.id, true)
+      const navSeq = S.attachSeq.get(t.id)
+      const navGen = S.mainNavGeneration.get(t.id) || 0
+      const urlOk = u => !isExtUrl(u) && (!hasProtectedSites() || !u || isUrlAllowed(t.id, u))
+      const canCleanBlank = () => !S.paused && !S.releasing.has(t.id) &&
+        S.releaseAllEpoch === startReleaseAll && (S.controlEpoch.get(t.id) || 0) === startEpoch &&
+        S.attached.has(t.id) && S.attachSeq.get(t.id) === navSeq &&
+        !out.protectedSite && urlOk(out.url) && urlOk(S.tabUrl.get(t.id))
+      if (canCleanBlank() && typeof chrome.debugger?.sendCommand === 'function') {
+        S.inflight.set(t.id, (S.inflight.get(t.id) || 0) + 1)
+        try {
+          const hist = await within(
+            chrome.debugger.sendCommand({ tabId: t.id }, 'Page.getNavigationHistory', {}),
+            Math.min(1000, Math.max(50, deadline - Date.now())),
+            '查询历史超时',
+          )
+          if (Array.isArray(hist?.entries)) {
+            if (hist.entries[0]?.url === 'about:blank' && hist.currentIndex >= 1) {
+              const blankId = hist.entries[0].id
+              const curUrl = hist.entries[hist.currentIndex]?.url || ''
+              let resetOk = false
+              if (canCleanBlank() && urlOk(curUrl) && (S.mainNavGeneration.get(t.id) || 0) === navGen &&
+                  hist.entries.length === 2 && hist.currentIndex === 1) {
+                try {
+                  await within(
+                    chrome.debugger.sendCommand({ tabId: t.id }, 'Page.resetNavigationHistory', {}),
+                    Math.min(1000, Math.max(50, deadline - Date.now())),
+                    '重置历史超时',
+                  )
+                  resetOk = true
+                } catch {}
+              }
+              if (resetOk) S.syntheticBlankEntry.delete(t.id)
+              else if (blankId != null) S.syntheticBlankEntry.set(t.id, blankId)
+            } else if (hist.entries.length > 0 && hist.entries[0]?.url !== 'about:blank') {
+              S.syntheticBlankEntry.delete(t.id)
+            }
+          }
+        } catch {} finally {
+          const n = (S.inflight.get(t.id) || 1) - 1
+          if (n <= 0) S.inflight.delete(t.id); else S.inflight.set(t.id, n)
+        }
+      }
     }
     const reqOrigin = originOf(url || '')
     const checkOrigin = receipt || waited || Boolean(reqOrigin)
     if (checkOrigin) {
-      const epoch = S.controlEpoch.get(t.id) || 0, globalEpoch = S.releaseAllEpoch
       const guard = () => {
         if (S.paused) throw new Error(PAUSED_MSG)
-        if (S.releasing.has(t.id) || (S.controlEpoch.get(t.id) || 0) !== epoch || globalEpoch !== S.releaseAllEpoch) throw new Error(RELEASED_MSG)
+        if (S.releasing.has(t.id) || (S.controlEpoch.get(t.id) || 0) !== startEpoch || startReleaseAll !== S.releaseAllEpoch) throw new Error(RELEASED_MSG)
       }
-      if (receipt) guard()
+      if (receipt || waited) guard()
       const hasTabsGet = typeof chrome.tabs?.get === 'function'
       if (!hasTabsGet && receipt) {
         out.receipt = {
@@ -443,6 +491,7 @@ const OPS = {
       const landed = hasTabsGet
         ? await pageAccess(t.id, { frames: false })
         : { url: t.pendingUrl || t.url || '', committedUrl: t.url || '', committedSameOrigin: false, title: '' }
+      if (receipt || waited) guard()
       const landedOrigin = originOf(landed.url)
       const committedOrigin = originOf(landed.committedUrl || '')
       const committedMismatch = Boolean(reqOrigin) && Boolean(committedOrigin) && committedOrigin !== reqOrigin
@@ -455,7 +504,7 @@ const OPS = {
           : committedMismatch
             ? { url: landedOrigin || reqOrigin, committedUrl: landed.committedUrl, committedSameOrigin: false, title: '', live: [], secrets: [] }
             : (receipt ? await receiptState(t.id, deadline, guard, [], reqOrigin || undefined, url || undefined) : landed)
-      if (receipt) guard()
+      if (receipt || waited) guard()
       const finalOrigin = originOf(after.url)
       const finalCommittedOrigin = originOf(after.committedUrl || '')
       const finalCommittedMismatch = Boolean(reqOrigin) && Boolean(finalCommittedOrigin) && finalCommittedOrigin !== reqOrigin
@@ -598,11 +647,22 @@ const OPS = {
     } else {
       const h = await send(id, 'Page.getNavigationHistory', {}, timeLeft(deadline), guard)
       guard()
+      if (S.syntheticBlankEntry.get(id) === true) {
+        if (Array.isArray(h.entries) && h.entries[0]?.url === 'about:blank' && h.entries[0]?.id != null) {
+          S.syntheticBlankEntry.set(id, h.entries[0].id)
+        } else {
+          S.syntheticBlankEntry.delete(id)
+        }
+      }
       const i = h.currentIndex + (action === 'back' ? -1 : 1)
       if (i < 0 || i >= (h.entries || []).length) {
         throw new Error(action === 'back' ? 'NAV_HISTORY_FIRST 已经是历史第一页，不能再后退' : 'NAV_HISTORY_LAST 已经是历史最后一页，不能再前进')
       }
       const entry = h.entries[i]
+      if (action === 'back' && i === 0 && entry?.url === 'about:blank' &&
+          S.syntheticBlankEntry.get(id) != null && S.syntheticBlankEntry.get(id) === entry.id) {
+        throw new Error('NAV_HISTORY_FIRST 已经是历史第一页，不能再后退')
+      }
       if (entry && isExtUrl(entry.url)) throw new Error('扩展页面（chrome-extension://）不能被自动化操作')
       await send(id, 'Page.navigateToHistoryEntry', { entryId: entry.id }, timeLeft(deadline), guard)
     }
