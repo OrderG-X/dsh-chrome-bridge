@@ -8,7 +8,7 @@
   <a href="https://chromewebstore.google.com/detail/bippcbbbipppmhjkjomgdnjbooecbimo"><img src="https://img.shields.io/chrome-web-store/v/bippcbbbipppmhjkjomgdnjbooecbimo?label=Chrome%20Web%20Store&logo=googlechrome&logoColor=white&color=4285F4" alt="Chrome Web Store" /></a>
   <img src="https://img.shields.io/badge/chrome-%E2%89%A5%20116-4285F4?logo=googlechrome&logoColor=white" alt="Chrome >= 116" />
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-000000" alt="macOS | Windows | Linux" />
-  <img src="https://img.shields.io/badge/node-%E2%89%A5%2018-43853d?logo=node.js&logoColor=white" alt="Node >= 18" />
+  <img src="https://img.shields.io/badge/standalone%20CLI-Node.js%2018%2B-43853d?logo=node.js&logoColor=white" alt="Standalone CLI uses Node.js 18+" />
   <img src="https://img.shields.io/badge/CDP-chrome.debugger-4D6BFE" alt="chrome.debugger" />
 </p>
 
@@ -22,19 +22,30 @@
 
 ---
 
-**Give your DSH agent hands inside the Chrome you are already using** — your logins, your tabs, your session. Install once, no Connect button, ever.
+**Fast Chrome control for DSH, including text-only models.** Click, fill and verify in the Chrome you already use, with your existing tabs and logins.
 
 > **What it is:** a DeepSeek Harness (DSH) plugin that lets the model operate the Chrome you already use: open pages, click, type, fill in forms, read pages, take screenshots and work across tabs, with your existing logins.
 >
 > **Use it for:** "fill in this web form", "check this admin page for me", "screenshot this site", or anything else the model has to do inside a browser.
 >
-> **Install:** on the DSH Plugins page, click Add plugin and enter `dsh-chrome-bridge` (an npm package), restart DSH, then add the DSH Bridge extension from the [Chrome Web Store](https://chromewebstore.google.com/detail/bippcbbbipppmhjkjomgdnjbooecbimo). Needs macOS, Windows or Linux, Chrome 116+ and Node.js 18+.
+> **Install** on macOS, Windows or Linux with Chrome 116+. Add `dsh-chrome-bridge` from the DSH Plugins page, restart DSH, then add DSH Bridge from the [Chrome Web Store](https://chromewebstore.google.com/detail/bippcbbbipppmhjkjomgdnjbooecbimo). DSH includes Node.js. A standalone `cb` installation needs Node.js 18+.
+>
+> **Chrome’s yellow debugging bar** is Chrome’s normal signal that DSH is controlling a tab. Click **Cancel** to pause control safely. Resume it yourself in the extension panel.
+>
+> **Chrome and Mac apps** share the same visible cursor style. Use Chrome Bridge for websites and [Mac Computer Use](https://github.com/OrderG-X/dsh-mac-computer-use) for native Mac apps.
 
 ![the in-page cursor driving a real page](assets/cursor-demo.gif)
 
 <sub>Every click flies a cursor to the target and labels what it is doing. It renders *inside the page*, so it lands in screenshots too — you and the model look at the same picture.</sub>
 
-## 🆕 What 2.0.0 adds
+## 🆕 v2.1 — Faster Chrome control with text-only models
+
+- **Single-hop clicks.** The extension resolves a numbered target and clicks it in one local request.
+- **Several steps in one call.** Use `browser_batch` to click, fill forms and wait in order, with one page observation at the end.
+- **Smaller results by default.** `observe="diff"` returns what changed, saving tokens when the rest of the page stays the same.
+- **Read, act and verify in text.** DeepSeek and other text-only models can use numbered snapshots to complete ordinary forms, searches and admin workflows without screenshots.
+
+### Also included since v2.0
 
 - **`browser_record`** — the 15th tool. One call records the tab into a real animated `.gif` (pure-JS encoder, no dependencies; plus a 3×3 keyframe sheet). `format=mp4|webm` uses local `ffmpeg` only when explicitly asked, and falls back to `.gif` when it isn't installed.
 - **Numbered screenshots** — `marks: true` draws Set-of-Mark numbers on the clickable elements in view (drawn off-DOM, so the page's DOM is never mutated) with a legend; `maxWidth` (default 1280, `0` off) scales images down to save tokens.
@@ -84,7 +95,7 @@ The extension ID is fixed by the public key embedded in `plugin/vendor/extension
 
 **The host ships inside the plugin package.** Adding the plugin copies the native host and the MV3 extension into place and registers native messaging for you — no `git clone`, no `install.sh`, no `python3`.
 
-Requirements: **macOS, Windows or Linux**, **Google Chrome 116+**, **Node.js 18+**.
+Use **macOS, Windows or Linux** with **Google Chrome 116+**. The plugin uses DSH’s bundled Node.js. If you run `cb` on its own outside DSH, install **Node.js 18+**.
 
 **1.** Sidebar → **Plugins** → **Add plugin** → enter this package name → Install → Enable → **restart DSH**:
 

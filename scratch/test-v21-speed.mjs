@@ -15,6 +15,8 @@ import { handle } from '../plugin/vendor/extension/sw/dispatch.js'
 import { addProtectedSite, removeProtectedSite, resetConfirm } from '../plugin/vendor/extension/sw/confirm.js'
 import { setCursorPace, setShowCursor, releaseTab } from '../plugin/vendor/extension/sw/popup-api.js'
 import { receiptOf, rememberSecrets } from '../plugin/vendor/extension/sw/page-access.js'
+import { callInfo } from '../plugin/core/transport.js'
+import { expectedDocId } from '../plugin/refs.js'
 import { apply } from '../plugin/index.js'
 
 const tick = () => new Promise((r) => setImmediate(r))
@@ -156,6 +158,7 @@ function makePage(initialUrl = 'https://app.example.org/home', initialTitle = 'H
       return true
     }
     matches(sel) {
+      if (sel.includes(',')) return sel.split(',').some(part => this.matches(part.trim()))
       if (sel === ':disabled') return this.disabled
       if (sel.startsWith('#')) return this.id === sel.slice(1)
       if (sel.startsWith('[') && sel.endsWith(']')) {
@@ -364,7 +367,7 @@ async function createBridgeWorld(t, { url = 'https://app.example.org/home', titl
   const chrome = {
     runtime: {
       id: 'dsh-v21-test',
-      getManifest: () => ({ version: '2.1.0' }),
+      getManifest: () => ({ version: '2.1.2' }),
       getURL: (p) => `chrome-extension://dsh-v21-test/${p}`,
       connectNative: () => port,
       onMessage: event(),
@@ -572,7 +575,7 @@ async function createBridgeWorld(t, { url = 'https://app.example.org/home', titl
   w.opLog = opLog
   w.setLegacyMode = (on) => { legacyMode = on }
   w.setVersionReply = (fn) => { versionReply = fn }
-  w.run = (name, args = {}) => tools.get(name).execute({ tab: '1', ...args }, { sessionId: 'v21-sess' })
+  w.run = (name, args = {}, sessionId = 'v21-sess') => tools.get(name).execute({ tab: '1', ...args }, { sessionId })
   w.request = async (op, args = {}) => {
     const id = randomUUID()
     const replyPromise = new Promise((resolve) => pendingReplies.set(id, resolve))
@@ -2520,7 +2523,7 @@ test('19. Astra round-5 + Sol round-4 audit regressions (P0 HTTPS sandbox zero-s
   w.chrome.debugger.attach = origAttach19; w.onCdp = null
 
   // 6. Astra P1-6: clickFrameRef re-verifies child iframe doc/coords right before mousePressed
-  await w.request('attach', { tabId: 1 })
+  await w.run('browser_read', { what: 'snapshot' })
   const ops19 = getOps()
   const origLoc19 = ops19.frameLocate
   let locCalls19 = 0, frPress19 = 0
@@ -2858,6 +2861,7 @@ test('21. Astra round-7 + Sol round-6 audit regressions (swRedact switch baselin
   }
   const fSnap21 = await w.request('frameSnapshot', { tabId: 1, paths: [[0]], scope: 'all' })
   const fRef21 = fSnap21.groups[0].rows.find((r) => r.ref != null).ref
+  await w.run('browser_read', { what: 'snapshot' })
   // Initial locate: center (32, 30) -> top (116.2, 115); rounded press point is (116, 115) -> inverse-maps to (31.6, 30) inside [30..34]
   const locInit21 = await ops21.frameLocate({ tabId: 1, ref: fRef21 })
   assert.equal(Math.round(locInit21.x), 116)
@@ -3218,6 +3222,7 @@ test('23. Astra round-9 + Sol round-8 final audit regressions (dispatch locks re
   }
   const fSnap23 = await w.request('frameSnapshot', { tabId: 1, paths: [[0]], scope: 'all' })
   const fRef23 = fSnap23.groups[0].rows.find((r) => r.ref != null).ref
+  await w.run('browser_read', { what: 'snapshot' })
   // Control check: BEFORE sibling shift, verifyPoint succeeds!
   const beforeShift23 = await ops23.frameLocate({ tabId: 1, ref: fRef23, verifyHit: true, verifyPoint: { x: 140, y: 132 } })
   assert.equal(beforeShift23.x, 140, 'Astra #6 control: unshifted path [0] must pass verifyPoint')
@@ -3259,7 +3264,7 @@ test('23. Astra round-9 + Sol round-8 final audit regressions (dispatch locks re
 
 test('24. Astra round-10 + Sol round-9 final micro-closures (post-verifyPoint frameGeneration shift cancels clickFrameRef with 0 mousePressed, removing last protected site during checkDocOnce triggers re-convergence)', async (t) => {
   const w = await createBridgeWorld(t)
-  await w.request('attach', { tabId: 1 })
+  await w.run('browser_read', { what: 'snapshot' })
   const ops24 = getOps()
 
   // 1. Astra #6: sibling iframe shifts AFTER verifyPoint succeeded, right before mousePressed -> framePressCheck cancels with 0 mousePressed
@@ -3500,16 +3505,16 @@ test('25. v2.1.1 CI regressions (relative iframe src preservation + redaction, d
   assert.equal(S.syntheticBlankEntry.get(openedProt.tabId), 40, 'Astra #4: first allowed historyNav must pin exact about:blank entry id')
   w.redirectMap = null; delete w.saved.protectedSites; resetConfirm()
 
-  // 8. Astra #5: pre-existing v2.1.0 in-page scanner (version: 3) must be replaced by version: 4 on snapshotScan
+  // 8. A v2.1.1 scanner already installed in the page must be replaced by version 5.
   w.onCdp = null
   w.setTab('https://app.example.org/upgrade', 'Upgrade Test')
   w.page.doc.body.children = []
   const upIf = w.page.makeEl('IFRAME', { src: '/frame' }, '', { left: 10, top: 10, width: 200, height: 40 })
   upIf.contentDocument = null
   w.page.doc.body.append(upIf)
-  vm.runInContext('window.__dshScan = { version: 3, read: () => ({ snapshotId: "old", revision: 1, lines: ["[iframe] https://app.example.org/frame"] }) };', w.page.ctx)
+  vm.runInContext('window.__dshScan = { version: 4, read: () => ({ snapshotId: "old", revision: 1, lines: ["[iframe] https://app.example.org/frame"] }) };', w.page.ctx)
   const snapUp = await w.request('snapshotScan', { tabId: 1, scope: 'all', autoObserve: false })
-  assert.equal(vm.runInContext('window.__dshScan.version', w.page.ctx), 4, 'Astra #5: scanner version must upgrade from 3 to 4')
+  assert.equal(vm.runInContext('window.__dshScan.version', w.page.ctx), 5, 'scanner version must upgrade from 4 to 5')
   assert.ok(snapUp.lines.join('\n').includes('[iframe] /frame'), `Astra #5: upgraded scanner must output relative /frame: ${snapUp.lines.join('\n')}`)
 
   // 9. Astra Round-2 #1: Release All during tabs.create must NOT attach debugger; release during pageAccess with waited=true, receipt=false must reject
@@ -3577,3 +3582,250 @@ test('25. v2.1.1 CI regressions (relative iframe src preservation + redaction, d
 
 
 
+
+test('26. Session-scoped refs, diffs and cursor invalidation on the same tab', async (t) => {
+  const w = await createBridgeWorld(t)
+  const read = (session, args = {}) => w.run('browser_read', { what: 'snapshot', ...args }, session)
+  const binding = (session) => callInfo.run({ session }, () => expectedDocId(1))
+  const newButton = (text, top) => w.page.makeEl('BUTTON', {}, text, { left: 20, top, width: 120, height: 30 })
+  w.page.doc.body.append(newButton('Document A', 20), newButton('Another A target', 60))
+  const a = await read('A', { limit: 1 })
+  assert.match(a.text, /\[1\] button "Document A"/)
+  const aDoc = binding('A')
+  assert.ok(aDoc)
+
+  w.page.doc.body.children = []
+  w.setTab('https://app.example.org/home', 'Same URL reload')
+  const btn = newButton('Document B', 20)
+  let clicked = 0
+  btn.addEventListener('click', () => clicked++)
+  w.page.doc.body.append(btn, newButton('Document A', 60))
+  assert.match((await read('B')).text, /\[1\] button "Document B"/)
+  const bDoc = binding('B')
+  assert.notEqual(aDoc, bDoc)
+  assert.equal(binding('A'), aDoc)
+
+  const presses = () => w.calls.filter(call => call.params?.type === 'mousePressed').length
+  const start = presses()
+  await assert.rejects(w.run('browser_click', { ref: 1, observe: 'none' }, 'A'), error => {
+    assert.match(error.message, /no longer valid/)
+    assert.doesNotMatch(error.message, /A similar element/)
+    return true
+  })
+  assert.equal(w.opLog.findLast(row => row.op === 'act').args.expectedDocId, aDoc)
+  const batch = await w.run('browser_batch', { steps: [{ action: 'click', ref: 1 }], observe: 'none' }, 'A')
+  assert.match(batch.text, /no longer valid/)
+  await assert.rejects(read('A', { limit: 1, cursor: 1 }), /snapshot expired/)
+  await assert.rejects(w.run('browser_click', { ref: 1, observe: 'none' }, 'unread'), /no usable snapshot/)
+  assert.equal(presses(), start)
+  await w.run('browser_click', { ref: 1, observe: 'none' }, 'B')
+  assert.equal(clicked, 1)
+
+  await read('A')
+  w.page.doc.body.append(newButton('B added a control', 100))
+  await read('B', { diff: true })
+  assert.match((await read('A', { diff: true })).text, /\[\+\].*B added a control/)
+  // Evict A's view from the page scanner while the plugin still has its old cursor baseline.
+  for (let i = 0; i < 9; i++) await read(`other-${i}`)
+  await assert.rejects(read('A', { cursor: 1 }), /snapshot expired/)
+  assert.equal(binding('A'), bDoc)
+})
+
+test('27. Recycled ref identity is checked before scrolling and at the actual press boundary', async (t) => {
+  const w = await createBridgeWorld(t)
+  await setCursorPace('off', 'test')
+  const page = w.page
+  const row = page.makeEl('TR', { 'data-index': '0' })
+  const label = page.makeEl('TD', {}, 'Customer A', { left: 10, top: 10, width: 100, height: 30 })
+  const edit = page.makeEl('BUTTON', {}, 'Edit', { left: 200, top: 10, width: 70, height: 30 })
+  const toggle = page.makeEl('INPUT', { type: 'checkbox', 'aria-label': 'Enabled' }, '', { left: 200, top: 60, width: 70, height: 30 })
+  const field = page.makeEl('INPUT', { placeholder: 'Reference' }, '', { left: 200, top: 110, width: 70, height: 30 })
+  const masked = page.makeEl('INPUT', { type: 'password', 'aria-label': 'PrivateLabel' }, '', { left: 200, top: 160, width: 70, height: 30 })
+  masked.value = 'PrivateValue'
+  row.append(label, edit, toggle, field, masked)
+  page.doc.body.append(row)
+  const read = () => w.run('browser_read', { what: 'snapshot' })
+  const refOf = el => Number(el.getAttribute('data-dsh-ref'))
+  const presses = () => w.calls.filter(call => call.params?.type === 'mousePressed').length
+  const click = ref => w.run('browser_click', { ref, observe: 'none' })
+  await read()
+  const first = refOf(edit)
+  const privateIdentity = vm.runInContext(`window.__dshSnap.identities.get(${refOf(masked)})`, page.ctx)
+  assert.match(privateIdentity, /••••/)
+  assert.doesNotMatch(privateIdentity, /PrivateLabel|PrivateValue/)
+
+  edit.innerText = 'Delete'
+  await assert.rejects(click(first), /TARGET_CHANGED/)
+  assert.equal(presses(), 0)
+  edit.innerText = 'Edit'
+  await read()
+  const original = refOf(edit)
+  w.onCdp = (method, params) => {
+    if (method === 'Runtime.evaluate' && params.expression.includes('const synced =')) label.innerText = 'Customer B'
+  }
+  await assert.rejects(click(original), /TARGET_CHANGED/)
+  assert.equal(presses(), 0, 'same ref, document and coordinates must not click the recycled row')
+  w.onCdp = null
+
+  const afterRecycle = await read()
+  assert.notEqual(refOf(edit), original)
+  assert.match(afterRecycle.text, new RegExp(`\\[${refOf(edit)}\\] button "Edit"`))
+  await assert.rejects(click(original), /no longer valid/)
+  assert.equal(presses(), 0)
+
+  const toggleRef = refOf(toggle), fieldRef = refOf(field)
+  toggle.checked = true
+  toggle.setAttribute('aria-expanded', 'true')
+  field.value = '123456789012'
+  field.setAttribute('aria-selected', 'true')
+  await click(toggleRef)
+  await click(fieldRef)
+  await read()
+  assert.equal(refOf(toggle), toggleRef)
+  assert.equal(refOf(field), fieldRef)
+  assert.equal(presses(), 2)
+})
+
+test('28. AX names are bounded, redacted, and used only for unnamed explicit snapshot rows', async (t) => {
+  const w = await createBridgeWorld(t)
+  const page = w.page
+  const named = page.makeEl('BUTTON', { 'aria-label': 'Named in DOM' })
+  const read = (args = {}) => w.run('browser_read', { what: 'snapshot', ...args })
+  const axCalls = () => w.calls.filter(call => call.method.startsWith('Accessibility.'))
+  page.doc.body.append(named)
+  assert.match((await read()).text, /Named in DOM/)
+  assert.equal(axCalls().length, 0)
+
+  const secret = page.makeEl('INPUT', { type: 'password' })
+  secret.value = 'AxLocalSecret'
+  rememberSecrets(1, 'https://app.example.org', ['AxRecentSecret'])
+  page.doc.body.append(secret)
+  for (let i = 0; i < 17; i++) page.doc.body.append(page.makeEl('BUTTON', { id: `icon-${i}` }))
+  let descriptions = 0
+  w.onCdp = (method, params) => {
+    if (method === 'Runtime.evaluate' && params.objectGroup) {
+      const el = vm.runInContext(params.expression, page.ctx)
+      return { result: el ? { objectId: el.id } : { value: null } }
+    }
+    if (method === 'DOM.describeNode') {
+      descriptions++
+      assert.match(params.objectId, /^icon-/)
+      return { node: { backendNodeId: Number(params.objectId.slice(5)) + 1 } }
+    }
+    if (method === 'Accessibility.getPartialAXTree') {
+      assert.equal(params.fetchRelatives, false)
+      if (params.backendNodeId === 2) throw new Error('AX unavailable for this node')
+      return { nodes: [{ backendDOMNodeId: params.backendNodeId, name: { value: `Icon ${params.backendNodeId} AxLocalSecret AxRecentSecret` } }] }
+    }
+  }
+  const view = await read()
+  assert.match(view.text, /button "Icon 1 •••• ••••"/)
+  assert.match(view.text, /button "Icon 3 •••• ••••"/)
+  assert.match(view.text, new RegExp(`\\[${page.doc.getElementById('icon-1').getAttribute('data-dsh-ref')}\\] button$`, 'm'))
+  assert.doesNotMatch(view.text, /AxLocalSecret|AxRecentSecret/)
+  assert.equal(axCalls().length, 15)
+  assert.equal(descriptions, 15)
+  assert.ok(axCalls().every(call => call.method === 'Accessibility.getPartialAXTree'))
+  assert.equal(w.calls.filter(call => call.method === 'Runtime.releaseObjectGroup').length, 1)
+  await w.request('snapshotScan', { tabId: 1, autoObserve: true, expectedOrigin: 'https://app.example.org' })
+  assert.equal(axCalls().length, 15, 'automatic observation must not query AX')
+})
+
+test('29. Large visible canvas gives a hint only on a sparse page', async (t) => {
+  const w = await createBridgeWorld(t)
+  const page = w.page
+  const canvas = page.makeEl('CANVAS', {}, '', { left: 100, top: 70, width: 1000, height: 650, right: 1100, bottom: 720 })
+  page.doc.body.append(canvas)
+  const read = () => w.run('browser_read', { what: 'snapshot' })
+  assert.match((await read()).text, /canvas covers.*browser_screenshot\(marks: true\)/i)
+  canvas.rect = { left: 1400, top: 70, width: 1000, height: 650, right: 2400, bottom: 720 }
+  assert.doesNotMatch((await read()).text, /canvas covers/i)
+  canvas.rect = { left: 100, top: 70, width: 1000, height: 650, right: 1100, bottom: 720 }
+  for (let i = 0; i < 6; i++) page.doc.body.append(page.makeEl('BUTTON', {}, `Control ${i}`))
+  assert.doesNotMatch((await read()).text, /canvas covers/i)
+})
+
+test('30. v2.1.2 review closures: dynamic timers/placeholders/id toggles stay clickable, link href & AX control errors enforced', async (t) => {
+  const w = await createBridgeWorld(t)
+  await setCursorPace('off', 'test')
+  const page = w.page
+  const search = page.makeEl('INPUT', { placeholder: 'Hot search 1' }, '', { left: 10, top: 10, width: 160, height: 30 })
+  const standalone = page.makeEl('BUTTON', { id: 'toggle-btn' }, 'Follow', { left: 10, top: 50, width: 100, height: 30 })
+  const row = page.makeEl('LI', {}, '', { left: 0, top: 96, width: 600, height: 36 })
+  const title = page.makeEl('SPAN', {}, 'Order #1001', { left: 10, top: 100, width: 100, height: 24 })
+  const clock = page.makeEl('SPAN', {}, '剩余 23:59:59', { left: 120, top: 100, width: 90, height: 24 })
+  const badge = page.makeEl('SPAN', {}, '3', { left: 220, top: 100, width: 20, height: 24 })
+  const live = page.makeEl('SPAN', { 'aria-live': 'polite' }, 'Streaming chunk 1', { left: 250, top: 100, width: 120, height: 24 })
+  const action = page.makeEl('BUTTON', {}, 'Open', { left: 390, top: 100, width: 70, height: 24 })
+  const orderLink = page.makeEl('A', { href: '/orders/1001' }, 'Order detail', { left: 470, top: 100, width: 90, height: 24 })
+  row.append(title, clock, badge, live, action, orderLink)
+  page.doc.body.append(search, standalone, row)
+
+  const read = () => w.run('browser_read', { what: 'snapshot' })
+  const refOf = el => Number(el.getAttribute('data-dsh-ref'))
+  const presses = () => w.calls.filter(call => call.params?.type === 'mousePressed').length
+  await read()
+
+  // Rotating placeholder must not cause TARGET_CHANGED
+  search.setAttribute('placeholder', 'Hot search 2')
+  await w.run('browser_click', { ref: refOf(search), observe: 'none' })
+  // Standalone #id button updating its own label keeps ref valid
+  const btnRef = refOf(standalone)
+  standalone.innerText = 'Following'
+  await w.run('browser_click', { ref: btnRef, observe: 'none' })
+  await read()
+  assert.equal(refOf(standalone), btnRef)
+  // Row countdown / unread badge / aria-live updates must not block clicks
+  const actionRef = refOf(action)
+  clock.innerText = '剩余 23:59:58'
+  badge.innerText = '4'
+  live.innerText = 'Streaming chunk 2'
+  await w.run('browser_click', { ref: actionRef, observe: 'none' })
+  assert.equal(presses(), 3)
+
+  // Changing link href with identical text must still trigger TARGET_CHANGED
+  const linkRef = refOf(orderLink)
+  orderLink.setAttribute('href', '/orders/1002')
+  await assert.rejects(w.run('browser_click', { ref: linkRef, observe: 'none' }), /TARGET_CHANGED/)
+  assert.equal(presses(), 3)
+  // Changing real row title (Order #1001 -> Order #1002) must still trigger TARGET_CHANGED
+  title.innerText = 'Order #1002'
+  await assert.rejects(w.run('browser_click', { ref: actionRef, observe: 'none' }), /TARGET_CHANGED/)
+  assert.equal(presses(), 3)
+
+  // addAxNames must propagate pause/release errors (without re-touching Chrome) and subframe nav errors (still releasing objectGroup)
+  const icon = page.makeEl('BUTTON', { id: 'ax-cancel-icon' })
+  page.doc.body.append(icon)
+  w.onCdp = (method, params) => {
+    if (method === 'Runtime.evaluate' && params.objectGroup) {
+      const el = vm.runInContext(params.expression, page.ctx)
+      return { result: el ? { objectId: el.id } : { value: null } }
+    }
+    if (method === 'DOM.describeNode') {
+      S.paused = true
+      return { node: { backendNodeId: 99 } }
+    }
+  }
+  await assert.rejects(w.request('snapshotScan', { tabId: 1 }), /放开|停止|页面已变化/)
+  S.paused = false
+
+  const releasesBefore = w.calls.filter(call => call.method === 'Runtime.releaseObjectGroup').length
+  w.onCdp = (method, params) => {
+    if (method === 'Runtime.evaluate' && params.objectGroup) {
+      const el = vm.runInContext(params.expression, page.ctx)
+      return { result: el ? { objectId: el.id } : { value: null } }
+    }
+    if (method === 'DOM.describeNode') {
+      S.frameGeneration.set(1, (S.frameGeneration.get(1) || 0) + 1)
+      return { node: { backendNodeId: 99 } }
+    }
+  }
+  await assert.rejects(w.request('snapshotScan', { tabId: 1 }), /页面已变化/)
+  assert.equal(w.calls.filter(call => call.method === 'Runtime.releaseObjectGroup').length, releasesBefore + 1, 'objectGroup must still be released when frame changes')
+  w.onCdp = null
+
+  // formatRedactedRow must preserve diff prefixes ([+] / [~] / [-]) on non-raw cross-origin rows
+  const { formatRedactedRow } = await import('../plugin/vendor/extension/sw/frames.js')
+  const red = formatRedactedRow({ ref: 50001, line: '[+] [50001] button "SecretToken"' }, s => s.replaceAll('SecretToken', '••••'), u => u, 'interactive', true)
+  assert.equal(red.line, '[+] [50001] button "••••"')
+})

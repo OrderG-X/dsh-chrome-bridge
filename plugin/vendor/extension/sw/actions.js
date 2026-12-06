@@ -85,6 +85,8 @@ function resolveRef(ref, docId) {
     if (!frame?.isConnected || frame.contentDocument !== view.document) throw new Error('REF_GONE ' + ref)
     view = frame.ownerDocument.defaultView
   }
+  if (!state.matches) throw new Error('REF_GONE ' + ref)
+  if (!state.matches(ref, el)) throw new Error('TARGET_CHANGED 目标内容已变化，请重新读取快照')
   return el
 }
 
@@ -124,16 +126,16 @@ function framePoint(frame, x, y) {
   }
 }
 
-async function refPoint(ctx, args, beforePress) {
+function refPointBody(args, beforePress) {
   const expr = elementJS(args)
-  return ctx.read(`${POINT_HELPER}
+  return `${POINT_HELPER}
     const el = ${expr};
     const frames = [];
     for (let view = el.ownerDocument.defaultView; view !== window; view = view.parent) frames.push(view.frameElement);
-    if (!${!!beforePress}) {
+    ${beforePress ? '' : `
       for (const frame of [...frames].reverse()) await __dsh_scroll_wait(frame);
       await __dsh_scroll_wait(el);
-    }
+    `}
     if (${expr} !== el) throw new Error('REF_GONE ' + ${JSON.stringify(args.ref)});
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) throw new Error('目标元素不可见');
@@ -144,14 +146,14 @@ async function refPoint(ctx, args, beforePress) {
       return !hit || !(hit === node || node.contains(hit));
     };
     if (covered(el, x, y)) {
-      if (!${!!beforePress}) {
+      ${beforePress ? '' : `
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         await new Promise(res => { requestAnimationFrame(() => requestAnimationFrame(res)); setTimeout(res, 120); });
         if (${expr} !== el) throw new Error('REF_GONE ' + ${JSON.stringify(args.ref)});
         const r2 = el.getBoundingClientRect();
         if (r2.width <= 0 || r2.height <= 0) throw new Error('目标元素不可见');
         x = r2.left + r2.width / 2; y = r2.top + r2.height / 2;
-      }
+      `}
       if (covered(el, x, y)) throw new Error('目标元素被遮挡');
     }
     for (const frame of frames) {
@@ -162,27 +164,27 @@ async function refPoint(ctx, args, beforePress) {
     const masked = (${isSensitiveField})(el, el.ownerDocument.defaultView.getComputedStyle(el), true);
     return { x: Math.round(x), y: Math.round(y), tag: el.tagName.toLowerCase(), documentId: window.__dshSnap.documentId,
       text: masked ? '••••' : (el.getAttribute('aria-label') || el.innerText || '').slice(0, 60) };
-  `)
+  `
 }
+
+const refPoint = (ctx, args) => ctx.read(refPointBody(args, false))
 
 async function clickRef(ctx, args) {
   const target = await refPoint(ctx, args)
-  const beforePress = async () => {
-    await ctx.verifyFrames()
-    if (ctx.verifyDoc) await ctx.verifyDoc()
-    const now = await refPoint(ctx, { ...args, expectedDocId: target.documentId }, true)
-    if (now.x !== target.x || now.y !== target.y) throw new Error('目标位置已变化')
-    await ctx.verifyFrames()
-    if (ctx.verifyDoc) await ctx.verifyDoc()
-  }
-  const hit = await clickPoint(ctx.id, target.x, target.y, { ...args, deadline: ctx.deadline, check: ctx.baseGuard, pressCheck: ctx.guard,
-    verifyFrames: ctx.verifyFrames, verifyFramesOnly: ctx.verifyFramesOnly, beforePress, docBinding: ctx.docBinding, expectedNavGen: ctx.expectedNavGen,
+  const pressTargetJs = `const now = (() => { ${refPointBody({ ...args, expectedDocId: target.documentId }, true)} })();
+    if (now.x !== ${target.x} || now.y !== ${target.y}) throw new Error('目标位置已变化');`
+  const hit = await clickPoint(ctx.id, target.x, target.y, { button: args.button, clickCount: args.clickCount, chooser: args.chooser,
+    deadline: ctx.deadline, check: ctx.baseGuard, pressCheck: ctx.guard,
+    verifyFrames: ctx.verifyFrames, verifyFramesOnly: ctx.verifyFramesOnly, pressTargetJs, docBinding: ctx.docBinding, expectedNavGen: ctx.expectedNavGen,
     releaseBinding: ctx.releaseBinding, releaseNavGen: ctx.releaseNavGen,
     cursor: args.noCursor ? null : { label: labels[S.UI_LANG].click + ' [' + args.ref + ']' } })
   return { ...hit, target }
 }
 
 async function clickFrameRef(ctx, args) {
+  if (args.expectedDocId !== undefined) await ctx.read(`
+    if (window.__dshSnap?.documentId !== ${JSON.stringify(args.expectedDocId)}) throw new Error('REF_GONE ' + ${JSON.stringify(args.ref)});
+  `)
   const target = await getOps().frameLocate({ tabId: ctx.id, ref: args.ref, timeoutMs: timeLeft(ctx.deadline) })
   if (!target || target.gone) throw new Error('REF_GONE ' + args.ref)
   const pressX = Math.round(target.x), pressY = Math.round(target.y)
@@ -201,8 +203,6 @@ async function clickFrameRef(ctx, args) {
       throw new Error('目标位置已变化')
     }
     verifiedFrameGen = startFrameGen
-    await ctx.verifyFrames()
-    if (ctx.verifyDoc) await ctx.verifyDoc()
     if ((S.frameGeneration.get(ctx.id) || 0) !== verifiedFrameGen) throw new Error('目标位置已变化')
   }
   const framePressCheck = () => {
@@ -216,8 +216,10 @@ async function clickFrameRef(ctx, args) {
     await ctx.verifyFramesOnly()
     framePressCheck()
   }
-  const hit = await clickPoint(ctx.id, pressX, pressY, { ...args, deadline: ctx.deadline, check: ctx.baseGuard, pressCheck: framePressCheck,
-    verifyFrames: ctx.verifyFrames, verifyFramesOnly: ctx.verifyFramesOnly, pressVerifyFramesOnly: frameVerifyFramesOnly, beforePress, docBinding: ctx.docBinding, expectedNavGen: ctx.expectedNavGen,
+  const hit = await clickPoint(ctx.id, pressX, pressY, { button: args.button, clickCount: args.clickCount, chooser: args.chooser,
+    deadline: ctx.deadline, check: ctx.baseGuard, pressCheck: framePressCheck,
+    verifyFrames: ctx.verifyFrames, verifyFramesOnly: ctx.verifyFramesOnly, pressVerifyFramesOnly: frameVerifyFramesOnly, beforePress,
+    verifyPressTarget: async () => { framePressCheck(); await beforePress() }, docBinding: ctx.docBinding, expectedNavGen: ctx.expectedNavGen,
     releaseBinding: ctx.releaseBinding, releaseNavGen: ctx.releaseNavGen,
     cursor: args.noCursor ? null : { label: labels[S.UI_LANG].click + ' [' + args.ref + ']' } })
   return { ...hit, target: { ...target, x: pressX, y: pressY } }
@@ -244,7 +246,7 @@ async function fillFields(ctx, args) {
     const result = await ctx.read(`
       ${docGuardJs}
       let el;
-      try { el = ${expr}; } catch (e) { if (String(e).includes('REF_GONE')) return { gone: true }; throw e; }
+      try { el = ${expr}; } catch (e) { if (String(e).includes('REF_GONE')) return { gone: true }; if (String(e).includes('TARGET_CHANGED')) return { changed: true }; throw e; }
       if (!el) return { missing: true };
       const isMasked = () => (${isSensitiveField})(el, el.ownerDocument.defaultView.getComputedStyle(el), true);
       const masked = isMasked();
@@ -257,8 +259,9 @@ async function fillFields(ctx, args) {
     if (!result?.ok) {
       const target = field.ref ?? field.selector ?? 'active'
       const reason = result?.gone ? 'REF_GONE ' + field.ref
+        : result?.changed ? 'TARGET_CHANGED'
         : result?.missing ? '找不到元素' : '字段未接受修改'
-      return { filledRefs, failedRef: target, status: result?.gone ? 'gone' : result?.missing ? 'missing' : result?.status, options: result?.options, reason }
+      return { filledRefs, failedRef: target, status: result?.gone ? 'gone' : result?.changed ? 'changed' : result?.missing ? 'missing' : result?.status, options: result?.options, reason }
     }
     if (result.status && typeof result.status === 'object') selected = result.status
     if (typeof field.value === 'string' && field.value && (result.masked || sensitiveValue(field.value))) ctx.secrets.add(field.value)
@@ -269,8 +272,8 @@ async function fillFields(ctx, args) {
     const hit = await clickRef(ctx, { ...args, ref: args.submitRef })
     return { ...hit, filledRefs, submitted: true, ...(selected && { selected }) }
   } catch (error) {
-    if (!error.message.includes('REF_GONE')) throw error
-    return { filledRefs, failedRef: args.submitRef, submitted: false, reason: 'REF_GONE ' + args.submitRef }
+    if (!error.message.includes('REF_GONE') && !error.message.includes('TARGET_CHANGED')) throw error
+    return { filledRefs, failedRef: args.submitRef, submitted: false, reason: error.message.includes('TARGET_CHANGED') ? 'TARGET_CHANGED' : 'REF_GONE ' + args.submitRef }
   }
 }
 

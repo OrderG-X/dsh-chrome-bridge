@@ -19,9 +19,10 @@ Lets DSH work in the Chrome you already use: real clicks and typing, a cursor yo
 **Description**
 
 ```
-DSH Bridge lets DSH (DeepSeek Harness), the AI agent running on your computer, work in the Chrome you already use — with your logins and your tabs. Sixteen native tools, one local extension.
+DSH Bridge lets DSH (DeepSeek Harness), the AI agent running on your computer, work in the Chrome you already use — with your logins and your tabs. Sixteen native tools, one local extension. Chrome’s yellow debugging bar is its normal signal that DSH is controlling a tab. Click Cancel to pause safely and resume from the extension panel when you’re ready.
 
 What it does:
+• Faster text-first workflows — DSH can click in a single local request, run several steps with browser_batch, and return only what changed by default. DeepSeek and other text-only models can read, act and verify on ordinary pages and forms without screenshots; canvas-heavy pages guide DSH to switch to marked screenshots or coordinates.
 • Real clicks and typing — clicks, typing, keys, scrolling, drag and drop and file pickers go through Chrome's own input system (the DevTools Protocol), so pages react just as they do to you.
 • Sees the page — screenshots of the visible area, the whole page or a single element (cross-site iframe content is in the picture too). Screenshots can label clickable elements with numbers (Set-of-Mark) so the agent can act on what it sees, and are scaled down automatically to keep them small.
 • Records what happened — one call saves a real animated .gif you can double-click to watch, plus a 3×3 keyframe sheet. Only if the agent explicitly asks for mp4 or webm does it use ffmpeg on your machine, and if ffmpeg is missing it saves the .gif instead.
@@ -37,11 +38,11 @@ What it does:
 • Your language — the panel follows Chrome's language: English, Chinese or Russian.
 
 What you need:
-• macOS, Windows or Linux, with Node.js 18 or newer.
+• macOS, Windows or Linux with Chrome 116 or newer. DSH includes Node.js. A standalone cb installation needs Node.js 18 or newer.
 • DSH with the dsh-chrome-bridge plugin: on DSH's Plugins page, click "Add plugin" and enter dsh-chrome-bridge. The plugin sets up a small local helper program that this extension talks to.
 Without that helper the extension does nothing, and its panel tells you what is missing.
 
-Privacy: the extension has no server and no analytics, makes no outside requests of its own and opens no network port. It reads a page only when DSH on your computer asks, and passes it to DSH over a local channel only your user account can use (a private Unix socket on macOS and Linux; on Windows a named pipe that needs a token kept in your own user folder). Recordings are encoded on your machine; the protected-site list you create lives only in Chrome's local storage on that machine; HAR exports are redacted inside the extension before the file is written. What DSH does next — including sending anything to the AI model provider you chose in DSH — is up to DSH and your settings. All of its code, including the on-page cursor, ships inside the package; it never loads remote code. Version 2.1.1 adds no new Chrome permissions, so an existing install updates without being disabled and needs no new approval.
+Privacy: the extension has no server and no analytics, makes no outside requests of its own and opens no network port. It reads a page only when DSH on your computer asks, and passes it to DSH over a local channel only your user account can use (a private Unix socket on macOS and Linux; on Windows a named pipe that needs a token kept in your own user folder). Recordings are encoded on your machine; the protected-site list you create lives only in Chrome's local storage on that machine; HAR exports are redacted inside the extension before the file is written. What DSH does next — including sending anything to the AI model provider you chose in DSH — is up to DSH and your settings. All of its code, including the on-page cursor, ships inside the package; it never loads remote code. Version 2.1.2 adds no new Chrome permissions, so an existing install updates without being disabled and needs no new approval.
 
 Privacy policy: https://github.com/OrderG-X/dsh-chrome-bridge/blob/main/PRIVACY.md
 Source code and issues: https://github.com/OrderG-X/dsh-chrome-bridge
@@ -86,9 +87,10 @@ https://github.com/OrderG-X/dsh-chrome-bridge/blob/main/PRIVACY.md
 **Description (zh_CN)**
 
 ```
-DSH Bridge 让你电脑上的 DSH（DeepSeek Harness）智能体直接操作你正在用的 Chrome——用你的登录状态、你的标签页。十六个原生工具，一个本地扩展。
+DSH Bridge 让你电脑上的 DSH（DeepSeek Harness）智能体直接操作你正在用的 Chrome——用你的登录状态、你的标签页。十六个原生工具，一个本地扩展。看到 Chrome 的调试黄条是正常的，它提醒你 DSH 正在控制标签页。点「取消」即可安全暂停，需要时再从扩展面板恢复。
 
 能做什么：
+• 极速纯文字操作——一次本地请求完成点击，browser_batch 一次跑多步，默认只回看页面变化，节省 Token。DeepSeek 等纯文本模型也能在常规网页和表单上完成读取、操作和核验，无需截图；大面积画布页则会自动提示改用标注截图或坐标。
 • 真点击、真输入——点击、打字、按键、滚动、拖拽、选文件，都走 Chrome 自己的输入通道（开发者工具协议），网页的反应和你亲手操作一样。
 • 看得见页面——能截可见区域、整页或单个元素（跨站 iframe 里的内容也照样在画面里）；截图可以给可点元素标上编号（Set-of-Mark），还会自动等比缩小省体积。
 • 录下来——一次调用直接保存双击就能看的 GIF 动图，另附 3×3 关键帧拼图。只有明确要 mp4 / webm 时才用你本机的 ffmpeg，没装就保底存 GIF。
@@ -104,11 +106,11 @@ DSH Bridge 让你电脑上的 DSH（DeepSeek Harness）智能体直接操作你�
 • 跟着你的语言——面板跟随 Chrome 的语言：中文、英文、俄文。
 
 需要什么：
-• macOS、Windows 或 Linux，装有 Node.js 18 或更新版本。
+• macOS、Windows 或 Linux，使用 Chrome 116 或更新版本。DSH 已内置 Node.js，只有独立运行 cb 命令行时才需要 Node.js 18 或更新版本。
 • DSH 装上 dsh-chrome-bridge 插件：在 DSH「插件」页点「添加插件」，填 dsh-chrome-bridge。插件会装好一个本机程序，扩展就是和它对话。
 没有这个本机程序时，扩展什么也不做，面板会告诉你差哪一步。
 
-隐私：扩展没有服务器、没有统计，自己不发任何外部请求，也不开网络端口。只有你电脑上的 DSH 要求时，它才读取页面，并通过只有你这个系统用户能用的本地通道交给 DSH（macOS、Linux 上是私有的 Unix socket；Windows 上是要凭你用户目录里的令牌才能用的命名管道）。录屏在你本机编码；你建立的受保护网站清单只存在这台机器的 Chrome 本地存储里；HAR 在扩展内脱敏后才写文件。DSH 之后怎么用这些内容——包括发给你在 DSH 里选的模型服务商——由 DSH 和你的设置决定。扩展的全部代码（包括页内光标）都随包内置，不加载任何远程代码。2.1.1 没有新增任何 Chrome 权限，老用户自动更新，不会被停用，也不用重新授权。
+隐私：扩展没有服务器、没有统计，自己不发任何外部请求，也不开网络端口。只有你电脑上的 DSH 要求时，它才读取页面，并通过只有你这个系统用户能用的本地通道交给 DSH（macOS、Linux 上是私有的 Unix socket；Windows 上是要凭你用户目录里的令牌才能用的命名管道）。录屏在你本机编码；你建立的受保护网站清单只存在这台机器的 Chrome 本地存储里；HAR 在扩展内脱敏后才写文件。DSH 之后怎么用这些内容——包括发给你在 DSH 里选的模型服务商——由 DSH 和你的设置决定。扩展的全部代码（包括页内光标）都随包内置，不加载任何远程代码。2.1.2 没有新增任何 Chrome 权限，老用户自动更新，不会被停用，也不用重新授权。
 
 完整隐私政策：https://github.com/OrderG-X/dsh-chrome-bridge/blob/main/PRIVACY.md
 源码和问题反馈：https://github.com/OrderG-X/dsh-chrome-bridge
@@ -121,9 +123,10 @@ DSH Bridge 让你电脑上的 DSH（DeepSeek Harness）智能体直接操作你�
 **Description (ru)**
 
 ```
-DSH Bridge позволяет DSH (DeepSeek Harness) — ИИ-агенту, который работает на вашем компьютере, — действовать в вашем обычном Chrome: с вашими входами в аккаунты и вашими вкладками. Шестнадцать встроенных инструментов в одном локальном расширении.
+DSH Bridge позволяет DSH (DeepSeek Harness) — ИИ-агенту, который работает на вашем компьютере, — действовать в вашем обычном Chrome: с вашими входами в аккаунты и вашими вкладками. Шестнадцать встроенных инструментов в одном локальном расширении. Жёлтая полоса отладки — обычное уведомление Chrome об управлении вкладкой. Нажмите «Отмена», чтобы безопасно приостановить DSH. Возобновить управление можно в панели расширения.
 
 Что умеет:
+• Быстрая работа через текст — один локальный запрос на клик, несколько шагов за вызов browser_batch и только изменения страницы по умолчанию. DeepSeek и другие текстовые модели могут читать обычные страницы и формы, выполнять действия и проверять результат без снимков экрана; на страницах с большим canvas расширение подскажет перейти на снимок с номерами или координаты.
 • Настоящие клики и ввод — клики, набор текста, клавиши, прокрутка, перетаскивание и выбор файлов идут через собственный механизм ввода Chrome (DevTools Protocol), поэтому страница реагирует так же, как на ваши действия.
 • Видит страницу — снимки видимой области, всей страницы или отдельного элемента (содержимое межсайтовых iframe тоже попадает в кадр); на снимке можно пронумеровать кликабельные элементы (Set-of-Mark), а размер автоматически уменьшается.
 • Записывает происходящее — один вызов сохраняет настоящий анимированный GIF, который открывается двойным щелчком, плюс сетку ключевых кадров 3×3. Только если явно запрошены mp4 или webm, используется ffmpeg на вашей машине; без него сохраняется GIF.
@@ -139,11 +142,11 @@ DSH Bridge позволяет DSH (DeepSeek Harness) — ИИ-агенту, ко
 • На вашем языке — панель следует языку Chrome: русский, английский или китайский.
 
 Что нужно:
-• macOS, Windows или Linux с Node.js 18 или новее.
+• macOS, Windows или Linux с Chrome 116 или новее. Node.js входит в DSH. Для отдельного запуска cb нужен Node.js 18 или новее.
 • DSH с плагином dsh-chrome-bridge: на странице «Плагины» (Plugins) в DSH нажмите «Добавить плагин» (Add plugin) и введите dsh-chrome-bridge. Плагин установит небольшую локальную программу, с которой и общается это расширение.
 Без этой программы расширение ничего не делает, а панель подскажет, чего не хватает.
 
-Конфиденциальность: у расширения нет сервера и аналитики, оно само не делает внешних запросов и не открывает сетевых портов. Страницу оно читает только по запросу DSH на вашем компьютере и передаёт её DSH по локальному каналу, доступному только вашей учётной записи (закрытый Unix-сокет в macOS и Linux; в Windows — именованный канал, для доступа к которому нужен токен из вашей папки пользователя). Запись кодируется на вашей машине; список защищённых сайтов хранится только в локальном хранилище Chrome на этой машине; HAR очищается внутри расширения до записи файла. Что DSH делает дальше — в том числе отправляет ли что-то выбранному в DSH поставщику ИИ-модели, — зависит от DSH и ваших настроек. Весь код расширения, включая курсор на странице, входит в пакет: удалённый код не загружается. Версия 2.1.1 не запрашивает новых разрешений Chrome, поэтому обновление проходит без отключения расширения и без нового подтверждения.
+Конфиденциальность: у расширения нет сервера и аналитики, оно само не делает внешних запросов и не открывает сетевых портов. Страницу оно читает только по запросу DSH на вашем компьютере и передаёт её DSH по локальному каналу, доступному только вашей учётной записи (закрытый Unix-сокет в macOS и Linux; в Windows — именованный канал, для доступа к которому нужен токен из вашей папки пользователя). Запись кодируется на вашей машине; список защищённых сайтов хранится только в локальном хранилище Chrome на этой машине; HAR очищается внутри расширения до записи файла. Что DSH делает дальше — в том числе отправляет ли что-то выбранному в DSH поставщику ИИ-модели, — зависит от DSH и ваших настроек. Весь код расширения, включая курсор на странице, входит в пакет: удалённый код не загружается. Версия 2.1.2 не запрашивает новых разрешений Chrome, поэтому обновление проходит без отключения расширения и без нового подтверждения.
 
 Политика конфиденциальности: https://github.com/OrderG-X/dsh-chrome-bridge/blob/main/PRIVACY.md
 Исходный код и вопросы: https://github.com/OrderG-X/dsh-chrome-bridge
@@ -192,7 +195,7 @@ Stores the extension's own small local settings (for example whether the on-page
 The agent works on whatever page the user points it at, and the on-page cursor overlay must be able to draw on any page. The extension reads a page only while the user's own local agent is operating on it.
 ```
 
-No other permissions are requested or needed. **Version 2.1.1 adds no permission and no host permission** — the list above is unchanged from 1.x, so existing installs update without a "disabled" prompt or a new approval. The Alt+Shift+X emergency stop is a `commands` entry in the manifest: it shows no permission prompt and adds no warning, and the user can rebind or disable it at `chrome://extensions/shortcuts`.
+No other permissions are requested or needed. **Version 2.1.2 adds no permission and no host permission** — the list above is unchanged from 1.x, so existing installs update without a "disabled" prompt or a new approval. The Alt+Shift+X emergency stop is a `commands` entry in the manifest: it shows no permission prompt and adds no warning, and the user can rebind or disable it at `chrome://extensions/shortcuts`.
 
 **Remote code** — answer **No**.
 
@@ -206,11 +209,11 @@ On a web page it only does what the user's own local DSH agent asks for at that 
 
 ## Test instructions tab (for the reviewer)
 
-The dashboard box ("其他说明") takes **500 characters max**. The block below is 496 characters.
+The dashboard box ("其他说明") takes **500 characters max**. The block below is 486 characters.
 
 ```
 No local helper → panel says "not connected" (expected).
-Needs Node.js 18+ (macOS, Linux or Windows):
+Standalone cb check (Node.js 18+):
 git clone https://github.com/OrderG-X/dsh-chrome-bridge
 cd dsh-chrome-bridge
 node -e "import('./plugin/setup.js').then(m=>m.ensureInstalled())"

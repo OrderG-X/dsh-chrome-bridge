@@ -8,7 +8,7 @@
   <a href="https://chromewebstore.google.com/detail/bippcbbbipppmhjkjomgdnjbooecbimo"><img src="https://img.shields.io/chrome-web-store/v/bippcbbbipppmhjkjomgdnjbooecbimo?label=Chrome%20Web%20Store&logo=googlechrome&logoColor=white&color=4285F4" alt="Chrome Web Store" /></a>
   <img src="https://img.shields.io/badge/chrome-%E2%89%A5%20116-4285F4?logo=googlechrome&logoColor=white" alt="Chrome >= 116" />
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-000000" alt="macOS | Windows | Linux" />
-  <img src="https://img.shields.io/badge/node-%E2%89%A5%2018-43853d?logo=node.js&logoColor=white" alt="Node >= 18" />
+  <img src="https://img.shields.io/badge/standalone%20CLI-Node.js%2018%2B-43853d?logo=node.js&logoColor=white" alt="独立命令行使用 Node.js 18+" />
   <img src="https://img.shields.io/badge/CDP-chrome.debugger-4D6BFE" alt="chrome.debugger" />
 </p>
 
@@ -22,19 +22,30 @@
 
 ---
 
-**让 DSH 的 agent 在你正在用的 Chrome 里动手**——带你的登录态、你的标签页、你的会话。装一次，永远不用再点 Connect。
+**让 DSH 极速操作你正在用的 Chrome，纯文本模型也能用。** 沿用你的标签页和登录状态，完成点击、填表和结果核验。
 
 > **一句话**：DeepSeek Harness（DSH）插件，让模型直接操作你平时用的 Chrome：打开网页、点击、打字、填表、读网页、截图、多标签页，用的是你已有的登录状态。
 >
 > **什么时候用**：「帮我在网页上填个表」「打开这个后台看一下」「给这个网站截个图」，凡是要在浏览器里动手的事。
 >
-> **安装**：DSH「插件」页 →「添加插件」，填 `dsh-chrome-bridge`（npm 包，连不上 npm 会自动换国内镜像），重启 DSH，再从 [Chrome 应用商店](https://chromewebstore.google.com/detail/bippcbbbipppmhjkjomgdnjbooecbimo) 装 DSH Bridge 扩展。需要 macOS / Windows / Linux、Chrome 116+、Node.js 18+。
+> **安装**：在 macOS、Windows 或 Linux 上使用 Chrome 116+。打开 DSH「插件」页，添加 `dsh-chrome-bridge`，重启 DSH，再从 [Chrome 应用商店](https://chromewebstore.google.com/detail/bippcbbbipppmhjkjomgdnjbooecbimo) 安装 DSH Bridge。DSH 已内置 Node.js。只有独立运行 `cb` 命令行时才需要 Node.js 18+。
+>
+> **看到 Chrome 调试黄条是正常的。** 这是 Chrome 在提醒你 DSH 正在控制标签页。点「取消」即可安全暂停，需要时再从扩展面板恢复。
+>
+> **同一套可见光标。** 网页交给 Chrome Bridge，Mac 原生 App 交给 [Mac Computer Use](https://github.com/OrderG-X/dsh-mac-computer-use)。
 
 ![页内光标在真实页面上操作](assets/cursor-demo.gif)
 
 <sub>每次点击都会有个小光标飞到目标上，并标出它在干什么。它渲染在**页面里**，所以**会进截图**——人和模型看到的是同一画面。</sub>
 
-## 🆕 2.0.0 新增了什么
+## 🆕 v2.1 极速操作，纯文本模型也能完成网页任务
+
+- **单跳极速点击**：一次本地请求就能在扩展内定位编号、完成点击并返回结果。
+- **一次调用跑多步**：`browser_batch` 按顺序点击、填表和等待，完成后统一回看页面。
+- **默认只回看变化**：`observe="diff"` 只返回有变化的内容，省下重复阅读页面的 Token。
+- **零截图完成常见流程**：DeepSeek 等纯文本模型可通过编号快照读取、操作并核验网页，完成常规填表、搜索和后台操作。
+
+### v2.0 的功能也都在
 
 - **`browser_record`** —— 第 15 个工具。一次调用把标签页录成双击就能看的 GIF 动图（纯 JS 编码器、零依赖，另附 3×3 关键帧拼图）。只有在明确要 `format=mp4|webm` 时才调用本机 `ffmpeg`，没装就自动保底 `.gif`。
 - **编号截图** —— `marks: true` 给画面里的可点元素画上 Set-of-Mark 编号（后台 `OffscreenCanvas` 绘制，不碰页面 DOM）并附编号图例；`maxWidth`（默认 1280，`0` 关闭）自动等比缩小省 token。
@@ -84,7 +95,7 @@ DSH 的 agent（harness 自带，本仓库不提供）
 
 **宿主就在插件包里。** 装插件时它会把原生宿主和 MV3 扩展复制到固定位置、并替你写好 native messaging 注册 —— 不用 `git clone`、不用跑 `install.sh`、不用 `python3`。
 
-要求：**macOS / Windows / Linux**、**Chrome 116+**、**Node.js 18+**。
+在 **macOS、Windows 或 Linux** 上使用 **Chrome 116+**。DSH 插件使用 DSH 内置的 Node.js。独立运行 `cb` 命令行才需要另外安装 **Node.js 18+**。
 
 **1.** 侧栏 → **插件** → **添加插件** → 填这个包名 → 安装 → 启用 → **重启 DSH**：
 

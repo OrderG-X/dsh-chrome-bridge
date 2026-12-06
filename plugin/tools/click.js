@@ -41,7 +41,7 @@ export function buildClick({ resolveTab, TAB, REF }) {
       if (modernAct) {
         const actKind = isFrameRef(ref) ? 'clickFrameRef' : kind
         const r = await performAct(tabId, {
-          kind: actKind, ref: ref == null ? undefined : Number(ref), expectedDocId: ref == null || isFrameRef(ref) ? undefined : expectedDocId(tabId),
+          kind: actKind, ref: ref == null ? undefined : Number(ref), expectedDocId: ref == null ? undefined : expectedDocId(tabId),
           selector, text, exact: kind === 'clickText' ? false : undefined, x, y, clickCount: count, button, chooser: true, expect,
         })
         if (kind === 'click') return done(t('res.click.atCoords', { x: r.x, y: r.y }), r)
