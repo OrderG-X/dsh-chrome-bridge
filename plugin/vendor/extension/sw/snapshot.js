@@ -1,7 +1,9 @@
 import { evaluate, send } from './cdp.js'
+import { closedShadowRows } from './closed-shadow.js'
 import { getOps } from './ops.js'
 import { formatRedactedRow, isSensitiveField, redactUrlWith, scanPage } from './frames.js'
-import { getRecentSecrets, isOpaqueOrigin, makeSecretRedactor, originOf, pageAccess } from './page-access.js'
+import { clearRecentSecrets, getRecentSecrets, hashUrl, isOpaqueOrigin, makeSecretRedactor, originOf, pageAccess } from './page-access.js'
+import { clearClosedSecretsUnverified, consumeActionSecrets, getActionSecrets, hasUnverifiedClosedSecrets } from './recent-secrets.js'
 import { S } from './state.js'
 import { areAllFramesAllowed, hasProtectedSites } from './confirm.js'
 import { RELEASED_MSG } from './cursor.js'
@@ -101,6 +103,12 @@ function installScanner(scan, rowKeys, diffRows, sliceRows, maskField) {
 export async function snapshotScan({ tabId, timeoutMs = 15000, controlEpoch, ...args }) {
   const id = Number(tabId), deadline = Date.now() + timeoutMs
   const auto = args.autoObserve === true
+  const closed = !auto && args.source === 'ax'
+  const refOwner = args.refOwner
+  delete args.refOwner
+  // Keep the owner in the worker. Only the opaque namespace is needed by page-world pagination.
+  if (closed) args.snapshotNamespace = (args.snapshotNamespace || '') + ':closed-shadow'
+
   const startEpoch = Number.isInteger(controlEpoch) ? controlEpoch : (S.controlEpoch.get(id) || 0)
   const startReleaseAll = S.releaseAllEpoch
   const skip = info => ({ skipped: true, reason: info.reason, url: info.url || '', title: info.title || '' })
@@ -116,22 +124,60 @@ export async function snapshotScan({ tabId, timeoutMs = 15000, controlEpoch, ...
   if (auto && released()) return skip({ reason: 'detached' })
   const origin = originOf(page.url)
   const opaque = isOpaqueOrigin(origin)
+  const unverified = () => ({
+    url: origin, title: '', lines: [], count: 0, diffMode: 'full',
+    closedShadowStatus: 'unavailable', ...(!auto && { rows: [] }),
+  })
+  if (!closed && hasUnverifiedClosedSecrets(id, origin)) {
+    guard()
+    return unverified()
+  }
   const recent = getRecentSecrets(id, origin)
+  const tokenRules = getActionSecrets(args.secretTokens, refOwner, id, origin)
+  if (args.secretTokens?.length && tokenRules === null) {
+    consumeActionSecrets(args.secretTokens, refOwner, id)
+    guard()
+    return auto ? skip({ reason: 'unverified' }) : unverified()
+  }
+  const defer = closed || recent.some(rule => rule.minimum === 1) || tokenRules.length > 0
   // Never pass cached secrets into any page world; request untrimmed raw fields and redact in SW.
-  const scanArgs = recent.length ? { ...args, swRedact: true } : args
+  const scanArgs = recent.length || defer ? { ...args, swRedact: true } : args
   const check = opaque ? `location.href === ${JSON.stringify(page.url)}` : `location.origin === ${JSON.stringify(origin)}`
   const read = `window.__dshScan.read(${JSON.stringify(scanArgs)})`
   const miss = 'DSH_SCANNER_MISSING'
   let result
   try {
-    result = await evaluate(id, `${check} && (window.__dshScan?.version === 5 ? ${read} : '${miss}')`, false, timeLeft(deadline), guard)
-    if (result === miss) {
+    if (defer) {
+      // Combine the two sets before formatting, so a shorter DOM secret cannot
+      // mask only part of a closed secret. Raw rows stay out of both caches.
+      result = await evaluate(id, `${check} && (${scanPage})(${JSON.stringify(args.selector ?? null)},
+        ${JSON.stringify(args.scope ?? 'all')}, ${JSON.stringify(args.query ?? '')}, null,
+        { mode: ${JSON.stringify(args.mode ?? 'interactive')}, maskField: ${isSensitiveField}, swRedact: true, axNames: true, deferRedaction: true })`, false, timeLeft(deadline), guard)
+      if (result?.documentId) {
+        result.paths = result.rows.filter(row => row.crossPath).map(row => row.crossPath)
+        result.snapshotId = JSON.stringify([id, result.documentId,
+          hashUrl(JSON.stringify([result.url, args.snapshotNamespace, args.selector, args.scope, args.query, args.mode, auto]))])
+      }
+    } else {
+      result = await evaluate(id, `${check} && (window.__dshScan?.version === 5 ? ${read} : '${miss}')`, false, timeLeft(deadline), guard)
+    }
+    if (!defer && result === miss) {
       result = await evaluate(id, `${check} && ((${installScanner})(${scanPage}, ${rowKeys}, ${diffRows}, ${sliceRows}, ${isSensitiveField}), ${read})`, false, timeLeft(deadline), guard)
     }
-    if (!auto && (result?.paths?.length || S.frameSnapshots.has(result?.snapshotId)) && getOps().frameSnapshot) {
-      result = await withFrames(id, scanArgs, result, check, deadline, guard)
+    const extraFrames = !auto && (result?.paths?.length || S.frameSnapshots.has(result?.snapshotId)) && getOps().frameSnapshot
+    if (result?.snapshotId && (extraFrames || defer)) {
+      const scanClosed = closed ? async () => {
+        if (opaque || isOpaqueOrigin(result.selfOrigin)) return { rows: [], status: 'unavailable' }
+        // A selector or frame scan can take time. Re-check access before issuing any shadow CDP command.
+        const current = await pageAccess(id, { expectedOrigin: origin })
+        if (current.reason || !current.committedSameOrigin || current.committedUrl !== page.committedUrl)
+          throw new Error(current.reason === 'protected' ? 'USER_DENIED_SENSITIVE' : '页面已变化')
+        return closedShadowRows(id, { ...args, refOwner }, result, current, deadline, guard)
+      } : undefined
+      result = await withFrames(id, scanArgs, result, check, deadline, guard, scanClosed, refOwner, defer, tokenRules)
     }
   } catch (error) {
+    if (args.secretTokens?.length) consumeActionSecrets(args.secretTokens, refOwner, id)
     if (auto && released()) return skip({ reason: 'detached' })
     throw error
   }
@@ -152,14 +198,18 @@ export async function snapshotScan({ tabId, timeoutMs = 15000, controlEpoch, ...
   }
   const selfOrigin = typeof result?.selfOrigin === 'string' ? result.selfOrigin : ''
   const sandboxedOpaque = result && typeof result === 'object' && 'selfOrigin' in result && isOpaqueOrigin(selfOrigin)
-  if (sandboxedOpaque) S.recentSecrets.delete(id)
+  if (sandboxedOpaque) {
+    clearRecentSecrets(id)
+    clearClosedSecretsUnverified(id)
+  }
   const postRecent = sandboxedOpaque ? [] : [...new Set([...recent, ...getRecentSecrets(id, origin)])]
   if (result && typeof result === 'object') {
-    if (!auto && !sandboxedOpaque && !opaque) {
+    if (!auto && !defer && !sandboxedOpaque && !opaque) {
       await addAxNames(id, result, args, check, deadline, guard, postRecent)
       guard()
     } else for (const row of result.rows || []) delete row.axCandidate
-    if (postRecent.length) {
+    if (!closed && hasUnverifiedClosedSecrets(id, origin, result.documentId)) return unverified()
+    if (postRecent.length && !defer) {
       const redactText = makeSecretRedactor(postRecent, 4)
       const redactMeta = makeSecretRedactor(postRecent, 6)
       const redactUrl = (u) => redactUrlWith(u, redactText, page.url)
@@ -185,11 +235,12 @@ export async function snapshotScan({ tabId, timeoutMs = 15000, controlEpoch, ...
     delete result.selfOrigin
     if (auto) delete result.rows
   }
+  if (args.secretTokens?.length) consumeActionSecrets(args.secretTokens, refOwner, id)
   return result
 }
 
 // Work only on unnamed refs in the returned page. The DOM cache and automatic observations stay local.
-async function addAxNames(id, result, args, originCheck, deadline, guard, recent) {
+async function addAxNames(id, result, args, originCheck, deadline, guard, recent, shadowRedact) {
   const candidates = (result.rows || []).filter(row => row.axCandidate).slice(0, 15)
   for (const row of result.rows || []) delete row.axCandidate
   if (!candidates.length) return
@@ -199,7 +250,8 @@ async function addAxNames(id, result, args, originCheck, deadline, guard, recent
   const check = () => {
     guard()
     if (!S.attached.has(id) || S.attachSeq.get(id) !== attached || S.mainNavGeneration.get(id) !== nav ||
-        S.frameGeneration.get(id) !== frame || S.protectedListEpoch !== list) throw new Error('页面已变化')
+        hasProtectedSites() && S.frameGeneration.get(id) !== frame ||
+        S.protectedListEpoch !== list) throw new Error('页面已变化')
   }
   const isControlError = (err) => err && (err.message === RELEASED_MSG || err.message === '页面已变化' || err.message === 'USER_DENIED_SENSITIVE')
   const releaseCheck = () => {
@@ -210,9 +262,9 @@ async function addAxNames(id, result, args, originCheck, deadline, guard, recent
   let usedGroup = false
   try {
     // Redact both current sensitive fields and recent secrets in the worker before truncating the AX name.
-    const secrets = await evaluate(id, `${docCheck} ? (${scanPage})(null, 'axSecrets', '', null, { maskField: ${isSensitiveField} }) : null`, false, timeLeft(budget), check)
+    const secrets = shadowRedact ? [] : await evaluate(id, `${docCheck} ? (${scanPage})(null, 'axSecrets', '', null, { maskField: ${isSensitiveField} }) : null`, false, timeLeft(budget), check)
     if (!Array.isArray(secrets)) return
-    const redactText = makeSecretRedactor([...secrets, ...recent], 4)
+    const redactText = shadowRedact || makeSecretRedactor([...secrets, ...recent], 4)
     const found = []
     for (const row of candidates) {
       check()
@@ -258,25 +310,36 @@ async function addAxNames(id, result, args, originCheck, deadline, guard, recent
 
 // Keep cross-origin content exclusively in the worker. Only the main document's rows
 // are cached in its page world. Unresolved crossPath markers keep the legacy merge contract.
-async function withFrames(id, args, main, check, deadline, guard) {
-  const key = main.snapshotId
+async function withFrames(id, args, main, check, deadline, guard, scanClosed, refOwner, defer, tokenRules = []) {
+  const key = scanClosed ? JSON.stringify([main.snapshotId, refOwner]) : main.snapshotId
   let state = S.frameSnapshots.get(key)
   const cursor = Math.max(0, Math.trunc(args.cursor) || 0)
   if (!state || !cursor) {
-    let mainRows = state?.mainRows
-    if (!mainRows || state.mainRevision !== main.revision) {
+    let mainRows = defer ? main.rows : state?.mainRows
+    if (!defer && (!mainRows || state.mainRevision !== main.revision)) {
       mainRows = []
       let offset = 0
       do {
         const pageArgs = { ...args, diff: false, limit: 2000, maxChars: 65536, cursor: offset }
         const data = await evaluate(id, `${check} && window.__dshScan?.read(${JSON.stringify(pageArgs)}, true)`, false, timeLeft(deadline), guard)
-        if (data?.snapshotId !== key || data.revision !== main.revision) throw new Error('快照已变化，请重试')
+        if (data?.snapshotId !== main.snapshotId || data.revision !== main.revision) throw new Error('快照已变化，请重试')
         mainRows.push(...data.rows)
         offset = data.more ? data.nextCursor : 0
       } while (offset)
     }
-    const groups = main.paths.length ? (await getOps().frameSnapshot({ tabId: id, mode: args.mode, scope: args.scope, query: args.query,
-      paths: main.paths, timeoutMs: timeLeft(deadline) })).groups : []
+    const shadow = await scanClosed?.()
+    const incomplete = scanClosed && !shadow?.complete
+    if (incomplete) {
+      mainRows = []
+      state = undefined
+    }
+    const combined = defer && [...(shadow?.secrets || []), ...(main.transientSecrets || []), ...getRecentSecrets(id, main.selfOrigin), ...tokenRules]
+    const redact = combined && makeSecretRedactor(combined, 1)
+    if (defer && !args.autoObserve && !incomplete && !isOpaqueOrigin(main.selfOrigin)) {
+      await addAxNames(id, main, args, check, deadline, guard, [], redact)
+    }
+    const groups = !args.autoObserve && !incomplete && main.paths?.length && getOps().frameSnapshot ? (await getOps().frameSnapshot({ tabId: id, mode: args.mode, scope: args.scope, query: args.query,
+      paths: main.paths, timeoutMs: timeLeft(deadline) }, { extraSecrets: combined || undefined })).groups : []
     const paths = new Map()
     let count = main.count, outside = main.outside, capped = main.capped
     for (const group of groups) {
@@ -287,15 +350,41 @@ async function withFrames(id, args, main, check, deadline, guard) {
       outside += group.outside
       capped ||= group.capped
     }
-    const rows = mainRows.flatMap(row => paths.get(row.crossPath?.join('.')) || [row])
-    const changed = !state || state.mainRevision !== main.revision || state.count !== count ||
+    let redactRow = row => row
+    if (defer) {
+      const redactUrl = url => redactUrlWith(url, redact, main.url)
+      redactRow = row => formatRedactedRow(row, redact, redactUrl, args.mode, combined.length > 0)
+      if (state && combined.length) {
+        // Treat any newly discovered value as sensitive in removed rows too.
+        state.rows = state.rows.map(redactRow)
+        if (state.previous) state.previous.rows = state.previous.rows.map(redactRow)
+      }
+      main = { ...main,
+        title: incomplete ? '' : main.rawTitle?.tooLong ? '••••' : redact(main.rawTitle ?? main.title),
+        url: incomplete || main.rawUrl?.tooLong ? originOf(main.url) : redactUrl(main.rawUrl ?? main.url),
+      }
+      delete main.rawTitle
+      delete main.rawUrl
+    }
+    let rows = mainRows.flatMap(row => paths.get(row.crossPath?.join('.')) || [redactRow(row)])
+    rows.push(...(shadow?.rows || []))
+    count = (incomplete ? 0 : count) + (shadow?.rows.length || 0)
+    if (defer && args.query) {
+      rows = rows.filter(row => row.line?.toLowerCase().includes(args.query))
+      count = rows.filter(row => row.ref != null).length
+    }
+    const changed = !state || state.closedShadowStatus !== shadow?.status || state.mainRevision !== main.revision ||
+      defer && (state.title !== main.title || state.url !== main.url) || state.count !== count ||
       state.outside !== outside || state.capped !== capped || state.rows.length !== rows.length ||
       rows.some((r, i) => r.ref !== state.rows[i].ref || r.line !== state.rows[i].line || String(r.framePath) !== String(state.rows[i].framePath))
     if (changed) {
       // A worker restart or eviction creates a new baseline, so an old revision can never match.
-      state = { tabId: id, snapshotId: state?.snapshotId || crypto.randomUUID(), rows, mainRows, mainRevision: main.revision, count, outside, capped,
+      state = { tabId: id, snapshotId: state?.snapshotId || crypto.randomUUID(), rows,
+        ...(!defer && { mainRows }), mainRevision: main.revision, count, outside, capped,
+        ...(defer && { title: main.title, url: main.url }),
         revision: (state?.revision || 0) + 1, previous: state && { revision: state.revision, rows: state.rows } }
     }
+    state.closedShadowStatus = shadow?.status
     S.frameSnapshots.delete(key)
     S.frameSnapshots.set(key, state)
     if (S.frameSnapshots.size > 4) S.frameSnapshots.delete(S.frameSnapshots.keys().next().value)
@@ -310,7 +399,9 @@ async function withFrames(id, args, main, check, deadline, guard) {
     }
   }
   const { page, nextCursor, more } = sliceRows(state.page, args, cursor)
-  return { ...main, rows: page, lines: page.map(r => r.line).filter(Boolean), count: state.count,
+  const { rawTitle, rawUrl, transientSecrets, ...metadata } = main
+  return { ...metadata, ...(defer ? { title: state.title, url: state.url } : { rawTitle, rawUrl }),
+    rows: page, lines: page.map(r => r.line).filter(Boolean), count: state.count,
     outside: state.outside, capped: state.capped, snapshotId: state.snapshotId, revision: state.revision, diffMode: state.mode,
-    unchanged: state.mode === 'unchanged', more, nextCursor, totalRows: state.page.length }
+    unchanged: state.mode === 'unchanged', more, nextCursor, totalRows: state.page.length, closedShadowStatus: state.closedShadowStatus }
 }

@@ -38,6 +38,12 @@
 
 <sub>Every click flies a cursor to the target and labels what it is doing. It renders *inside the page*, so it lands in screenshots too — you and the model look at the same picture.</sub>
 
+## v2.2.0
+
+- Use `browser_read what=snapshot source=ax` to find controls in closed shadow roots in the main document. The returned refs support clicking, focusing, hovering, and typing. The default `source=dom` keeps the existing fast path.
+- Actions on cross-site iframe refs show a small diff from the target frame or tell you when its document could not be verified.
+- On macOS, the optional `dsh-mac-computer-use` companion is suggested for native file pickers and download prompts. Chrome permissions are unchanged.
+
 ## 🆕 v2.1 — Faster Chrome control with text-only models
 
 - **Single-hop clicks.** The extension resolves a numbered target and clicks it in one local request.

@@ -1,3 +1,4 @@
+import { clearActionSecrets, clearClosedSecretsUnverified, clearRecentSecrets } from './recent-secrets.js'
 import { S } from './state.js'
 import { log, subscribe } from './util.js'
 
@@ -574,11 +575,17 @@ function resolveConfirmation({ id, nonce, allow } = {}, sender) {
 // ── 标签页 / 窗口 / 调试器事件 ───────────────────────────────────────────────
 
 function onTabUpdated(tabId, change) {
-  if (!change || !change.url) return
+  if (change?.status === 'loading') {
+    clearRecentSecrets(tabId)
+    clearClosedSecretsUnverified(tabId)
+    clearActionSecrets(tabId)
+  } else if (change?.url) {
+    clearRecentSecrets(tabId)
+    clearClosedSecretsUnverified(tabId, originOf(change.url))
+  }
+  if (!change?.url) return
   C.frameCache.delete(tabId)
   const now = originOf(change.url)
-  const prevSecret = S.recentSecrets.get(tabId)
-  if (prevSecret && prevSecret.origin !== now) S.recentSecrets.delete(tabId)
   const m = C.grants.get(tabId)
   if (m) for (const o of [...m.keys()]) if (o !== now) m.delete(o)   // 离开了那个 origin：放行作废
   // 等确认期间换到了别的 origin：用户看到的那一页已经不在了，确认按拒绝收掉、关窗
@@ -589,7 +596,9 @@ function onTabUpdated(tabId, change) {
 
 function onTabRemoved(tabId) {
   C.frameCache.delete(tabId)
-  S.recentSecrets.delete(tabId)
+  clearRecentSecrets(tabId)
+  clearClosedSecretsUnverified(tabId)
+  clearActionSecrets(tabId)
   revokeTabGrants(tabId, 'tabClosed')
 }
 

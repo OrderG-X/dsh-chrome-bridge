@@ -17,6 +17,8 @@ import { call as bridgeCall, callInfo, resolveEndpoint } from './core/transport.
 import { hasCap } from './core/ext.js'
 import { tt } from './i18n/index.js'
 
+import { isAxRef } from './vendor/extension/sw/ref-space.js'
+
 const ATTR = 'data-dsh-ref'
 
 const SNAPSHOT_JS = (selector, scope, query, mode, expectedOrigin) => `(() => {
@@ -95,9 +97,13 @@ export function expectedDocId(tabId) {
   if (!id && snapshotSession()) throw Object.assign(new Error(tt('err.refReadFirst')), { code: 'REF_GONE' })
   return id
 }
-export const tabRefElementJs = (tabId, ref) => refElementJs(ref, expectedDocId(tabId))
+export const tabRefElementJs = (tabId, ref) => {
+  if (isAxRef(ref)) throw closedActionError()
+  return refElementJs(ref, expectedDocId(tabId))
+}
 
 const goneError = (ref) => Object.assign(new Error(tt('err.refGone', { ref })), { code: 'REF_GONE' })
+export const closedActionError = () => Object.assign(new Error(tt('err.closedUnsupported')), { code: 'CLOSED_SHADOW_UNSUPPORTED_ACTION' })
 const boundFrameField = async (call, tabId, operation, args) => {
   expectedDocId(tabId)
   try {
@@ -141,16 +147,18 @@ export function observationBaseline(tabId, url) {
   const documentId = tabDocs.get(id)
   return [...snapshotHistory.values()].reverse().find((entry) =>
     entry.id === id && documentId && entry.documentId === documentId && (!url || entry.url === url) &&
-    entry.mode === 'interactive' && !entry.selector && !entry.query)
+    entry.mode === 'interactive' && entry.source !== 'ax' && !entry.selector && !entry.query)
 }
 
 export async function snapshot(call, tabId, {
-  selector, scope = 'all', mode = 'interactive', diff = false, query = '', cursor = 0,
-  limit = 300, maxItems, maxChars = SNAPSHOT_CHARS, details = false, autoObserve = false, expectedOrigin, controlEpoch, persist = true,
+  selector, scope = 'all', mode = 'interactive', source = 'dom', diff = false, query = '', cursor = 0,
+  limit = 300, maxItems, maxChars = SNAPSHOT_CHARS, details = false, autoObserve = false, expectedOrigin, controlEpoch, persist = true, secretTokens,
 } = {}) {
   const id = tabKey(tabId)
   query = query.trim().toLowerCase()
-  const key = JSON.stringify([id, selector || '', scope, query, mode])
+  if (!['dom', 'ax'].includes(source)) throw new Error(tt('err.snapshotSource'))
+  if (autoObserve) source = 'dom'
+  const key = JSON.stringify([id, selector || '', scope, query, mode, source])
   const previous = snapshotHistory.get(key)
   const stale = () => new Error(tt('err.snapshotStale'))
   if (cursor && snapshotSession() && (!previous || previous.documentId !== tabDocs.get(id))) throw stale()
@@ -162,14 +170,16 @@ export async function snapshot(call, tabId, {
     }, autoObserve ? 2500 : undefined, autoObserve)).value
   }
   const modern = call === bridgeCall && await hasCap('snapshotV2')
+  const closed = source === 'ax' && modern && await hasCap('closedShadowV1')
   const v = modern
     ? await call('snapshotScan', {
-      tabId, selector, scope, query, mode, diff, cursor, limit: maxItems ?? limit, maxChars,
+      tabId, selector, scope, query, mode, ...(closed && { source }), diff, cursor, limit: maxItems ?? limit, maxChars,
       prevSnapshotId: diff || cursor ? previous?.snapshotId : undefined,
       prevRevision: diff || cursor ? previous?.revision : undefined,
       ...(snapshotSession() && { snapshotNamespace: createHash('sha256').update(id).digest('hex') }),
       ...(autoObserve ? { autoObserve, expectedOrigin } : {}),
       ...(Number.isInteger(controlEpoch) ? { controlEpoch } : {}),
+      ...(secretTokens?.length ? { secretTokens } : {}),
     }, autoObserve ? 4000 : undefined, autoObserve)
     : await readLegacy()
   if (v?.skipped) return details ? { skipped: true } : ''
@@ -178,6 +188,7 @@ export async function snapshot(call, tabId, {
     if (result.error === 'scope') throw new Error(tt('err.noElement', { sel: selector }))
   }
   validate(v)
+  if (source === 'ax' && !closed) v.closedShadowStatus = 'unavailable'
   if (cursor && previous && (v.documentId !== previous.documentId ||
       modern && (v.snapshotId !== previous.snapshotId || v.revision !== previous.revision))) throw stale()
 
@@ -200,7 +211,7 @@ export async function snapshot(call, tabId, {
     }
     if (persist) {
       rememberSnapshot(key, id, v.documentId, {
-        url: v.url, mode, scope, selector, query, lines: refs, snapshotId: v.snapshotId, revision: v.revision,
+        url: v.url, mode, source, scope, selector, query, lines: refs, snapshotId: v.snapshotId, revision: v.revision,
         partial: Boolean(cursor || v.more),
       })
     }
@@ -233,7 +244,7 @@ export async function snapshot(call, tabId, {
   }
   if (persist) {
     rememberSnapshot(key, id, v.documentId, {
-      url: v.url, mode, scope, selector, query, lines: cursor > 0 && legacyOld ? legacyOld.lines : refs,
+      url: v.url, mode, source, scope, selector, query, lines: cursor > 0 && legacyOld ? legacyOld.lines : refs,
       frameView: legacyFrames || autoObserve && legacyOld?.frameView, legacyFrames,
       diffPage: diff && more ? { rows } : null,
     })
@@ -261,6 +272,8 @@ function formatSnapshot(v, rows, diff, incremental, total, next, more) {
   if (more && Number.isInteger(next)) text += tt('res.snap.more', { more: Math.max(0, total - next), cursor: next })
   if (v.outside) text += tt('res.snap.outside', { count: v.outside })
   if (v.capped) text += tt('res.snap.scanCap')
+  if (v.closedShadowStatus === 'unavailable') text += '\n' + tt('res.snap.closedUnavailable')
+  if (v.closedShadowStatus === 'capped') text += '\n' + tt('res.snap.closedCapped')
   if (v.canvasHint && v.count <= 5) text += tt('res.snap.canvasHint')
   return text
 }
@@ -298,6 +311,7 @@ export async function staleRefHint(call, tabId, ref) {
 export async function locate(call, tabId, ref, { wantPoint = false } = {}) {
   const n = Number(ref)
   if (!Number.isInteger(n) || n < 1) throw new Error(tt('err.refNotInt', { ref }))
+  if (isAxRef(n)) throw closedActionError()
   const documentId = expectedDocId(tabId)
   if (isFrameRef(n)) return locateFrame(call, tabId, n)
   const r = await call('eval', { tabId, expression: LOCATE_JS(n, wantPoint, documentId), userGesture: false })

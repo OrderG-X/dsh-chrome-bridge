@@ -3,13 +3,14 @@ import os from 'node:os'
 import path from 'node:path'
 import { CHOOSER_TTL, chooserIds, chooserKey, remember } from './session.js'
 import { t } from './locale.js'
+import { nativeDialogHint } from './companion.js'
 
 /** 点击 / 按键回话后面补的那句。老扩展不回 fileChooser，就什么也不加 */
-export function chooserNote(r, tabId) {
+export function chooserNote(r, tabId, companion) {
   const c = r && r.fileChooser
   if (!c) return ''
-  if (c.unsupported) return '\n' + t('note.fileChooserUnsupported')
-  if (c.folder) return '\n' + t('note.fileChooserFolder')
+  if (c.unsupported) return '\n' + t('note.fileChooserUnsupported') + nativeDialogHint(companion)
+  if (c.folder) return '\n' + t('note.fileChooserFolder') + nativeDialogHint(companion)
   remember(chooserIds, chooserKey(tabId), c.id, CHOOSER_TTL)
   return '\n' + t('note.fileChooser', { multi: c.mode === 'selectMultiple' ? t('note.fileChooserMulti') : '' })
 }
@@ -21,16 +22,16 @@ export function chooserNote(r, tabId) {
  *   不给目标时老扩展的参数错（它不认这种用法）→ 还是「要 ref 或 selector」
  * 别的错原样抛。
  */
-export function uploadError(e, noTarget) {
+export function uploadError(e, noTarget, companion) {
   const msg = String(e && e.message || e)
   if (/FILE_ACCESS_OFF|Not allowed/.test(msg)) {
     const url = (/chrome:\/\/extensions\/\?id=[a-p]{32}/.exec(msg) || [])[0] || 'chrome://extensions'
-    return new Error(t('err.fileAccessOff', { url }))
+    return new Error(t('err.fileAccessOff', { url }) + nativeDialogHint(companion))
   }
   if (msg.includes('MULTI_NOT_ALLOWED')) return new Error(t('err.uploadSingle'))
   if (msg.includes('NO_FILE_CHOOSER')) return new Error(t('err.uploadNoChooser'))
   if (msg.includes('USER_PICKED')) return new Error(t('err.uploadUserPicked'))
-  if (msg.includes('FOLDER_INPUT')) return new Error(t('err.uploadFolder'))
+  if (msg.includes('FOLDER_INPUT')) return new Error(t('err.uploadFolder') + nativeDialogHint(companion))
   if (noTarget && /params\.selector|mandatory field|Invalid parameters|没找到文件输入框/.test(msg)) return new Error(t('err.uploadNeedsTarget'))
   return e
 }

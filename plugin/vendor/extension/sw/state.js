@@ -93,8 +93,14 @@ function freshState() {
     syntheticBlankEntry: new Map(),
     mainDocuments: new Map(),
     frameSnapshots: new Map(),
+    axRefs: new Map(),
+    frameObservations: new Map(),
     /** tabId → { origin, expiresAt, values: Set<string> }：短期保留最近敏感输入以覆盖提交后的自动快照 */
     recentSecrets: new Map(),
+    /** tabId → { origin, docId }：闭合扫描未核验标记（独立绑定文档，不随 15 秒或 URL 哈希清除） */
+    unverifiedClosedDocs: new Map(),
+    /** token → { owner, tabId, origin, rules, timer, dispose }：动作令牌专属的同源回看脱敏匹配器 */
+    actionSecrets: new Map(),
 
     /** 宿主自报的状态（pid、socket 是否在听、最近一次被调用） */
     hostInfo: null,

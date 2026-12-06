@@ -2,6 +2,12 @@
 
 本文件汇总 `dsh-chrome-bridge` 历次正式发布记录，完整安装包与附件见 [GitHub Releases](https://github.com/OrderG-X/dsh-chrome-bridge/releases)。
 
+## v2.2.0 — 闭合 Shadow 快照、跨站框架回看和 macOS 原生对话框提示
+
+- `browser_read what=snapshot source=ax` 按需查找主文档闭合 Shadow DOM 的可操作控件，支持按编号点击、聚焦、悬停和键入。默认 DOM 快照保持原路径。
+- 跨站 iframe 动作后回看目标框架的局部变化。在框架离开或访问无法核验时提示重新读取。
+- 在 macOS 上检测到桌面伴侣时，为文件选择和下载提示提供原生对话框操作入口。Chrome 权限零新增。
+
 ## [v2.1.2](https://github.com/OrderG-X/dsh-chrome-bridge/releases/tag/v2.1.2) — 快照编号防误点、图标补名与画布提示（2026-12-07）
 
 - 快照的文档绑定与增量基线按 DSH 会话隔离。旧文档或过期分页会提示重读。

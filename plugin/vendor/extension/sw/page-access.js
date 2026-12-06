@@ -1,6 +1,7 @@
 import { areAllFramesAllowed, hasProtectedSites, isUrlAllowed, loadProtectedSites, matchesProtectedSite } from './confirm.js'
 import { evaluate } from './cdp.js'
 import { isSensitiveField } from './frames.js'
+import { clearClosedSecretsUnverified, clearRecentSecrets, getRecentSecrets, hasUnverifiedClosedSecrets, rememberSecrets } from './recent-secrets.js'
 import { S } from './state.js'
 import { isExtUrl, timeLeft } from './util.js'
 
@@ -130,7 +131,7 @@ function liveRegions(masked) {
   return { live, secrets: [...secrets], selfOrigin }
 }
 
-export async function receiptState(id, deadline, guard, _secrets = [], beforeOrigin, beforeUrl) {
+export async function receiptState(id, deadline, guard, _secrets = [], beforeOrigin, beforeUrl, metadataOnly = false) {
   const accessOpts = beforeOrigin !== undefined
     ? { expectedOrigin: beforeOrigin, ...(isOpaqueOrigin(beforeOrigin) && beforeUrl ? { expectedUrl: beforeUrl } : {}) }
     : {}
@@ -140,7 +141,10 @@ export async function receiptState(id, deadline, guard, _secrets = [], beforeOri
   const opaque = isOpaqueOrigin(expected)
   const originCheck = opaque ? `location.href === ${JSON.stringify(page.url)}` : `location.origin === ${JSON.stringify(expected)}`
   // Never serialize cached SW secrets into any page world; SW redacts complete fields before truncation.
-  const expression = `${originCheck} ? { docToken: (globalThis.performance?.timeOrigin ?? (window.__dshDocToken ||= Math.random().toString(36).slice(2))), ...(${liveRegions})(${isSensitiveField}) } : null`
+  const stateFields = metadataOnly
+    ? "selfOrigin: typeof self !== 'undefined' && typeof self.origin === 'string' ? self.origin : location.origin"
+    : `...(${liveRegions})(${isSensitiveField})`
+  const expression = `${originCheck} ? { docToken: (globalThis.performance?.timeOrigin ?? (window.__dshDocToken ||= Math.random().toString(36).slice(2))), ${stateFields} } : null`
   let state
   try { state = await evaluate(id, expression, false, Math.min(1200, timeLeft(deadline)), guard) }
   catch { guard?.() }
@@ -152,7 +156,7 @@ export async function receiptState(id, deadline, guard, _secrets = [], beforeOri
   const selfOrigin = valid && typeof state.selfOrigin === 'string' ? state.selfOrigin : ''
   const foundSecrets = valid && Array.isArray(state.secrets) ? state.secrets : []
   if (isOpaqueOrigin(selfOrigin) || opaque) {
-    S.recentSecrets.delete(Number(id))
+    clearRecentSecrets(id)
   } else if (foundSecrets.length && !after.reason) {
     rememberSecrets(id, selfOrigin, foundSecrets)
   }
@@ -166,39 +170,11 @@ export async function receiptState(id, deadline, guard, _secrets = [], beforeOri
   }
 }
 
-const SECRET_TTL_MS = 15_000
-
-export function rememberSecrets(tabId, origin, secrets) {
-  const id = Number(tabId)
-  if (isOpaqueOrigin(origin)) {
-    S.recentSecrets.delete(id)
-    return
-  }
-  if (!Array.isArray(secrets) || !secrets.length) return
-  const now = Date.now()
-  const prev = S.recentSecrets.get(id)
-  const values = prev && prev.origin === origin && prev.expiresAt > now ? prev.values : new Set()
-  for (const v of secrets) {
-    if (typeof v === 'string' && v.length >= 4 && values.size < 50) values.add(v.slice(0, 512))
-  }
-  if (values.size) S.recentSecrets.set(id, { origin, expiresAt: now + SECRET_TTL_MS, values })
-}
-
-export function getRecentSecrets(tabId, origin) {
-  const id = Number(tabId)
-  if (isOpaqueOrigin(origin)) return []
-  const entry = S.recentSecrets.get(id)
-  if (!entry) return []
-  if (entry.expiresAt <= Date.now() || entry.origin !== origin) {
-    S.recentSecrets.delete(id)
-    return []
-  }
-  return [...entry.values]
-}
+export { clearRecentSecrets, getRecentSecrets, rememberSecrets }
 
 export function makeSecretRedactor(secrets, minLen = 4) {
-  const ordered = [...new Set((secrets || []).filter(v => typeof v === 'string' && v.length >= minLen))].sort((a, b) => b.length - a.length)
-  if (!ordered.length) return text => String(text ?? '')
+  const ordered = [...new Set((secrets || []).filter(v => typeof v === 'string' && v.length >= minLen))]
+  const protectedRules = [...new Set((secrets || []).filter(v => v?.redact && (v.minimum === 1 || v.length >= minLen)))]
   const escRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const enc = new TextEncoder()
   const rules = ordered.map(value => {
@@ -214,7 +190,8 @@ export function makeSecretRedactor(secrets, minLen = 4) {
         }
         pat += '(?:' + escRe(ch) + '|' + pct + ')'
       }
-      return { value, re: new RegExp(pat, 'g'), extras: [] }
+      const re = new RegExp(pat, 'g')
+      return { length: value.length, redact: text => text.replace(re, '••••') }
     }
     const extras = new Set()
     try {
@@ -223,22 +200,24 @@ export function makeSecretRedactor(secrets, minLen = 4) {
       const e2 = new URLSearchParams([['x', value]]).toString().slice(2)
       if (e2 && e2 !== value) { extras.add(e2); if (e2.includes('+')) extras.add(e2.replace(/\+/g, '%20')) }
     } catch {}
-    return { value, re: null, extras: [...extras].map(v => new RegExp(escRe(v), 'gi')) }
+    const encodedRules = [...extras].map(v => new RegExp(escRe(v), 'gi'))
+    return { length: value.length, redact(text) {
+      let out = text.replaceAll(value, '••••')
+      for (const re of encodedRules) out = out.replace(re, '••••')
+      return out
+    } }
   })
+  rules.push(...protectedRules)
+  rules.sort((a, b) => b.length - a.length)
   return text => {
     let out = String(text ?? '')
-    for (const { value, re, extras } of rules) {
-      if (re) out = out.replace(re, '••••')
-      else {
-        out = out.replaceAll(value, '••••')
-        for (const x of extras) out = out.replace(x, '••••')
-      }
-    }
+    for (const rule of rules) out = rule.redact(out)
     return out
   }
 }
 
-export function receiptOf(id, before, after, openedTabs, secrets = [], allowOriginChange = false) {
+export function receiptOf(id, before, after, openedTabs, secrets = [], allowOriginChange = false,
+  { closedRules = [], metadataOnly = false, unverifiedSecrets = false } = {}) {
   const protectedSite = after.reason === 'protected'
   const originReason = after.reason === 'origin_changed'
   const liveUpdate = after.live?.find(line => before.live && !before.live.includes(line)) || null
@@ -250,18 +229,27 @@ export function receiptOf(id, before, after, openedTabs, secrets = [], allowOrig
   const hardOpaque = isOpaqueOrigin(afterOrigin) || isOpaqueOrigin(beforeOrigin) || after?.selfOrigin === 'null' || before?.selfOrigin === 'null'
   const unverifiedOrigin = isOpaqueOrigin(effAfterOrigin) || isOpaqueOrigin(effBeforeOrigin)
   const sameOrigin = !originReason && !cacheOpaque && effBeforeOrigin === effAfterOrigin && beforeOrigin === afterOrigin
+  const navGenChanged = before?.navGeneration != null && after?.navGeneration != null && before.navGeneration !== after.navGeneration
+  const sameUrlReload = (before.docToken != null && after.docToken != null && before.docToken !== after.docToken) || navGenChanged
+  const navigated = before.url !== after.url || sameUrlReload
   const prior = sameOrigin ? getRecentSecrets(id, effAfterOrigin) : []
   // Never store or reuse cached secrets when the actual security origin is opaque or unverified (e.g. dialog early return / sandboxed HTTPS).
   if (protectedSite || originReason || isOpaqueOrigin(afterOrigin) || isOpaqueOrigin(effAfterOrigin)) {
-    S.recentSecrets.delete(Number(id))
-  } else if (sameOrigin) {
-    const sameOriginSecrets = [...(secrets || []), ...(before?.secrets || []), ...(after?.secrets || []), ...prior]
+    clearRecentSecrets(id)
+    if (protectedSite || originReason || isOpaqueOrigin(afterOrigin) || (!S.dialogs.has(id) && isOpaqueOrigin(effAfterOrigin))) {
+      clearClosedSecretsUnverified(id)
+    }
+  } else if (sameOrigin && !navigated) {
+    const sameOriginSecrets = [...(secrets || []), ...(before?.secrets || []), ...(after?.secrets || [])]
     if (sameOriginSecrets.length) rememberSecrets(id, effAfterOrigin, sameOriginSecrets)
   } else {
-    S.recentSecrets.delete(Number(id))
+    clearRecentSecrets(id)
+    if (!sameOrigin || (before.docToken != null && after.docToken != null && before.docToken !== after.docToken)) {
+      clearClosedSecretsUnverified(id)
+    }
     if (after?.secrets?.length) rememberSecrets(id, effAfterOrigin, after.secrets)
   }
-  const allSecrets = [...(secrets || []), ...(before?.secrets || []), ...(after?.secrets || []), ...prior]
+  const allSecrets = [...(secrets || []), ...(before?.secrets || []), ...(after?.secrets || []), ...prior, ...closedRules]
   const redactMeta = makeSecretRedactor(allSecrets, 6)
   const redactText = makeSecretRedactor(allSecrets, 4)
   const committedOrigin = after.committedUrl ? originOf(after.committedUrl) : ''
@@ -270,23 +258,32 @@ export function receiptOf(id, before, after, openedTabs, secrets = [], allowOrig
     : after.committedUrl !== undefined
       ? (Boolean(after.committedUrl) && (!isOpaqueOrigin(committedOrigin) ? committedOrigin === afterOrigin : after.committedUrl === after.url))
       : true
-  const navGenChanged = before?.navGeneration != null && after?.navGeneration != null && before.navGeneration !== after.navGeneration
-  const sameUrlReload = (before.docToken != null && after.docToken != null && before.docToken !== after.docToken) || navGenChanged
   const originChanged = protectedSite || originReason || (hardOpaque
     ? (Boolean(before?.url) && (before.url !== after.url || sameUrlReload))
     : (beforeOrigin !== afterOrigin || (unverifiedOrigin && sameUrlReload) || (before?.selfOrigin && after?.selfOrigin && before.selfOrigin !== after.selfOrigin)))
   const hideDest = protectedSite || originReason || (!allowOriginChange && originChanged)
+  const unverifiedClosed = hasUnverifiedClosedSecrets(id, !isOpaqueOrigin(effAfterOrigin) ? effAfterOrigin : afterOrigin)
+  const hideMeta = metadataOnly || unverifiedSecrets || unverifiedClosed
   const dialog = !hideDest && committedMatches && S.dialogs.get(id)
-  const safeLive = hideDest || !committedMatches || !liveUpdate
+  const safeLive = hideDest || hideMeta || !committedMatches || !liveUpdate
     ? null
     : liveUpdate === '__DSH_TOO_LONG__'
       ? (allSecrets.length ? '••••' : null)
       : redactText(liveUpdate).slice(0, 120)
-  return { beforeUrl: redactMeta(before.url), beforeTitle: redactMeta(before.title), url: hideDest ? (isOpaqueOrigin(afterOrigin) ? '' : afterOrigin) : redactMeta(after.url), title: hideDest || !committedMatches ? '' : redactMeta(after.title),
+  const safeOrigin = origin => isOpaqueOrigin(origin) ? '' : redactMeta(origin)
+  return {
+    beforeUrl: hideMeta ? safeOrigin(beforeOrigin) : redactMeta(before.url),
+    beforeTitle: hideMeta ? '' : redactMeta(before.title),
+    url: hideDest || hideMeta ? safeOrigin(afterOrigin) : redactMeta(after.url),
+    title: hideDest || !committedMatches || hideMeta ? '' : redactMeta(after.title),
     documentToken: after.docToken, urlHash: after.url ? hashUrl(after.url) : '',
-    navigated: before.url !== after.url || sameUrlReload, originChanged,
-    protectedSite, pendingDialog: dialog ? { type: dialog.type, message: redactText(dialog.message || ''), at: dialog.at } : null,
+    navigated, originChanged,
+    protectedSite, pendingDialog: dialog ? { type: dialog.type, message: hideMeta ? '' : redactText(dialog.message || ''), at: dialog.at } : null,
     liveUpdate: safeLive,
     controlEpoch: S.controlEpoch.get(id) || 0, navGeneration: S.mainNavGeneration.get(id) || 0,
-    ...(openedTabs?.length && { openedTabs: openedTabs.map(t => ({ ...t, url: redactMeta(t.url), title: redactMeta(t.title || '') })) }) }
+    ...(openedTabs?.length && { openedTabs: openedTabs.map(t => ({ ...t,
+      url: hideMeta ? safeOrigin(originOf(t.url)) : redactMeta(t.url),
+      title: hideMeta ? '' : redactMeta(t.title || ''),
+    })) }),
+  }
 }
