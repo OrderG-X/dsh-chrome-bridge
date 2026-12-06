@@ -314,8 +314,10 @@ function makePage(initialUrl = 'https://app.example.org/home', initialTitle = 'H
       timeOrigin += 500
       if (newUrl) loc._href = newUrl
       if (newTitle !== undefined) doc.title = newTitle
+      vm.runInContext('delete window.__dshSnap; delete window.__dshScan; delete window.__dshDocToken;', ctx)
       delete sandbox.__dshSnap
       delete sandbox.__dshScan
+      delete sandbox.__dshDocToken
     },
     setScrollY(v) { scrollY = v },
     getScrollY() { return scrollY },
@@ -1488,6 +1490,7 @@ test('16. Astra round-2 + Sol audit regressions (open race, v2.0.3 dialog/expect
   const oldRef = Number(/\[(\d+)\]\s+button "First"/.exec(snapBefore.text)[1])
   w.page.bumpDocument()
   let newBtnClicked = false
+  s1.remove(); s3.remove()
   w.page.doc.body.children = []
   const newBtn = w.page.makeEl('BUTTON', { id: 'other-btn' }, 'Different Action', { left: 10, top: 10, width: 120, height: 30 })
   newBtn.addEventListener('click', () => { newBtnClicked = true })
