@@ -1,3 +1,4 @@
+import { clearActionSecrets, clearClosedSecretsUnverified, clearRecentSecrets } from './recent-secrets.js'
 import { dropChooser, inspectChooser, releaseHold } from './chooser.js'
 import { agentInputSpec, beginAgentInput, bumpControlEpoch, cancelAgentInput, endAgentInput, installInputListener, markCursor, refreshControls, RELEASED_MSG } from './cursor.js'
 import { getOps } from './ops.js'
@@ -19,10 +20,18 @@ function rememberAttached(id) {
   notify(S.tabAttached, id)
 }
 
+function clearDocumentRefs(id) {
+  for (const [ref, entry] of S.axRefs) if (entry.tabId === id) S.axRefs.delete(ref)
+  for (const [key, snap] of S.frameSnapshots) if (snap.tabId === id) S.frameSnapshots.delete(key)
+  for (const snap of S.frameObservations.values()) if (snap.tabId === id) snap.dispose()
+}
+
 function forgetAttached(id, reason) {
   S.mainDocuments.delete(id)
-  S.recentSecrets.delete(id)
-  for (const [key, snap] of S.frameSnapshots) if (snap.tabId === id) S.frameSnapshots.delete(key)
+  clearRecentSecrets(id)
+  clearClosedSecretsUnverified(id)
+  clearActionSecrets(id)
+  clearDocumentRefs(id)
   if (S.attached.delete(id)) notify(S.tabDetached, id, reason)
 }
 
@@ -269,7 +278,7 @@ function handleDetach(src, reason) {
 }
 
 function handleCdpEvent(src, method, params) {
-  if (['Page.frameNavigated', 'Page.frameAttached', 'Page.frameDetached'].includes(method))
+  if (['Page.frameNavigated', 'Page.frameAttached', 'Page.frameDetached', 'Page.navigatedWithinDocument'].includes(method))
     S.frameGeneration.set(src.tabId, (S.frameGeneration.get(src.tabId) || 0) + 1)
   if (!src.sessionId) {
     const phase = method === 'Page.lifecycleEvent' ? params.name : method === 'Page.domContentEventFired' ? 'DOMContentLoaded' : method === 'Page.loadEventFired' ? 'load' : null
@@ -307,17 +316,27 @@ function handleCdpEvent(src, method, params) {
   if (method === 'Page.frameNavigated' && params.frame?.parentId && S.attached.has(src.tabId))
     void installInputListener(src.tabId)
   if (!src.sessionId && method === 'Page.frameNavigated' && params.frame && !params.frame.parentId) {
+    clearRecentSecrets(src.tabId)
+    clearClosedSecretsUnverified(src.tabId)
+    clearActionSecrets(src.tabId)
     S.mainNavGeneration.set(src.tabId, (S.mainNavGeneration.get(src.tabId) || 0) + 1)
+    clearDocumentRefs(src.tabId)
     S.mainDocuments.set(src.tabId, { id: params.frame.id, loaderId: params.frame.loaderId })
     for (const entry of S.loadWaiters.get(src.tabId) || []) entry.rebind?.(params.frame.id, params.frame.loaderId)
     if (typeof params.frame.url === 'string' && params.frame.url) S.tabUrl.set(src.tabId, params.frame.url)
     dropChooser(src.tabId)   // 换页了，原来那个文件框也没了
     S.chooserSkip.delete(src.tabId)
   }
+  if (!src.sessionId && method === 'DOM.documentUpdated') {
+    clearClosedSecretsUnverified(src.tabId)
+    clearDocumentRefs(src.tabId)
+  }
   if (!src.sessionId && method === 'Page.navigatedWithinDocument') {
     const main = S.mainDocuments.get(src.tabId)
     if (main?.id && params.frameId && params.frameId === main.id) {
+      clearRecentSecrets(src.tabId)
       S.mainNavGeneration.set(src.tabId, (S.mainNavGeneration.get(src.tabId) || 0) + 1)
+      clearDocumentRefs(src.tabId)
       if (typeof params.url === 'string' && params.url) S.tabUrl.set(src.tabId, params.url)
     }
   }
@@ -533,7 +552,7 @@ const __dsh_cover = (el, x, y) => {
     const st = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
     if (st?.pointerEvents === 'none') return {};
   }
-  return { occluded: { tag: hit.tagName.toLowerCase(), text: __dsh_norm(hit.innerText).slice(0, 80),
+  return { occluded: { tag: hit.tagName.toLowerCase(), text: __dsh_norm(hit.innerText).slice(0, 512),
     id: hit.id, className: hit.getAttribute('class') || '' } };
 };
 const __dsh_scroll_wait = (el) => {
@@ -567,7 +586,7 @@ const __dsh_point = async (el) => {
     tag: el.tagName.toLowerCase(),
     // 输入框没 innerText，退到 aria-label / placeholder；密码框的 value 绝不拿出来（会上名牌、进工具结果）
     text: __dsh_norm(el.innerText || (['button', 'submit', 'reset'].includes(el.type) ? el.value : '') || el.getAttribute('aria-label') ||
-      el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || '').slice(0, 80) };
+      el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || '').slice(0, 512) };
 };
 `
 

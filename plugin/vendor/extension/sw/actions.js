@@ -1,19 +1,23 @@
 import { ensure, evaluate, POINT_HELPER, send } from './cdp.js'
+import { useClosedRef } from './closed-shadow.js'
+import { isAxRef } from './ref-space.js'
 import { waitCondition } from './conditions.js'
 import { areAllFramesAllowed, hasProtectedSites, isUrlAllowed } from './confirm.js'
 import { clickPoint, cursorFx, cursorMove, makeClickGuard, moveForAction, RELEASED_MSG } from './cursor.js'
 import { trackOpened } from './dispatch.js'
-import { frameAction, isSensitiveField, sensitiveValue } from './frames.js'
+import { focusedFrameInput, frameAction, isSensitiveField, sensitiveValue } from './frames.js'
 import { getOps } from './ops.js'
-import { hashUrl, isOpaqueOrigin, originOf, pageAccess, receiptOf, receiptState } from './page-access.js'
+import { hashUrl, isOpaqueOrigin, makeSecretRedactor, originOf, pageAccess, receiptOf, receiptState, rememberSecrets } from './page-access.js'
+import { getActionSecrets, hasUnverifiedClosedSecrets, holdActionSecrets, markClosedSecretsUnverified, protectSecrets, retainRecentSecrets } from './recent-secrets.js'
 import { S } from './state.js'
 import { isExtUrl, timeLeft, within } from './util.js'
 import { labels } from './tabui.js'
 
-async function control(id, deadline, controlEpoch) {
+async function control(id, deadline, controlEpoch, releaseAllEpoch = S.releaseAllEpoch) {
   let seq
   const check = makeClickGuard(id, undefined, () => {
-    if (controlEpoch !== undefined && (S.controlEpoch.get(id) || 0) !== controlEpoch) throw new Error(RELEASED_MSG)
+    if (S.releaseAllEpoch !== releaseAllEpoch ||
+        controlEpoch !== undefined && (S.controlEpoch.get(id) || 0) !== controlEpoch) throw new Error(RELEASED_MSG)
     if (seq !== undefined && (!S.attached.has(id) || S.attachSeq.get(id) !== seq)) throw new Error('target_closed / ' + RELEASED_MSG)
   })
   check()
@@ -163,11 +167,55 @@ function refPointBody(args, beforePress) {
     if (!__dsh_in_view(x, y)) throw new Error('目标元素在视口外');
     const masked = (${isSensitiveField})(el, el.ownerDocument.defaultView.getComputedStyle(el), true);
     return { x: Math.round(x), y: Math.round(y), tag: el.tagName.toLowerCase(), documentId: window.__dshSnap.documentId,
-      text: masked ? '••••' : (el.getAttribute('aria-label') || el.innerText || '').slice(0, 60) };
+      text: masked ? '••••' : (el.getAttribute('aria-label') || el.innerText || '').slice(0, 512) };
   `
 }
 
 const refPoint = (ctx, args) => ctx.read(refPointBody(args, false))
+
+async function closedRefAction(ctx, args, options) {
+  return useClosedRef(ctx, args, async ({ verify, point, check, entry }) => {
+    const target = await point()
+    const verifyPoint = async () => { await verify({ point: { x: target.x, y: target.y } }) }
+    const bound = { ...options, check: ctx.baseGuard, pressCheck: check,
+      expectedNavGen: entry.navGen, docBinding: { ...ctx.docBinding, expectedDocToken: entry.docToken } }
+    if (args.kind === 'clickRef') {
+      const hit = await clickPoint(ctx.id, target.x, target.y, {
+        ...bound, button: args.button, clickCount: args.clickCount, chooser: args.chooser,
+        beforePress: verifyPoint, verifyPressTarget: verifyPoint,
+        cursor: args.noCursor ? null : { label: labels[S.UI_LANG].click + ' [' + args.ref + ']' },
+      })
+      return { ...hit, target }
+    }
+    if (args.kind === 'hover') {
+      return { ...await getOps().hover({ ...args, selector: undefined, x: target.x, y: target.y },
+        { ...bound, beforePress: verifyPoint, verifyPressTarget: verifyPoint }), target }
+    }
+    await verify({ action: args.kind === 'type' ? 'focusType' : 'focus', point: target })
+    if (args.kind === 'focusAxRef') return { target }
+    const valueSalt = args.closedObservation ? crypto.randomUUID() : undefined
+    const collectValue = async () => {
+      const info = await verify({ valueSalt, readSecret: true })
+      if (info.needle) ctx.closedSecrets.add(info.needle)
+      return info
+    }
+    const before = await collectValue()
+    let after
+    const focused = async () => { await verify({ action: 'focused', point: target }) }
+    const result = await getOps().type({ ...args, selector: undefined }, {
+      ...bound, beforePress: focused, verifyPressTarget: focused, maskLabel: true,
+      onSensitive: value => { if (entry.sensitive || sensitiveValue(value)) ctx.closedSecrets.add(value) },
+      selectText: async () => { await verify({ action: 'selectText', point: target }); return { ok: true } },
+      onTyped: async () => { after = await collectValue().catch(() => null) },
+    })
+    if (result.submitted) after = await collectValue().catch(() => null)
+    if (valueSalt) {
+      result.closedValue = after ? { ref: args.ref, role: entry.role, hasValue: after.hasValue,
+        changed: before.valueStamp !== after.valueStamp } : { ref: args.ref }
+    }
+    return result
+  })
+}
 
 async function clickRef(ctx, args) {
   const target = await refPoint(ctx, args)
@@ -269,12 +317,31 @@ async function fillFields(ctx, args) {
   }
   if (args.submitRef == null) return { filledRefs, submitted: false, ...(selected && { selected }) }
   try {
-    const hit = await clickRef(ctx, { ...args, ref: args.submitRef })
+    const submit = { ...args, kind: 'clickRef', ref: args.submitRef }
+    const hit = isAxRef(args.submitRef) ? await runAction(ctx, submit) : await clickRef(ctx, submit)
     return { ...hit, filledRefs, submitted: true, ...(selected && { selected }) }
   } catch (error) {
     if (!error.message.includes('REF_GONE') && !error.message.includes('TARGET_CHANGED')) throw error
     return { filledRefs, failedRef: args.submitRef, submitted: false, reason: error.message.includes('TARGET_CHANGED') ? 'TARGET_CHANGED' : 'REF_GONE ' + args.submitRef }
   }
+}
+
+async function typeFrameRef(ctx, args, options) {
+  const target = await clickFrameRef(ctx, { ...args, button: 'left', clickCount: 1, chooser: false })
+  const focus = async (selectText = false) => {
+    await ctx.verifyFrames()
+    if (ctx.verifyDoc) await ctx.verifyDoc()
+    const state = await focusedFrameInput(ctx.id, args.ref, target.target.documentId, selectText)
+    ctx.guard()
+    if (!state) throw new Error('REF_GONE ' + args.ref)
+    if (!state.focused) throw new Error('FRAME_REF_FOCUS')
+    if (args.text && (state.sensitive || sensitiveValue(args.text))) ctx.secrets.add(args.text)
+    return { ok: true }
+  }
+  await focus()
+  const beforePress = () => focus()
+  return await getOps().type({ ...args, selector: undefined }, { ...options, maskLabel: true, onSensitive: undefined,
+    docBinding: ctx.docBinding || ctx.releaseBinding, beforePress, verifyPressTarget: beforePress, selectText: () => focus(true) })
 }
 
 async function runAction(ctx, args) {
@@ -290,8 +357,20 @@ async function runAction(ctx, args) {
     },
     onSensitive: value => ctx.secrets.add(value),
   }
+  if (closedKinds.has(kind) && isAxRef(args.ref)) return closedRefAction(ctx, args, options)
+  if (kind === 'focusAxRef') throw new Error('REF_GONE ' + Number(args.ref))
   if (kind === 'clickRef') return clickRef(ctx, args)
   if (kind === 'clickFrameRef') return clickFrameRef(ctx, args)
+  if (kind === 'typeFrameRef') return typeFrameRef(ctx, args, options)
+  if (kind === 'frameField') {
+    if (args.expectedDocId !== undefined) await ctx.read(`
+      if (window.__dshSnap?.documentId !== ${JSON.stringify(args.expectedDocId)}) throw new Error('REF_GONE ' + ${JSON.stringify(args.ref)});
+    `)
+    const op = args.action === 'select' ? 'frameSelect' : 'frameSetField'
+    const result = await getOps()[op](args, { check: ctx.guard, verifyDoc: ctx.verifyDoc })
+    if (result.gone) throw new Error('REF_GONE ' + args.ref)
+    return result
+  }
   if (kind === 'fillFields') return fillFields(ctx, args)
   if (kind === 'scroll' && (args.ref != null || args.selector)) {
     const out = await ctx.read(`${buildDocGuardJs(args)}
@@ -330,9 +409,13 @@ function expectedCondition(expect) {
   return { [keys[0]]: expect[keys[0]], visible: expect.visible, gone: kind === 'gone' || expect.gone === true, timeoutMs }
 }
 
-const kinds = new Set(['click', 'clickEl', 'clickText', 'clickRef', 'clickFrameRef', 'type', 'key', 'hover', 'scroll', 'fillFields'])
+const closedKinds = new Set(['clickRef', 'type', 'hover', 'focusAxRef'])
+const kinds = new Set(['click', 'clickEl', 'clickText', 'clickRef', 'clickFrameRef', 'typeFrameRef', 'type', 'key', 'hover', 'focusAxRef', 'scroll', 'fillFields', 'frameField'])
 export async function act(args) {
   if (!kinds.has(args.kind)) throw new Error('Invalid act kind')
+  if (isAxRef(args.ref) && !closedKinds.has(args.kind) || Array.isArray(args.fields) && args.fields.some(field => isAxRef(field?.ref))) {
+    throw new Error('CLOSED_SHADOW_UNSUPPORTED_ACTION')
+  }
   const expect = expectedCondition(args.expect)
   if (args.kind === 'fillFields' && (!Array.isArray(args.fields) || !args.fields.length || args.fields.some(field =>
     !((Number.isSafeInteger(field?.ref) && field.ref > 0) ||
@@ -341,8 +424,9 @@ export async function act(args) {
     !['fill', 'check', 'select'].includes(field.action) ||
     (field.action === 'check' ? typeof field.checked !== 'boolean' : typeof field.value !== 'string')))) throw new Error('Invalid fields')
   const id = Number(args.tabId), deadline = Date.now() + (args.timeoutMs ?? 30000)
-  const ctx = await control(id, deadline, args.controlEpoch)
+  const ctx = await control(id, deadline, args.controlEpoch, args.releaseAllEpoch)
   ctx.secrets = new Set()
+  ctx.closedSecrets = new Set()
   const batchBound = args.expectedDocToken != null || args.expectedUrl != null || args.expectedUrlHash != null || Number.isInteger(args.expectedNavGen)
   const needBefore = args.receipt !== false || batchBound
   const startNavGen = batchBound ? (Number.isInteger(args.expectedNavGen) ? args.expectedNavGen : (S.mainNavGeneration.get(id) || 0)) : undefined
@@ -358,7 +442,8 @@ export async function act(args) {
       ...(args.expectedUrlHash && { expectedUrlHash: args.expectedUrlHash }),
     }
   }
-  const before = needBefore && await receiptState(id, deadline, batchBound ? ctx.baseGuard : ctx.check)
+  const frameOnly = args.frameOnlyReceipt === true && ['clickFrameRef', 'typeFrameRef', 'frameField'].includes(args.kind)
+  const before = needBefore && await receiptState(id, deadline, batchBound ? ctx.baseGuard : ctx.check, [], undefined, undefined, frameOnly)
   const validTok = (tok) => (typeof tok === 'number' && Number.isFinite(tok)) || (typeof tok === 'string' && tok.length > 0)
   const validBeforeTok = validTok(before?.docToken)
   if (batchBound) {
@@ -390,32 +475,84 @@ export async function act(args) {
   ctx.releaseBinding = ctx.docBinding || (validBeforeTok
     ? { expectedDocToken: before.docToken, ...(before.url ? { expectedUrlHash: hashUrl(before.url) } : {}) }
     : undefined)
-  const clicks = ['click', 'clickRef', 'clickFrameRef', 'clickEl', 'clickText', 'key'].includes(args.kind) || args.submit || args.submitRef != null
-  const run = () => runAction(ctx, args)
-  const result = clicks ? await trackOpened(id, run, !!args.chooser) : await run()
-  ctx.check()
-  if (expect && result.failedRef === undefined) {
-    const after = await pageAccess(id)
-    result.expectMet = false
-    if (!after.reason && Date.now() < deadline) {
-      try {
-        const { matched } = await waitCondition({ ...expect, tabId: id,
-          timeoutMs: Math.min(expect.timeoutMs ?? 15000, deadline - Date.now()) }, { check: ctx.check, phase: expect.phase })
-        result.expectMet = matched
-      } catch (error) {
-        if (!error.message.includes('USER_DENIED_SENSITIVE') || (await pageAccess(id)).reason !== 'protected') throw error
+  const beforeOriginInit = before ? originOf(before.url) : ''
+  const priorClosedRules = before ? retainRecentSecrets(id, beforeOriginInit, 1) : []
+  const batchSecretRules = before && args.secretTokens?.length
+    ? getActionSecrets(args.secretTokens, args.refOwner, id, beforeOriginInit, { retain: true })
+    : []
+  const batchSecretsMissing = Boolean(before && args.secretTokens?.length && batchSecretRules === null)
+  try {
+    const clicks = ['click', 'clickRef', 'clickFrameRef', 'clickEl', 'clickText', 'key'].includes(args.kind) || args.submit || args.submitRef != null
+    const run = () => runAction(ctx, args)
+    const result = clicks ? await trackOpened(id, run, !!args.chooser) : await run()
+    ctx.check()
+    if (expect && result.failedRef === undefined) {
+      const after = await pageAccess(id)
+      result.expectMet = false
+      if (!after.reason && Date.now() < deadline) {
+        try {
+          const { matched } = await waitCondition({ ...expect, tabId: id,
+            timeoutMs: Math.min(expect.timeoutMs ?? 15000, deadline - Date.now()) }, { check: ctx.check, phase: expect.phase })
+          result.expectMet = matched
+        } catch (error) {
+          if (!error.message.includes('USER_DENIED_SENSITIVE') || (await pageAccess(id)).reason !== 'protected') throw error
+        }
       }
     }
+    const scrubTarget = (obj, redact) => {
+      if (!obj || typeof obj !== 'object') return
+      if (typeof obj.text === 'string') obj.text = redact(obj.text).slice(0, 60)
+      if (obj.occluded && typeof obj.occluded.text === 'string') obj.occluded.text = redact(obj.occluded.text).slice(0, 80)
+    }
+    if (before) {
+      const secrets = [...new Set([...ctx.secrets, ...(before.secrets || [])])]
+      const beforeOrigin = originOf(before.url)
+      const after = await receiptState(id, deadline, ctx.check, [], beforeOrigin, before.url, frameOnly)
+      const closedSecrets = [...ctx.closedSecrets]
+      const closedMatch = protectSecrets(closedSecrets)
+      try {
+        const allClosedRules = [...priorClosedRules, ...(batchSecretRules || []), ...closedMatch.rules]
+        const unverifiedSecrets = batchSecretsMissing || allClosedRules.some(rule => rule.expired)
+        const targetOrigin = !isOpaqueOrigin(after.selfOrigin) ? after.selfOrigin : beforeOrigin
+        const targetRedact = unverifiedSecrets || hasUnverifiedClosedSecrets(id, targetOrigin)
+          ? (text => text ? '••••' : '')
+          : makeSecretRedactor([...allClosedRules, ...secrets], 1)
+        scrubTarget(result.target, targetRedact)
+        scrubTarget(result, targetRedact)
+        result.receipt = receiptOf(id, before, after, result.openedTabs, secrets, false,
+          { closedRules: allClosedRules, metadataOnly: frameOnly, unverifiedSecrets })
+        const sameOriginAfter = !after.reason && !isOpaqueOrigin(after.selfOrigin) &&
+          !isOpaqueOrigin(originOf(after.url)) && after.selfOrigin === before.selfOrigin &&
+          originOf(after.url) === beforeOrigin
+        if (sameOriginAfter) {
+          const sameDoc = before.docToken === after.docToken &&
+            before.navGeneration === after.navGeneration && before.url === after.url
+          if (sameDoc && closedSecrets.length) {
+            const variants = [...new Set(closedSecrets.flatMap(value => [value, value.replace(/\s+/g, ' ').trim()]).filter(Boolean))]
+            if (!rememberSecrets(id, after.selfOrigin, variants, 1)) {
+              markClosedSecretsUnverified(id, after.selfOrigin)
+            }
+          }
+          if (!unverifiedSecrets && allClosedRules.length && args.observeFollowup !== false) {
+            result.secretToken = holdActionSecrets(id, args.refOwner, after.selfOrigin, allClosedRules)
+          }
+        }
+      } finally {
+        closedMatch.erase()
+        ctx.closedSecrets.clear()
+      }
+      if (batchBound && (S.mainNavGeneration.get(id) || 0) !== startNavGen) result.receipt.navigated = true
+      if (result.openedTabs) result.openedTabs = result.receipt.openedTabs
+    } else if (result?.target || result?.occluded) {
+      const targetRedact = makeSecretRedactor([...priorClosedRules, ...(batchSecretRules || []), ...ctx.secrets], 1)
+      scrubTarget(result.target, targetRedact)
+      scrubTarget(result, targetRedact)
+    }
+    return result
+  } finally {
+    for (const rule of priorClosedRules) rule.erase()
+    for (const rule of batchSecretRules || []) rule.erase()
   }
-  if (before) {
-    const secrets = [...new Set([...ctx.secrets, ...(before.secrets || [])])]
-    const beforeOrigin = originOf(before.url)
-    const after = await receiptState(id, deadline, ctx.check, [], beforeOrigin, before.url)
-    result.receipt = receiptOf(id, before, after, result.openedTabs, secrets)
-    if (batchBound && (S.mainNavGeneration.get(id) || 0) !== startNavGen) result.receipt.navigated = true
-    if (result.openedTabs) result.openedTabs = result.receipt.openedTabs
-  }
-  return result
 }
 
 async function planDrag(args, resolve, scroll, project, token) {
@@ -496,6 +633,7 @@ async function planDrag(args, resolve, scroll, project, token) {
 }
 
 export async function dragGesture(args) {
+  if (isAxRef(args.from?.ref) || isAxRef(args.to?.ref)) throw new Error('CLOSED_SHADOW_UNSUPPORTED_ACTION')
   const id = Number(args.tabId), deadline = Date.now() + (args.timeoutMs ?? 15000)
   const ctx = await control(id, deadline, args.controlEpoch)
   const before = args.receipt && await receiptState(id, deadline, ctx.check)

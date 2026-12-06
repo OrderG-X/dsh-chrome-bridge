@@ -1,4 +1,5 @@
 import { tt } from '../i18n/index.js'
+import { isAxRef } from '../vendor/extension/sw/ref-space.js'
 
 // Only the explicit legacy dispatcher error means that the extension lacks this op.
 async function frameOp(call, operation, tabId, args = {}) {
@@ -11,13 +12,16 @@ async function frameOp(call, operation, tabId, args = {}) {
 }
 
 // Multiples of 10000 are reserved for overflow of the main document's ref space.
-export const isFrameRef = n => Number(n) >= 10000 && Number(n) % 10000 !== 0
+export const isFrameRef = n => !isAxRef(n) && Number(n) >= 10000 && Number(n) % 10000 !== 0
 
 export async function frameField(call, tabId, operation, args) {
   const ref = Number(args.ref)
   const reply = await frameOp(call, operation, tabId, { ...args, ref })
   if (!reply || reply.gone) throw new Error(tt('err.refGone', { ref }))
-  const result = reply.result
+  return checkFrameFieldResult(reply.result)
+}
+
+export function checkFrameFieldResult(result) {
   if (typeof result === 'object' || result === 'ok') return result
   const errors = { disabled: 'err.fieldDisabled', wrong: 'err.fieldWrong', noOption: 'err.selectNoOption' }
   throw new Error(tt(errors[result] || 'err.fieldRejected'))

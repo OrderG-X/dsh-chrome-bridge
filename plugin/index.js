@@ -18,6 +18,7 @@ import { call, hostUp, trace } from './core/transport.js'
 import { resolveTab, setProjections } from './core/session.js'
 import { refreshExtension } from './core/ext.js'
 import { cleanOldShots } from './core/shots.js'
+import { hasDesktopCompanion } from './core/companion.js'
 import { buildTools } from './tools/index.js'
 
 export const name = 'browser-bridge'
@@ -89,6 +90,7 @@ export function apply(ctx, config) {
     userTab,
     resolveTab: (tab) => resolveTab(tab, userTab),
     getAttachments: () => ctx.get('attachments'),
+    companion: exec => hasDesktopCompanion(ctx, exec?.agent),
   })
 
   for (const tool of tools) {

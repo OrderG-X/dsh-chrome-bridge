@@ -1,6 +1,6 @@
 import { t } from '../core/locale.js'
 import { hasCap } from '../core/ext.js'
-import { actionReceipt, blocksObservation, observeParam, observeResult, originOf, probeState, validateExpect, validateNavWait } from '../core/receipt.js'
+import { actionReceipt, blocksObservation, observeParam, observeResult, originOf, probeState, releaseSecretTokens, validateExpect, validateNavWait } from '../core/receipt.js'
 import { callInfo } from '../core/transport.js'
 import { defineTool, executeInScope, present, short, textOutput, WAIT_MAX_MS } from '../core/tooldef.js'
 import { isFrameRef } from '../features/frames.js'
@@ -213,7 +213,7 @@ export function buildBatch({ resolveTab, TAB }, tools) {
 
       const tabId = await resolveTab(tab)
       const [modernAct, modernWait] = await Promise.all([hasCap('actV1'), hasCap('inPageWait')])
-      const batch = { tabId, stopOnNav }
+      const batch = { tabId, stopOnNav, observe, secretTokens: [] }
       const store = callInfo.getStore()
       const lines = []
       let count = 0
@@ -301,11 +301,15 @@ export function buildBatch({ resolveTab, TAB }, tools) {
           }
         }
       })
-      if (count) lines.unshift(t('res.batch.completed', { count }))
-      if (stopped) lines.push(t('res.batch.stopped', { step: stopped.step, reason: short(stopped.reason, 300) }))
-      const observation = !suppressObservation && !batch.skipObservation && latest && originOf(latest.url)
-        ? await observeResult(tabId, latest, observe, batch.controlEpoch) : ''
-      return { text: lines.join('\n') + observation }
+      try {
+        if (count) lines.unshift(t('res.batch.completed', { count }))
+        if (stopped) lines.push(t('res.batch.stopped', { step: stopped.step, reason: short(stopped.reason, 300) }))
+        const observation = !suppressObservation && !batch.skipObservation && latest && originOf(latest.url)
+          ? await observeResult(tabId, latest, observe, batch.controlEpoch, batch.secretTokens) : ''
+        return { text: lines.join('\n') + observation }
+      } finally {
+        await releaseSecretTokens(tabId, batch.secretTokens)
+      }
     },
   })
 }

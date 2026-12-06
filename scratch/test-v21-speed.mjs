@@ -14,10 +14,14 @@ import { boot, getOps } from '../plugin/vendor/extension/sw/boot.js'
 import { handle } from '../plugin/vendor/extension/sw/dispatch.js'
 import { addProtectedSite, removeProtectedSite, resetConfirm } from '../plugin/vendor/extension/sw/confirm.js'
 import { setCursorPace, setShowCursor, releaseTab } from '../plugin/vendor/extension/sw/popup-api.js'
-import { receiptOf, rememberSecrets } from '../plugin/vendor/extension/sw/page-access.js'
+import { getRecentSecrets, makeSecretRedactor, receiptOf, rememberSecrets } from '../plugin/vendor/extension/sw/page-access.js'
 import { callInfo } from '../plugin/core/transport.js'
 import { expectedDocId } from '../plugin/refs.js'
 import { apply } from '../plugin/index.js'
+import { hasDesktopCompanion, downloadHint } from '../plugin/core/companion.js'
+import { chooserNote, uploadError } from '../plugin/core/upload.js'
+import { setPluginLocale } from '../plugin/core/locale.js'
+import { isAxRef } from '../plugin/vendor/extension/sw/ref-space.js'
 
 const tick = () => new Promise((r) => setImmediate(r))
 const noop = async () => {}
@@ -367,7 +371,7 @@ async function createBridgeWorld(t, { url = 'https://app.example.org/home', titl
   const chrome = {
     runtime: {
       id: 'dsh-v21-test',
-      getManifest: () => ({ version: '2.1.2' }),
+      getManifest: () => ({ version: '2.2.0' }),
       getURL: (p) => `chrome-extension://dsh-v21-test/${p}`,
       connectNative: () => port,
       onMessage: event(),
@@ -481,6 +485,7 @@ async function createBridgeWorld(t, { url = 'https://app.example.org/home', titl
       if (nextTitle !== undefined) tabTitle = nextTitle
       page.bumpDocument(nextUrl, nextTitle)
     },
+    setTitle(nextTitle) { tabTitle = page.doc.title = nextTitle },
     onCdp: null,
   }
 
@@ -593,6 +598,7 @@ test('1. version().caps, DETACH_IDLE_MS=300s, and parallel ensure() CDP enables'
   const ver = await w.request('version')
   assert.deepEqual(ver.caps, {
     actV1: true, navLifecycle: true, fastScroll: true, inPageWait: true, swDrag: true, snapshotV2: true, cursorPace: true,
+    closedShadowV1: true, frameReceiptV1: true,
   })
   const inflight = []
   let maxConcurrent = 0
@@ -3702,6 +3708,7 @@ test('28. AX names are bounded, redacted, and used only for unnamed explicit sna
   page.doc.body.append(secret)
   for (let i = 0; i < 17; i++) page.doc.body.append(page.makeEl('BUTTON', { id: `icon-${i}` }))
   let descriptions = 0
+  const initialFrames = S.frameGeneration.get(1)
   w.onCdp = (method, params) => {
     if (method === 'Runtime.evaluate' && params.objectGroup) {
       const el = vm.runInContext(params.expression, page.ctx)
@@ -3714,6 +3721,7 @@ test('28. AX names are bounded, redacted, and used only for unnamed explicit sna
     }
     if (method === 'Accessibility.getPartialAXTree') {
       assert.equal(params.fetchRelatives, false)
+      if (params.backendNodeId === 1) w.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Page.frameAttached', { frameId: 'unrelated-ad' })
       if (params.backendNodeId === 2) throw new Error('AX unavailable for this node')
       return { nodes: [{ backendDOMNodeId: params.backendNodeId, name: { value: `Icon ${params.backendNodeId} AxLocalSecret AxRecentSecret` } }] }
     }
@@ -3725,6 +3733,8 @@ test('28. AX names are bounded, redacted, and used only for unnamed explicit sna
   assert.doesNotMatch(view.text, /AxLocalSecret|AxRecentSecret/)
   assert.equal(axCalls().length, 15)
   assert.equal(descriptions, 15)
+  assert.notEqual(S.frameGeneration.get(1), initialFrames, 'the unrelated iframe attached during AX name lookup')
+  assert.equal(w.calls.filter(call => call.method === 'DOM.getDocument').length, 0)
   assert.ok(axCalls().every(call => call.method === 'Accessibility.getPartialAXTree'))
   assert.equal(w.calls.filter(call => call.method === 'Runtime.releaseObjectGroup').length, 1)
   await w.request('snapshotScan', { tabId: 1, autoObserve: true, expectedOrigin: 'https://app.example.org' })
@@ -3793,7 +3803,7 @@ test('30. v2.1.2 review closures: dynamic timers/placeholders/id toggles stay cl
   await assert.rejects(w.run('browser_click', { ref: actionRef, observe: 'none' }), /TARGET_CHANGED/)
   assert.equal(presses(), 3)
 
-  // addAxNames must propagate pause/release errors (without re-touching Chrome) and subframe nav errors (still releasing objectGroup)
+  // AX names must propagate pause/release errors and frame changes when protection is enabled.
   const icon = page.makeEl('BUTTON', { id: 'ax-cancel-icon' })
   page.doc.body.append(icon)
   w.onCdp = (method, params) => {
@@ -3809,6 +3819,7 @@ test('30. v2.1.2 review closures: dynamic timers/placeholders/id toggles stay cl
   await assert.rejects(w.request('snapshotScan', { tabId: 1 }), /放开|停止|页面已变化/)
   S.paused = false
 
+  await addProtectedSite('unrelated.example.org')
   const releasesBefore = w.calls.filter(call => call.method === 'Runtime.releaseObjectGroup').length
   w.onCdp = (method, params) => {
     if (method === 'Runtime.evaluate' && params.objectGroup) {
@@ -3822,10 +3833,874 @@ test('30. v2.1.2 review closures: dynamic timers/placeholders/id toggles stay cl
   }
   await assert.rejects(w.request('snapshotScan', { tabId: 1 }), /页面已变化/)
   assert.equal(w.calls.filter(call => call.method === 'Runtime.releaseObjectGroup').length, releasesBefore + 1, 'objectGroup must still be released when frame changes')
+  await removeProtectedSite('unrelated.example.org')
   w.onCdp = null
 
   // formatRedactedRow must preserve diff prefixes ([+] / [~] / [-]) on non-raw cross-origin rows
   const { formatRedactedRow } = await import('../plugin/vendor/extension/sw/frames.js')
   const red = formatRedactedRow({ ref: 50001, line: '[+] [50001] button "SecretToken"' }, s => s.replaceAll('SecretToken', '••••'), u => u, 'interactive', true)
   assert.equal(red.line, '[+] [50001] button "••••"')
+})
+
+test('31. v2.2 closed shadow snapshots bind CDP action targets to the current document and session', async (t) => {
+  const w = await createBridgeWorld(t)
+  await setCursorPace('off', 'test')
+  const { page } = w
+  const host = page.makeEl('widget-host', { id: 'closed-host' })
+  const record = page.makeEl('div', { 'data-row-key': 'record-A' })
+  const timer = page.makeEl('button', { 'aria-label': 'Skip 0:12' })
+  const button = page.makeEl('button', { 'aria-label': 'Activate AXRecentSecret' })
+  const secret = page.makeEl('input', { type: 'password', name: 'login-password', 'aria-label': 'AXExistingSecret' })
+  const custom = page.makeEl('div', { 'aria-label': 'Pointer deck' })
+  custom.style.cursor = 'pointer'
+  const transparent = page.makeEl('input', { type: 'checkbox', 'aria-label': 'Transparent checkbox' })
+  transparent.style.opacity = '0'
+  transparent.checkVisibility = ({ checkOpacity }) => !checkOpacity
+  button.rect = { left: 20, top: 20, right: 140, bottom: 52, width: 120, height: 32 }
+  secret.rect = { left: 20, top: 80, right: 140, bottom: 112, width: 120, height: 32 }
+  secret.value = 'AXExistingSecret'
+  rememberSecrets(1, 'https://app.example.org', ['AXRecentSecret'])
+  page.doc.body.append(record, page.makeEl('button', { 'aria-label': 'Main control' }))
+  record.append(host)
+  const root = { mode: 'closed', host, getElementById: () => null,
+    elementFromPoint: (x, y) => y >= 70 ? secret : x > 145 ? timer : button }
+  let overlay = false
+  let mutateBeforePress = false
+  const domHit = page.doc.elementFromPoint
+  page.doc.elementFromPoint = (x, y) => overlay ? page.doc.body : y < 120 ? host : domHit(x, y)
+  timer.rect = { left: 150, top: 20, right: 240, bottom: 52, width: 90, height: 32 }
+  const noncontrols = [
+    page.makeEl('div', { tabindex: '-1', 'aria-label': 'Negative tab index' }),
+    page.makeEl('div', { contenteditable: 'false', 'aria-label': 'Not editable' }),
+    page.makeEl('div', { role: 'dialog', tabindex: '0', 'aria-label': 'Dialog container' }),
+    page.makeEl('a', { 'aria-label': 'Anchor without destination' }),
+    ...Array.from({ length: 61 }, () => page.makeEl('button', { 'aria-label': 'Transparent noise' })),
+  ]
+  for (const element of noncontrols.slice(4)) element.style.opacity = '0'
+  let overlayOnFocus = false
+  const extras = Array.from({ length: 61 }, () => page.makeEl('button', { 'aria-label': 'Extra control' }))
+  for (const element of [button, secret, timer, custom, transparent, ...noncontrols, ...extras]) {
+    element.isConnected = true
+    element.getRootNode = () => root
+    element.getAttributeNames = () => [...element.attrs.keys()]
+    element.focus = () => {
+      root.activeElement = element
+      page.doc.activeElement = host
+      if (overlayOnFocus) overlay = true
+    }
+  }
+  const testsById = new Map([[4, button], [5, secret], [6, timer], [7, custom], [8, transparent],
+    ...noncontrols.map((element, i) => [20 + i, element]), ...extras.map((element, i) => [200 + i, element])])
+  const nodes = new Map([
+    [1, { nodeType: 9, nodeName: '#document', backendNodeId: 1, nodeId: 1, childNodeCount: 1 }],
+    [2, { nodeType: 1, nodeName: 'WIDGET-HOST', backendNodeId: 2, childNodeCount: 0,
+      shadowRoots: [{ nodeType: 11, nodeName: '#document-fragment', backendNodeId: 3, shadowRootType: 'closed', childNodeCount: 2 }] }],
+    [4, { nodeType: 1, nodeName: 'BUTTON', backendNodeId: 4 }],
+    [5, { nodeType: 1, nodeName: 'INPUT', backendNodeId: 5, attributes: ['type', 'password', 'value', secret.value] }],
+    [6, { nodeType: 1, nodeName: 'BUTTON', backendNodeId: 6 }],
+  ])
+  for (const [id, element] of [...testsById].slice(3)) {
+    nodes.set(id, { nodeType: 1, nodeName: element.tagName, backendNodeId: id, attributes: [...element.attrs].flat() })
+  }
+  let failDoc = false
+  let oversized = false
+  let invalidNode = false
+  let frameChurn = false
+  let capControls = false
+  let failSecret = false
+  let submitEffect
+  w.onCdp = async (method, params) => {
+    const id = params.backendNodeId
+    if (method === 'Runtime.evaluate' && params.objectGroup) return { result: { objectId: 'unnamed-main' } }
+    if (method === 'Accessibility.getPartialAXTree') {
+      w.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Page.frameAttached', { frameId: 'ad-during-ax-name' })
+      return { nodes: [{ backendDOMNodeId: id, name: { value: 'Main AX name' } }] }
+    }
+    if (method === 'DOM.getDocument') {
+      assert.deepEqual(params, { depth: 0, pierce: true })
+      if (failDoc) throw new Error('Unsupported')
+      return { root: nodes.get(1) }
+    }
+    if (method === 'DOM.describeNode') {
+      if (params.objectId === 'unnamed-main') return { node: { backendNodeId: 98 } }
+      if (params.nodeId === 2) return { node: nodes.get(2) }
+      if (id === 1) {
+        const branch = Array.from({ length: 1600 }, (_, i) => ({ nodeType: oversized ? 1 : i % 2 ? 1 : 3,
+          nodeName: oversized || i % 2 ? 'DIV' : '#text', backendNodeId: 1000 + i, childNodeCount: oversized ? 1 : 0 }))
+        if (invalidNode) branch.unshift({ nodeType: 1, nodeName: 'DIV', backendNodeId: 95, childNodeCount: 1 })
+        return { node: { children: [...branch, nodes.get(2)] } }
+      }
+      if (id === 95) throw new Error('No node with given id')
+      if (id === 3) {
+        if (frameChurn) w.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Page.frameAttached', { frameId: 'ad' })
+        return { node: { children: capControls ? [...extras.map((_, i) => nodes.get(200 + i)), nodes.get(5)]
+          : [...noncontrols.map((_, i) => nodes.get(20 + i)), ...[4, 5, 6, 7, 8].map(i => nodes.get(i))] } }
+      }
+      if (id === 4 && !button.isConnected) throw new Error('No node with given id')
+      return { node: nodes.get(id) }
+    }
+    if (method === 'DOM.resolveNode') {
+      if (id === 4 && invalidNode) throw new Error('Node disappeared during scan')
+      if (id === 5 && failSecret) throw new Error('Password node could not be verified')
+      return { object: { objectId: String(id) } }
+    }
+    if (method === 'Runtime.callFunctionOn') {
+      page.sandbox.closedTestNode = testsById.get(Number(params.objectId))
+      page.sandbox.closedTestArgs = params.arguments[0].value
+      return { result: { value: await page.evalExpr(`(${params.functionDeclaration}).call(closedTestNode, closedTestArgs)`) } }
+    }
+    if (method === 'DOM.getBoxModel') {
+      const { left, top, right, bottom } = testsById.get(id).rect
+      return { model: { border: [left, top, right, top, right, bottom, left, bottom] } }
+    }
+    if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseMoved' && mutateBeforePress) {
+      button.setAttribute('aria-label', 'Repurposed control')
+    }
+    if (method === 'Input.insertText' && root.activeElement === secret) {
+      secret.value += params.text
+      return {}
+    }
+    if (method === 'Input.dispatchKeyEvent' && params.key === 'Backspace' && params.type === 'rawKeyDown') {
+      assert.equal(secret._selected, true)
+      secret.value = ''
+      return {}
+    }
+    if (method === 'Input.dispatchKeyEvent' && params.key === 'Enter' && params.type === 'keyDown') {
+      submitEffect?.()
+      return {}
+    }
+  }
+  const read = (source, extra) => w.run('browser_read', { what: 'snapshot', source, ...extra })
+  const presses = () => w.calls.filter(c => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mousePressed').length
+  const rootReads = () => w.calls.filter(c => c.method === 'DOM.getDocument').length
+  assert.doesNotMatch((await read()).text, /closed-shadow/)
+  assert.equal(rootReads(), 0)
+  const echo = page.makeEl('button', { 'aria-label': 'Main echo AXExistingSecret' })
+  const openPassword = page.makeEl('input', { type: 'password' })
+  openPassword.value = 'ExistingSecret'
+  page.doc.body.append(echo, openPassword, page.makeEl('button'))
+  w.setTab('https://app.example.org/home?echo=AXExistingSecret', 'Title AXExistingSecret')
+  const generationBeforeAx = S.frameGeneration.get(1)
+  const shown = (await read('ax')).text
+  const clicked = Number(shown.match(/\[(\d+)\] button "Activate ••••" \(closed-shadow\)/)?.[1])
+  const typed = Number(shown.match(/\[(\d+)\] textbox "••••" \(closed-shadow\)/)?.[1])
+  assert.ok(isAxRef(clicked) && isAxRef(typed), shown)
+  const timerRef = Number(shown.match(/\[(\d+)\] button "Skip 0:12"/)?.[1])
+  assert.ok(isAxRef(timerRef))
+  assert.match(shown, /Main echo ••••/)
+  assert.match(shown, /Title ••••/)
+  assert.match(shown, /button "Main AX name"/)
+  assert.notEqual(S.frameGeneration.get(1), generationBeforeAx)
+  assert.match(shown, /\[\d+\] clickable "Pointer deck" \(closed-shadow\)/)
+  assert.match(shown, /\[\d+\] checkbox "Transparent checkbox" \(closed-shadow\)/)
+  assert.match(shown, /\?echo=••••/)
+  assert.doesNotMatch(shown, /Negative tab index|Not editable|Dialog container|Anchor without destination|Transparent noise|reached its limit/)
+  assert.doesNotMatch(shown, /AXExistingSecret|AXRecentSecret/)
+  assert.doesNotMatch(JSON.stringify([...S.axRefs]), /AXExistingSecret|AXRecentSecret/)
+  assert.doesNotMatch(JSON.stringify([...S.frameSnapshots]), /AXExistingSecret|AXRecentSecret/)
+  assert.equal(w.calls.filter(c => c.method === 'DOM.describeNode' && c.params.backendNodeId >= 1000).length, 0)
+  assert.equal(rootReads(), 1)
+  const domAfterAx = (await read('dom')).text
+  assert.match(domAfterAx, /Main echo ••••/)
+  assert.doesNotMatch(domAfterAx, /AXExistingSecret|Main echo AX/)
+  assert.equal(rootReads(), 1)
+  const firstPage = (await read('ax', { limit: 1 })).text
+  const cursor = Number(firstPage.match(/cursor=(\d+)/)?.[1])
+  assert.ok(cursor)
+  assert.match((await read('ax', { cursor })).text, /closed-shadow/)
+  assert.equal(rootReads(), 2)
+  assert.match((await read('ax', { diff: true })).text, /no changes/i)
+  await w.request('snapshotScan', { tabId: 1, source: 'ax', autoObserve: true, expectedOrigin: 'https://app.example.org' })
+  assert.equal(rootReads(), 3)
+  await w.run('browser_input', { action: 'focus', ref: typed, observe: 'none' })
+  assert.equal(root.activeElement, secret)
+  const opsBeforeType = w.opLog.length
+  const typedReply = await w.run('browser_input', { action: 'type', ref: typed, text: 'NewAxPassword!', clear: true })
+  assert.equal(secret.value, 'NewAxPassword!')
+  assert.match(typedReply.text, /Closed shadow field .* = ••••.*value updated/)
+  assert.doesNotMatch(typedReply.text, /NewAxPassword!|unchanged/i)
+  assert.equal(w.opLog.slice(opsBeforeType).some(c => c.op === 'snapshotScan'), false)
+  const cached = S.recentSecrets.get(1)
+  assert.ok(cached.values.size)
+  for (const value of cached.values) assert.notEqual(typeof value, 'string')
+  assert.doesNotMatch(JSON.stringify([...cached.values]), /NewAxPassword!/)
+  submitEffect = () => { secret.value = '' }
+  const submitClears = await w.run('browser_input', { action: 'type', ref: typed, text: 'ClearedOnEnter!', clear: true, submit: true })
+  assert.equal(secret.value, '')
+  assert.match(submitClears.text, /Closed shadow field .*\(value updated\)/)
+  assert.doesNotMatch(submitClears.text, / = ••••|ClearedOnEnter!/)
+  submitEffect = undefined
+  const inputsBeforeOverlay = w.calls.filter(c => c.method === 'Input.insertText' || c.method === 'Input.dispatchKeyEvent').length
+  overlayOnFocus = true
+  await assert.rejects(w.run('browser_input', { action: 'type', ref: typed, text: 'Blocked', clear: true, submit: true }), /occluded/)
+  assert.equal(w.calls.filter(c => c.method === 'Input.insertText' || c.method === 'Input.dispatchKeyEvent').length, inputsBeforeOverlay)
+  overlayOnFocus = overlay = false
+  for (const action of ['fill', 'check', 'select', 'scroll', 'upload']) {
+    await assert.rejects(w.run('browser_input', { action, ref: typed }), { code: 'CLOSED_SHADOW_UNSUPPORTED_ACTION' })
+  }
+  await assert.rejects(w.run('browser_fill', { fields: [{ ref: typed, value: 'Blocked' }] }), { code: 'CLOSED_SHADOW_UNSUPPORTED_ACTION' })
+  await assert.rejects(w.run('browser_screenshot', { mode: 'element', ref: typed }), { code: 'CLOSED_SHADOW_UNSUPPORTED_ACTION' })
+  await assert.rejects(getOps().act({ kind: 'scroll', tabId: 1, ref: typed }), /CLOSED_SHADOW_UNSUPPORTED_ACTION/)
+  await w.run('browser_input', { action: 'hover', ref: clicked, observe: 'none' })
+  const click = (ref, session) => w.run('browser_click', { ref, observe: 'none' }, session)
+  record.setAttribute('data-row-key', 'record-B')
+  await assert.rejects(getOps().act({ kind: 'clickRef', tabId: 1, ref: clicked, refOwner: S.axRefs.get(clicked).owner }), /TARGET_CHANGED/)
+  assert.equal(presses(), 0)
+  record.setAttribute('data-row-key', 'record-A')
+  timer.setAttribute('aria-label', 'Skip 0:11')
+  let instant = false
+  timer.scrollIntoView = ({ behavior }) => { instant = behavior === 'instant' }
+  await click(timerRef)
+  assert.ok(instant)
+  await click(clicked)
+  assert.equal(presses(), 2)
+  assert.equal(w.calls.filter(c => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mouseReleased').length, 2)
+  await w.run('browser_read', { what: 'snapshot' }, 'other-session')
+  await assert.rejects(click(clicked, 'other-session'), /no longer valid/)
+  overlay = true
+  await assert.rejects(click(clicked), /occluded/)
+  overlay = false
+  mutateBeforePress = true
+  await assert.rejects(click(clicked), /changed/i)
+  mutateBeforePress = false
+  const renamed = Number((await read('ax')).text.match(/\[(\d+)\] button "Repurposed control"/)?.[1])
+  assert.ok(isAxRef(renamed))
+  button.isConnected = false
+  await assert.rejects(click(renamed), /no longer valid/)
+  assert.equal(presses(), 2)
+  invalidNode = frameChurn = true
+  assert.match((await read('ax')).text, /closed-shadow[\s\S]*could not be read/)
+  invalidNode = frameChurn = false
+  assert.match((await read('ax', { selector: '#closed-host' })).text, /closed-shadow/)
+  w.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Page.frameNavigated', {
+    frame: { id: 'main-frame', loaderId: 'next', url: 'https://app.example.org/home' },
+  })
+  assert.equal(S.axRefs.size, 0)
+  assert.equal(S.recentSecrets.size, 0)
+  await assert.rejects(click(typed), /no longer valid/)
+  assert.equal(presses(), 2)
+  oversized = true
+  secret.value = 'HiddenBeyondNodeBudget'
+  echo.setAttribute('aria-label', 'Main echo ' + secret.value)
+  const exhausted = (await read('ax')).text
+  assert.match(exhausted, /reached its limit/)
+  assert.doesNotMatch(exhausted, /HiddenBeyondNodeBudget|Main echo/)
+  assert.doesNotMatch(JSON.stringify([...S.frameSnapshots]), /HiddenBeyondNodeBudget/)
+  oversized = false
+  failDoc = true
+  assert.match((await read('ax')).text, /could not be read/)
+  const beforeDenied = rootReads()
+  await addProtectedSite('app.example.org')
+  await assert.rejects(getOps().snapshotScan({ tabId: 1, source: 'ax' }), /USER_DENIED_SENSITIVE/)
+  assert.equal(rootReads(), beforeDenied)
+
+  await removeProtectedSite('app.example.org')
+  failDoc = false
+  w.setTab('https://app.example.org/cap', 'Closed scan cap')
+  w.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Page.frameNavigated', {
+    frame: { id: 'main-frame', loaderId: 'closed-cap', url: 'https://app.example.org/cap' },
+  })
+  capControls = true
+  secret.value = 'PasswordAfterSixty'
+  echo.setAttribute('aria-label', 'Main echo ' + secret.value)
+  w.setTitle('Title ' + secret.value)
+  const capped = (await read('ax')).text
+  assert.equal(capped.match(/\(closed-shadow\)/g)?.length, 60)
+  assert.match(capped, /Main echo ••••/)
+  assert.match(capped, /reached its limit/)
+  const rootReadsAfterCap = rootReads()
+  const domAfterCap = (await read('dom')).text
+  assert.match(domAfterCap, /Main echo ••••/)
+  for (const text of [capped, domAfterCap, JSON.stringify([...S.frameSnapshots])]) {
+    assert.doesNotMatch(text, /PasswordAfterSixty/)
+  }
+  assert.equal(rootReads(), rootReadsAfterCap)
+
+  failSecret = true
+  secret.value = 'UnverifiedClosedValue'
+  echo.setAttribute('aria-label', 'Main echo ' + secret.value)
+  w.setTitle('Title ' + secret.value)
+  const unverified = await w.request('snapshotScan', { tabId: 1, source: 'ax', diff: true })
+  assert.doesNotMatch(JSON.stringify(unverified), /UnverifiedClosedValue|Main echo/)
+  assert.doesNotMatch(JSON.stringify([...S.frameSnapshots]), /UnverifiedClosedValue/)
+  const rootReadsAfterFailure = rootReads()
+  assert.doesNotMatch((await read('dom')).text, /UnverifiedClosedValue|Main echo/)
+  assert.equal(rootReads(), rootReadsAfterFailure)
+
+  failSecret = capControls = false
+  const pinRef = Number((await read('ax')).text.match(/\[(\d+)\] textbox "••••" \(closed-shadow\)/)?.[1])
+  assert.ok(isAxRef(pinRef))
+  submitEffect = () => {
+    const destination = 'https://app.example.org/complete?pin=' + secret.value
+    w.setTab(destination, 'Accepted PIN ' + secret.value)
+    w.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Page.frameNavigated', {
+      frame: { id: 'main-frame', loaderId: 'pin-complete', url: destination },
+    })
+  }
+  const pinReceipt = await w.run('browser_input', { action: 'type', ref: pinRef, text: '4827', clear: true, submit: true })
+  assert.match(pinReceipt.text, /Accepted PIN ••••/)
+  assert.match(pinReceipt.text, /\/complete\?pin=••••/)
+  assert.doesNotMatch(pinReceipt.text, /4827/)
+
+  const pinRef2 = Number((await read('ax')).text.match(/\[(\d+)\] textbox "••••" \(closed-shadow\)/)?.[1])
+  assert.ok(isAxRef(pinRef2))
+  submitEffect = () => {
+    const destination = 'https://app.example.org/done?pin=' + secret.value
+    echo.setAttribute('aria-label', 'Done echo ' + secret.value)
+    w.setTab(destination, 'Done PIN ' + secret.value)
+    w.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Page.frameNavigated', {
+      frame: { id: 'main-frame', loaderId: 'pin-page', url: destination },
+    })
+  }
+  const pinPageReceipt = await w.run('browser_input', { action: 'type', ref: pinRef2, text: '7391', clear: true, submit: true, observe: 'page' })
+  assert.match(pinPageReceipt.text, /Done PIN ••••/)
+  assert.match(pinPageReceipt.text, /\/done\?pin=••••/)
+  assert.match(pinPageReceipt.text, /Done echo ••••/)
+  assert.doesNotMatch(pinPageReceipt.text, /7391/)
+  assert.equal(S.actionSecrets.size, 0, 'action secretToken must be consumed once observe=page finishes')
+
+  // Astra R4 #1, #2, #3 + R5 #1, #3, #4, #5, #6: separate type (with consecutive spaces) then click submit whose label echoes PIN + concurrent isolation + missing token skip + stopOnNav=false batch step 2 + alert preserves unverified doc
+  const submitBtn = page.makeEl('button', { id: 'pin-submit', 'aria-label': 'Submit PIN' })
+  submitBtn.rect = { left: 20, top: 200, right: 140, bottom: 232, width: 120, height: 32 }
+  page.doc.body.append(submitBtn)
+  let onMainClick
+  const origOnCdp31 = w.onCdp
+  w.onCdp = async (method, params) => {
+    const res = await origOnCdp31(method, params)
+    if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased') onMainClick?.()
+    return res
+  }
+  const snapBeforeSep = (await read('ax')).text
+  const pinRef3 = Number(snapBeforeSep.match(/\[(\d+)\] textbox "••••" \(closed-shadow\)/)?.[1])
+  assert.ok(isAxRef(pinRef3))
+  await w.run('browser_input', { action: 'type', ref: pinRef3, text: '61  94', clear: true, observe: 'none' })
+  submitBtn.setAttribute('aria-label', 'Confirm 61 94')
+  onMainClick = () => {
+    const destination = 'https://app.example.org/after-click?pin=61+94'
+    echo.setAttribute('aria-label', 'Click echo 61 94')
+    w.setTab(destination, 'Click PIN 61 94')
+    w.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Page.frameNavigated', {
+      frame: { id: 'main-frame', loaderId: 'pin-click', url: destination },
+    })
+  }
+  const sepClick = await w.run('browser_click', { selector: '#pin-submit', observe: 'page' })
+  onMainClick = undefined
+  submitBtn.setAttribute('aria-label', 'Submit PIN')
+  assert.match(sepClick.text, /Click PIN ••••/)
+  assert.match(sepClick.text, /\/after-click\?pin=••••/)
+  assert.match(sepClick.text, /Click echo ••••/)
+  assert.doesNotMatch(sepClick.text, /61\s+94/)
+  assert.equal(S.actionSecrets.size, 0)
+
+  // Missing/cleared secretToken skips autoObserve instead of leaking landing page
+  const missingObs = await w.request('snapshotScan', {
+    tabId: 1, mode: 'page', autoObserve: true, expectedOrigin: 'https://app.example.org', secretTokens: ['missing-token'],
+  })
+  assert.equal(missingObs.skipped, true)
+
+  // Alert dialog does not clear unverified closed-shadow doc mark and hides unverified receipt metadata
+  const { markClosedSecretsUnverified: markUnv31, hasUnverifiedClosedSecrets: hasUnv31, clearClosedSecretsUnverified: clearUnv31 } =
+    await import('../plugin/vendor/extension/sw/recent-secrets.js')
+  markUnv31(1, 'https://app.example.org', 'unv-alert-doc')
+  onMainClick = () => { S.dialogs.set(1, { type: 'alert', message: 'Alert LeakSecret' }) }
+  const alertClick = await w.run('browser_click', { selector: '#pin-submit', observe: 'none' })
+  onMainClick = undefined
+  S.dialogs.delete(1)
+  assert.doesNotMatch(alertClick.text, /LeakSecret/)
+  assert.equal(hasUnv31(1, 'https://app.example.org', 'unv-alert-doc'), true, 'alert dialog must preserve unverified doc mark')
+  clearUnv31(1)
+
+  // Concurrent snapshot on same tab cannot consume another action's secretToken
+  const raceScan = await w.request('snapshotScan', { tabId: 1, source: 'ax' })
+  const pinRef4 = Number(raceScan.lines.join('\n').match(/\[(\d+)\] textbox "••••" \(closed-shadow\)/)?.[1])
+  assert.ok(isAxRef(pinRef4))
+  submitEffect = () => {
+    const destination = 'https://app.example.org/race?pin=' + secret.value
+    echo.setAttribute('aria-label', 'Race echo ' + secret.value)
+    w.setTab(destination, 'Race PIN ' + secret.value)
+    w.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Page.frameNavigated', {
+      frame: { id: 'main-frame', loaderId: 'pin-race', url: destination },
+    })
+  }
+  const raceAct = await w.request('act', { tabId: 1, kind: 'type', ref: pinRef4, text: '8253', clear: true, submit: true, receipt: true })
+  assert.ok(raceAct.secretToken)
+  // Unrelated snapshot without secretToken does not consume raceAct.secretToken
+  await w.request('snapshotScan', { tabId: 1, mode: 'page' })
+  assert.equal(S.actionSecrets.has(raceAct.secretToken), true)
+  const ownObs = await w.request('snapshotScan', { tabId: 1, mode: 'page', autoObserve: true, expectedOrigin: 'https://app.example.org', secretTokens: [raceAct.secretToken] })
+  assert.doesNotMatch(JSON.stringify(ownObs), /8253/)
+  assert.equal(S.actionSecrets.has(raceAct.secretToken), false)
+
+  // Batch with stopOnNav=false: step 1 submits closed PIN & navigates same-origin, step 2 receipt & trailing observe=page both redact PIN
+  const pinRef5 = Number((await read('ax')).text.match(/\[(\d+)\] textbox "••••" \(closed-shadow\)/)?.[1])
+  submitEffect = () => {
+    const destination = 'https://app.example.org/batch-done?pin=' + secret.value
+    echo.setAttribute('aria-label', 'Batch echo ' + secret.value)
+    w.setTab(destination, 'Batch PIN ' + secret.value)
+    w.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Page.frameNavigated', {
+      frame: { id: 'main-frame', loaderId: 'pin-batch', url: destination },
+    })
+  }
+  onMainClick = () => {
+    w.setTitle('Step2 PIN 3518')
+  }
+  const batchPin = await w.run('browser_batch', {
+    steps: [
+      { action: 'type', ref: pinRef5, text: '3518', clear: true, submit: true },
+      { action: 'click', selector: '#pin-submit' },
+    ],
+    stopOnNav: false,
+    observe: 'page',
+  })
+  onMainClick = undefined
+  assert.match(batchPin.text, /Batch PIN ••••/)
+  assert.match(batchPin.text, /Step2 PIN ••••/)
+  assert.match(batchPin.text, /\/batch-done\?pin=••••/)
+  assert.match(batchPin.text, /Batch echo ••••/)
+  assert.doesNotMatch(batchPin.text, /3518/)
+  assert.equal(S.actionSecrets.size, 0)
+  w.onCdp = origOnCdp31
+})
+
+test('32. v2.2 macOS companion detection and native-dialog hints are optional and localized', () => {
+  let lookups = 0
+  const companion = { tools: { get(name, scope) { lookups++; return name === 'desktop_observe' && scope === 'agent' ? {} : undefined } } }
+  assert.equal(hasDesktopCompanion(companion, 'agent', 'linux'), false)
+  assert.equal(lookups, 0)
+  assert.equal(hasDesktopCompanion(companion, 'agent', 'darwin'), true)
+  assert.equal(hasDesktopCompanion(companion, 'another-agent', 'darwin'), false)
+  assert.equal(hasDesktopCompanion({ get tools() { throw new Error('Uninjected') } }, 'agent', 'darwin'), false)
+  for (const locale of ['zh', 'en', 'ru']) {
+    setPluginLocale(locale)
+    const msg = new Error('FILE_ACCESS_OFF chrome://extensions')
+    assert.match(uploadError(msg, false, true).message, /desktop_observe[\s\S]*desktop_click/)
+    assert.doesNotMatch(uploadError(msg, false, false).message, /desktop_observe/)
+    assert.match(chooserNote({ fileChooser: { folder: true } }, 1, true), /desktop_observe/)
+    assert.doesNotMatch(chooserNote({ fileChooser: { folder: true } }, 1, false), /desktop_observe/)
+    assert.match(downloadHint(true), /desktop_observe/)
+    assert.equal(downloadHint(false), '')
+  }
+  setPluginLocale('en')
+})
+
+test('33. v2.2 cross-site action receipts scan only the target document and fail closed', async (t) => {
+  const w = await createBridgeWorld(t)
+  await setCursorPace('off', 'test')
+  const { frameAction, scanPage } = await import('../plugin/vendor/extension/sw/frames.js')
+  const childUrl = 'https://frames.example.net/form'
+  const child = makePage(childUrl, 'Form')
+  const sibling = makePage('https://sibling.example.net/', 'Sibling')
+  child.doc.hasFocus = () => false
+  const childWin = vm.runInContext('window', child.ctx)
+  const siblingWin = vm.runInContext('window', sibling.ctx)
+  const mainWin = { frames: [childWin, siblingWin] }
+  mainWin.parent = mainWin.top = mainWin
+  child.sandbox.parent = child.sandbox.top = sibling.sandbox.parent = sibling.sandbox.top = mainWin
+  const checkbox = child.makeEl('input', { type: 'checkbox', 'aria-label': 'Accept' })
+  const field = child.makeEl('input', { 'aria-label': 'First name' })
+  const password = child.makeEl('input', { type: 'password', 'aria-label': 'Password' })
+  const button = child.makeEl('button', { 'aria-label': 'Add result' })
+  const echo = child.makeEl('button', { 'aria-label': 'Echo' })
+  const heading = child.makeEl('h2', {}, 'Original heading')
+  const status = child.makeEl('div', { role: 'status' }, 'Waiting')
+  const alert = child.makeEl('div', { role: 'alert' }, 'Original alert')
+  const message = child.makeEl('span', {}, 'Original message')
+  const mixed = child.makeEl('div')
+  const directText = { nodeType: 3, nodeValue: 'Original direct text' }
+  const icon = child.makeEl('span', {}, 'Status icon')
+  mixed.rect = { left: 160, top: 245, right: 280, bottom: 275, width: 120, height: 30 }
+  icon.rect = { ...mixed.rect }
+  mixed.append(icon)
+  Object.defineProperties(mixed, {
+    childNodes: { get: () => [directText, icon] },
+    innerText: { get: () => directText.nodeValue + ' ' + icon.innerText },
+  })
+  const select = child.makeEl('select', { 'aria-label': 'Color' })
+  select.options = [{ value: 'blue', textContent: 'Blue' }, { value: 'red', textContent: 'Red' }]
+  for (const [i, element] of [heading, status, alert, select, message].entries()) {
+    element.rect = { left: 160, top: 60 + i * 36, right: 280, bottom: 90 + i * 36, width: 120, height: 30 }
+  }
+  field.rect = { left: 20, top: 60, right: 140, bottom: 92, width: 120, height: 32 }
+  password.rect = { left: 20, top: 100, right: 140, bottom: 112, width: 120, height: 12 }
+  echo.rect = { left: 20, top: 170, right: 140, bottom: 202, width: 120, height: 32 }
+  button.rect = { left: 20, top: 120, right: 140, bottom: 152, width: 120, height: 32 }
+  child.doc.body.append(checkbox, field, password, button, echo, heading, status, alert, select, message, mixed)
+  sibling.doc.body.append(sibling.makeEl('button', { 'aria-label': 'Sibling never scanned' }))
+  const topMeta = { href: 'https://app.example.org/home', path: [], origin: 'https://app.example.org', width: 1280, height: 800 }
+  const meta = (href, path) => ({ href, path, origin: new URL(href).origin, width: 300, height: 240 })
+  const windows = () => [
+    { frameId: 0, documentId: 'main', result: topMeta },
+    ...(childDoc ? [{ frameId: 2, documentId: childDoc, result: meta(activeChildUrl, [0]) }] : []),
+    { frameId: 3, documentId: 'sibling', result: meta(sibling.sandbox.location.href, [1]) },
+  ]
+  let childDoc = 'first-child', activeChildUrl = childUrl, onPress
+  Object.defineProperty(child.sandbox, 'origin', { get: () => child.loc.origin })
+  const navigation = event()
+  child.sandbox.navigation = { currentEntry: { id: 'entry-1' }, addEventListener: (_, fn) => navigation.addListener(fn) }
+  const scanned = []
+  let onScan
+  const oldExec = w.chrome.scripting.executeScript
+  w.chrome.scripting.executeScript = async (spec) => {
+    if (spec.target?.allFrames && spec.world === 'ISOLATED') return windows()
+    if (spec.target?.allFrames && spec.func) return windows().map(frame => ({ ...frame, result: frame.result.href }))
+    if (spec.target?.frameIds) {
+      const result = windows().filter(frame => spec.target.frameIds.includes(frame.frameId))
+      if (spec.args?.[3] && result[0]?.frameId === 2) {
+        child.loc.href = activeChildUrl
+        result[0].result = await child.evalExpr(`(${spec.func})(...${JSON.stringify(spec.args)})`)
+      }
+      return result
+    }
+    if (spec.target?.documentIds?.includes('main')) {
+      const point = spec.args?.[2]
+      const childRect = { x: 300, y: 100, sx: 1, sy: 1, left: 300, top: 100, right: 600, bottom: 340, aligned: true }
+      const siblingRect = { ...childRect, x: 650, left: 650, right: 950 }
+      const result = String(spec.func).includes('isMasked') ? []
+        : point?.map ? { ok: true, x: point.x - childRect.x, y: point.y - childRect.y }
+        : point ? true : { ...topMeta, children: { 0: childRect, 1: siblingRect } }
+      return [{ frameId: 0, documentId: 'main', result }]
+    }
+    const doc = windows().find(frame => spec.target?.documentIds?.includes(frame.documentId))
+    if (!doc) return spec.target?.documentIds ? [] : oldExec(spec)
+    const page = doc.frameId === 2 ? child : sibling
+    const func = spec.func.name === 'frameAction' ? frameAction : scanPage
+    if (func === scanPage) {
+      scanned.push(doc.frameId)
+      await onScan?.()
+    }
+    return [{ ...doc, result: await page.evalExpr(`(${func})(...${JSON.stringify(spec.args)})`) }]
+  }
+  w.onCdp = (method, params) => {
+    if (method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed') {
+      onPress?.()
+      return {}
+    }
+    if (method === 'Input.insertText' && child.doc.activeElement) {
+      child.doc.activeElement.value += params.text
+      echo.setAttribute('aria-label', 'Echo ' + params.text)
+      return {}
+    }
+  }
+  const snap = await w.request('frameSnapshot', { tabId: 1, paths: [[0], [1]], scope: 'all' })
+  const ref = name => snap.groups[0].rows.find(row => row.line.includes('"' + name + '"')).ref
+  const toggleRef = ref('Accept'), addRef = ref('Add result'), fieldRef = ref('First name'), passwordRef = ref('Password'), selectRef = ref('Color')
+  await w.run('browser_read', { what: 'snapshot' })
+  const click = (ref, observe) => w.run('browser_click', { ref, observe })
+  const scanOnlyChild = () => { assert.deepEqual(scanned, [2, 2]); scanned.length = 0 }
+
+  scanned.length = 0
+  const opsBeforeLocal = w.opLog.length
+  const cdpBeforeLocal = w.calls.length
+  onPress = () => { checkbox.checked = !checkbox.checked }
+  assert.match((await click(toggleRef)).text, /Changes in the target cross-site frame[\s\S]*\[~\].*Accept/i)
+  scanOnlyChild()
+  onPress = () => child.doc.body.append(child.makeEl('button', { 'aria-label': 'Added inside target' }, '', { left: 170, top: 20, width: 120, height: 30 }))
+  assert.match((await click(addRef)).text, /Changes in the target cross-site frame[\s\S]*\[\+\].*Added inside target/i)
+  scanOnlyChild()
+  const filled = await w.run('browser_fill', { fields: [{ ref: fieldRef, value: 'Alice' }] })
+  assert.match(filled.text, /Changes in the target cross-site frame[\s\S]*\[~\].*Alice/i)
+  scanOnlyChild()
+  assert.equal(w.opLog.slice(opsBeforeLocal).some(c => c.op === 'snapshotScan'), false)
+  assert.equal(w.calls.slice(cdpBeforeLocal).some(c => c.method === 'Runtime.evaluate' && c.params.expression.includes('collectSecrets')), false)
+  const opsBeforePage = w.opLog.length
+  await click(toggleRef, 'page')
+  scanOnlyChild()
+  assert.equal(w.opLog.slice(opsBeforePage).filter(c => c.op === 'snapshotScan').length, 1)
+  password.addEventListener('change', () => {
+    echo.setAttribute('aria-label', 'Echo ' + password.value)
+  })
+  const typedPassword = await w.run('browser_input', { action: 'fill', ref: passwordRef, value: 'RecentlyTypedPassword!' })
+  assert.match(typedPassword.text, /••••/)
+  assert.doesNotMatch(typedPassword.text, /RecentlyTypedPassword!/)
+  scanOnlyChild()
+  onPress = () => password.focus()
+  const typeReply = await w.run('browser_input', { action: 'type', ref: passwordRef, text: 'NewlyTypedFrameSecret!' })
+  assert.match(typeReply.text, /••••/)
+  assert.doesNotMatch(typeReply.text, /NewlyTypedFrameSecret!/)
+  scanOnlyChild()
+  assert.equal(child.doc.hasFocus(), false)
+  onPress = () => { child.doc.activeElement = null }
+  const inputCount = w.calls.filter(c => c.method === 'Input.insertText').length
+  await assert.rejects(w.run('browser_input', { action: 'type', ref: fieldRef, text: 'No focus' }), { code: 'FRAME_REF_FOCUS' })
+  assert.equal(w.calls.filter(c => c.method === 'Input.insertText').length, inputCount)
+  assert.deepEqual(scanned.splice(0), [2])
+  onPress = () => field.focus()
+  field.value = ''
+  const otpType = await w.run('browser_input', { action: 'type', ref: fieldRef, text: '918274' })
+  assert.match(otpType.text, /••••/)
+  assert.doesNotMatch(otpType.text, /918274/)
+  scanOnlyChild()
+  field.addEventListener('change', () => { echo.setAttribute('aria-label', 'Code echo ' + field.value) })
+  const otpFill = await w.run('browser_input', { action: 'fill', ref: fieldRef, value: '527316' })
+  assert.match(otpFill.text, /••••/)
+  assert.doesNotMatch(otpFill.text, /918274|527316/)
+  scanOnlyChild()
+  onPress = () => {
+    child.doc.title = 'Updated document title'
+    heading.innerText = 'Updated heading'
+    status.innerText = 'Completed'
+    alert.innerText = 'New warning'
+    message.innerText = 'New body text'
+  }
+  const textDiff = (await click(addRef)).text
+  for (const changed of ['Updated document title', 'Updated heading', 'Completed', 'New warning', 'New body text']) {
+    assert.match(textDiff, new RegExp('\\[~\\].*' + changed))
+  }
+  scanOnlyChild()
+  password.value = 'PasswordBeforeABC'
+  let baselineToken
+  let beforeMatcher
+  onPress = () => {
+    const [token, baseline] = [...S.frameObservations].at(-1) || []
+    baselineToken = token
+    beforeMatcher = baseline?.protectedValues?.rules.find(rule => rule.equals(password.value))
+    password.value = 'PasswordAfterABCD'
+    status.innerText = 'Previous: PasswordBeforeABC; current: PasswordAfterABCD'
+  }
+  const maskedDiff = (await click(addRef)).text
+  assert.match(maskedDiff, /\[~\].*••••.*value updated/i)
+  assert.match(maskedDiff, /\[~\] Previous: ••••; current: ••••/)
+  assert.doesNotMatch(maskedDiff, /PasswordBeforeABC|PasswordAfterABCD/)
+  assert.ok(beforeMatcher, 'the prior value had a protected matcher during the action')
+  assert.equal(beforeMatcher.equals('PasswordBeforeABC'), false, 'the matcher was erased after the diff')
+  assert.equal(S.frameObservations.has(baselineToken), false)
+  scanOnlyChild()
+  // Astra R4 #6: sensitive value with consecutive spaces keeps identical cross-frame ref across deferRedaction scans
+  password.value = 'Space  Secret'
+  echo.setAttribute('aria-label', 'Confirm Space  Secret')
+  const spaceSnap = await w.request('frameSnapshot', { tabId: 1, paths: [[0]], scope: 'all' })
+  const spaceRef = spaceSnap.groups[0].rows.find(row => row.line.includes('"Confirm ••••"')).ref
+  scanned.length = 0
+  onPress = undefined
+  const spaceClick = await click(spaceRef)
+  assert.doesNotMatch(spaceClick.text, /Space  Secret/)
+  scanOnlyChild()
+
+  // Astra R4 #7: user takeover / rejection before diff call still disposes frame baseline matcher in finally
+  let takeoverToken, takeoverMatcher
+  const { addPreHook: addTakeoverHook } = await import('../plugin/vendor/extension/sw/dispatch.js')
+  const stopTakeoverHook = addTakeoverHook(async ({ op, args }) => {
+    if (op === 'frameObserve' && args.token && !args.discard) {
+      throw new Error('USER_ACTIVE pointer')
+    }
+  })
+  onPress = () => {
+    const [token, baseline] = [...S.frameObservations].at(-1) || []
+    takeoverToken = token
+    takeoverMatcher = baseline?.protectedValues?.rules.find(rule => rule.equals(password.value))
+  }
+  try {
+    await click(addRef)
+  } finally {
+    stopTakeoverHook()
+  }
+  assert.ok(takeoverMatcher, 'baseline matcher existed before takeover')
+  assert.equal(takeoverMatcher.equals('Space  Secret'), false, 'takeover-rejected diff must still dispose matcher via discard')
+  assert.equal(S.frameObservations.has(takeoverToken), false)
+  assert.deepEqual(scanned.splice(0), [2])
+
+  // Astra R4 #7: multi-frame beginFrameObservation partial failure disposes already-acquired token
+  const sibRef = snap.groups[1].rows[0].ref
+  let multiCalls = 0
+  const stopMultiHook = addTakeoverHook(async ({ op, args }) => {
+    if (op === 'frameObserve' && !args.lockOnly && !args.discard && ++multiCalls === 2) await releaseTab(1)
+  })
+  try {
+    await assert.rejects(w.run('browser_fill', { fields: [{ ref: fieldRef, value: 'x' }, { ref: sibRef, value: 'y' }] }), /控制已被用户放开/)
+  } finally {
+    stopMultiHook()
+  }
+  assert.equal(S.frameObservations.size, 0, 'multi-frame partial baseline failure must discard earlier tokens')
+  await w.run('browser_read', { what: 'snapshot' })
+  scanned.length = 0
+
+  echo.setAttribute('aria-label', 'Confirm ' + password.value)
+  const echoSnap = await w.request('frameSnapshot', { tabId: 1, paths: [[0]], scope: 'all' })
+  const echoRef = echoSnap.groups[0].rows.find(row => row.line.includes('"Confirm ••••"')).ref
+  scanned.length = 0
+  let dialogToken, dialogMatcher
+  onPress = () => {
+    const [token, baseline] = [...S.frameObservations].at(-1) || []
+    dialogToken = token
+    dialogMatcher = baseline?.protectedValues?.rules.find(rule => rule.equals(password.value))
+    S.dialogs.set(1, { type: 'alert', message: 'Dialog opened' })
+  }
+  const dialogClick = await click(echoRef)
+  S.dialogs.delete(1)
+  assert.doesNotMatch(dialogClick.text, /PasswordAfterABCD/)
+  assert.ok(dialogMatcher, 'baseline matcher existed before dialog')
+  assert.equal(dialogMatcher.equals('PasswordAfterABCD'), false, 'dialog-skipped diff must still dispose matcher in finally')
+  assert.equal(S.frameObservations.has(dialogToken), false)
+  assert.deepEqual(scanned.splice(0), [2])
+  const mainPassword = w.page.makeEl('input', { type: 'password' })
+  mainPassword.value = 'MainPageAutofillSecret'
+  w.page.doc.body.append(mainPassword)
+  const metadataStart = w.calls.length
+  onPress = () => {
+    w.setTitle('Autofill: ' + mainPassword.value)
+    directText.nodeValue = 'Updated direct text'
+  }
+  const mixedDiff = (await click(addRef)).text
+  assert.match(mixedDiff, /\[~\] Updated direct text/)
+  assert.doesNotMatch(mixedDiff, /MainPageAutofillSecret|Autofill:|Status icon/)
+  assert.equal(w.calls.slice(metadataStart).some(c => c.method === 'Runtime.evaluate' && c.params.expression.includes('collectSecrets')), false)
+  w.setTitle('Home')
+  scanOnlyChild()
+  onPress = () => {
+    // Same URL and documentId, with a replaceState-style entry change.
+    child.sandbox.navigation.currentEntry = { id: 'entry-2' }
+    navigation.emit()
+  }
+  assert.match((await click(addRef)).text, /target cross-site frame changed or could not be verified/i)
+  assert.deepEqual(scanned.splice(0), [2])
+  onPress = undefined
+  assert.match((await click(toggleRef)).text, /controls and status text .* unchanged/i)
+  scanOnlyChild()
+  await click(toggleRef, 'none')
+  assert.deepEqual(scanned, [])
+  await w.run('browser_click', { x: 650, y: 50 })
+  assert.deepEqual(scanned, [])
+
+  await addProtectedSite('unrelated.example.org')
+  checkbox.checked = false
+  select.addEventListener('change', () => { status.innerText = 'Selected blue' })
+  field.addEventListener('focus', () => { status.innerText = 'Focused field' })
+  for (const [action, args, expected] of [
+    ['fill', { ref: fieldRef, value: 'Safe change' }, /Safe change/],
+    ['check', { ref: toggleRef, checked: true }, /Accept/],
+    ['select', { ref: selectRef, value: 'blue' }, /Selected blue/],
+    ['focus', { ref: fieldRef }, /Focused field/],
+  ]) {
+    if (action === 'focus') {
+      field.focus = () => {
+        child.doc.activeElement = field
+        field.dispatchEvent(new child.sandbox.Event('focus'))
+      }
+    }
+    const reply = await w.run('browser_input', { action, ...args })
+    assert.match(reply.text, /Changes in the target cross-site frame/)
+    assert.match(reply.text, expected)
+    scanOnlyChild()
+  }
+  await removeProtectedSite('unrelated.example.org')
+
+  // A new document with the same origin, path and frameId still invalidates the receipt.
+  onPress = () => { childDoc = 'replacement' }
+  assert.match((await click(toggleRef)).text, /target cross-site frame changed or could not be verified/i)
+  assert.deepEqual(scanned.splice(0), [2])
+  childDoc = 'first-child'
+
+  // The automatic path stays silent for protected frames, even after permission changed mid-action.
+  const origPressed = w.onCdp
+  onPress = undefined
+  w.onCdp = async (method, params) => {
+    const result = origPressed(method, params)
+    if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased') {
+      activeChildUrl = 'https://protected-frame.example.net/secret'
+      await addProtectedSite('protected-frame.example.net')
+    }
+    return result
+  }
+  const protectedReceipt = await click(toggleRef)
+  assert.match(protectedReceipt.text, /target cross-site frame changed or could not be verified/i)
+  assert.doesNotMatch(protectedReceipt.text, /secret|target cross-site frame is unchanged/i)
+  assert.deepEqual(scanned.splice(0), [2])
+  assert.equal(w.confirmWindowsOpened, 0)
+  await removeProtectedSite('protected-frame.example.net')
+  activeChildUrl = childUrl
+  w.onCdp = origPressed
+
+  // Release between action and observation, when the browser receives the receipt call.
+  const { addPreHook } = await import('../plugin/vendor/extension/sw/dispatch.js')
+  const removeHook = addPreHook(async ({ op, args }) => {
+    if (op === 'frameObserve' && args.token) await releaseTab(1)
+  })
+  let attaches = 0
+  w.chrome.debugger.attach = async () => { attaches++ }
+  const detached = await click(toggleRef)
+  removeHook()
+  assert.match(detached.text, /target cross-site frame changed or could not be verified/i)
+  assert.equal(attaches, 0)
+  assert.deepEqual(scanned.splice(0), [2])
+
+  await w.run('browser_read', { what: 'snapshot' })
+  attaches = 0
+  const pressCount = () => w.calls.filter(c => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mousePressed').length
+  const epoch = S.controlEpoch.get(1)
+  onScan = async () => { throw new Error('Baseline temporarily unavailable') }
+  const beforeFallback = pressCount()
+  assert.match((await click(toggleRef)).text, /target cross-site frame changed or could not be verified/i)
+  assert.equal(pressCount(), beforeFallback + 1)
+  assert.equal(w.opLog.filter(c => c.op === 'act').at(-1).args.controlEpoch, epoch)
+  const beforeRelease = pressCount()
+  const beforeAct = w.opLog.filter(c => c.op === 'act').length
+  onScan = async () => { await releaseTab(1) }
+  await assert.rejects(click(toggleRef), /控制已被用户放开/)
+  assert.equal(w.opLog.filter(c => c.op === 'act').length, beforeAct)
+  assert.equal(pressCount(), beforeRelease)
+  assert.equal(attaches, 0)
+})
+
+test('34. recent-secret matching expires actively, with v2.1.2 manifest permissions preserved', async (t) => {
+  const w = await createBridgeWorld(t)
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const origin = 'https://app.example.org'
+  rememberSecrets(1, origin, ['First value!'])
+  const entry = S.recentSecrets.get(1)
+  const [firstRule] = entry.values
+  t.mock.timers.tick(14_000)
+  rememberSecrets(1, origin, ['Second value!'])
+  t.mock.timers.tick(999)
+  assert.equal(S.recentSecrets.get(1), entry)
+  assert.equal(makeSecretRedactor(getRecentSecrets(1, origin))('First value! Second value!'), '•••• ••••')
+  t.mock.timers.tick(1)
+  assert.equal(entry.values.size, 1, 'the first rule is removed by its timer without a lookup')
+  t.mock.timers.tick(1_000)
+  assert.equal(makeSecretRedactor(getRecentSecrets(1, origin))('First value! Second value!'), 'First value! ••••')
+  assert.equal(firstRule.equals('First value!'), false)
+  t.mock.timers.tick(13_000)
+  assert.equal(S.recentSecrets.has(1), false)
+  assert.equal(entry.values.size, 0)
+  rememberSecrets(1, origin, ['Seen again!'], 1)
+  t.mock.timers.tick(14_000)
+  rememberSecrets(1, origin, ['Seen again!'], 1)
+  t.mock.timers.tick(2_000)
+  assert.equal(makeSecretRedactor(getRecentSecrets(1, origin))('Seen again!'), '••••')
+  t.mock.timers.tick(13_000)
+  assert.equal(S.recentSecrets.has(1), false)
+  const { clearRecentSecrets, markClosedSecretsUnverified, hasUnverifiedClosedSecrets, clearClosedSecretsUnverified } =
+    await import('../plugin/vendor/extension/sw/recent-secrets.js')
+  markClosedSecretsUnverified(1, origin, 'doc-A')
+  rememberSecrets(1, origin, ['Value15s!'], 1)
+  t.mock.timers.tick(16_000)
+  assert.equal(getRecentSecrets(1, origin).length, 0, 'secret value still expires at 15s')
+  assert.equal(hasUnverifiedClosedSecrets(1, origin, 'doc-A'), true, 'unverified mark stays bound to same document past 15s')
+  // Astra R4 #4: URL hash change (navigatedWithinDocument + tabs.onUpdated without loading) must NOT clear unverified mark
+  S.mainDocuments.set(1, { id: 'main-frame', loaderId: 'doc-A' })
+  w.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Page.navigatedWithinDocument', { frameId: 'main-frame', url: origin + '/#hash2' })
+  w.chrome.tabs.onUpdated.emit(1, { url: origin + '/#hash2' }, { id: 1, url: origin + '/#hash2' })
+  assert.equal(hasUnverifiedClosedSecrets(1, origin, 'doc-A'), true, 'hash navigation must not clear unverified closed doc mark')
+  // Real document replacement clears it
+  assert.equal(hasUnverifiedClosedSecrets(1, origin, 'doc-B'), false, 'document change clears unverified mark')
+  assert.equal(S.unverifiedClosedDocs.has(1), false)
+  // Astra R4 #5: rememberSecrets returns false when 64,000-char cap prevents storing a value
+  const chunk = 'S'.repeat(15999)
+  assert.equal(rememberSecrets(1, origin, [chunk + '1', chunk + '2', chunk + '3', chunk + '4'], 1), true)
+  assert.equal(rememberSecrets(1, origin, ['OverflowSecret!'], 1), false, 'overflow past 64,000 chars must return false')
+  clearRecentSecrets(1)
+  markClosedSecretsUnverified(1, origin, 'doc-B')
+  clearClosedSecretsUnverified(1)
+  assert.equal(hasUnverifiedClosedSecrets(1, origin, 'doc-B'), false, 'successful closed rescan clears unverified mark')
+  assert.equal(S.unverifiedClosedDocs.has(1), false)
+  t.mock.timers.reset()
+  rememberSecrets(1, 'https://app.example.org', ['Forget after release'])
+  await releaseTab(1)
+  assert.equal(S.recentSecrets.has(1), false)
+  rememberSecrets(1, 'https://app.example.org', ['Forget after close'])
+  w.chrome.tabs.onRemoved.emit(1)
+  assert.equal(S.recentSecrets.has(1), false)
+  const manifest = JSON.parse(fs.readFileSync(new URL('../plugin/vendor/extension/manifest.json', import.meta.url)))
+  // v2.1.2 baseline. Keep this runnable in shallow CI checkouts without tags.
+  assert.deepEqual(manifest.permissions, ['debugger', 'tabs', 'scripting', 'tabGroups', 'alarms', 'nativeMessaging', 'storage'])
+  assert.deepEqual(manifest.host_permissions, ['<all_urls>'])
 })

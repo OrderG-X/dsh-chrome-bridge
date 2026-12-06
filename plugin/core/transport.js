@@ -132,6 +132,9 @@ export function call(op, args = {}, timeoutMs = 65000, quiet = false, opts = {})
   if (store?.batch?.tabId === args.tabId && Number.isInteger(store?.batch?.controlEpoch)) {
     args = { ...args, controlEpoch: store.batch.controlEpoch }
     if (op === 'eval') args.requireControl = true
+    if (op === 'act' && store.batch.secretTokens?.length && args.secretTokens === undefined) {
+      args.secretTokens = [...store.batch.secretTokens]
+    }
     if (store.batch.stopOnNav && ['act', 'click', 'dragGesture', 'waitCondition', 'networkIdle'].includes(op) &&
         (store.batch.expectedUrlHash || store.batch.expectedDocToken != null || Number.isInteger(store.batch.expectedNavGen))) {
       if (store.batch.expectedUrlHash && args.expectedUrlHash === undefined) args.expectedUrlHash = store.batch.expectedUrlHash

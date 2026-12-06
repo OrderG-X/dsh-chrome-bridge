@@ -1,8 +1,12 @@
 import { onTabDetached } from './cdp.js'
-import { ensureUrlAllowed, isUrlAllowed } from './confirm.js'
+import { ensureUrlAllowed, isUrlAllowed, matchesProtectedSite } from './confirm.js'
+import { RELEASED_MSG } from './cursor.js'
+import { AX_REF_BASE } from './ref-space.js'
+import { getRecentSecrets, makeSecretRedactor, originOf, pageAccess, rememberSecrets } from './page-access.js'
+import { consumeActionSecrets, protectSecrets } from './recent-secrets.js'
 import { registerOps } from './ops.js'
 import { HANDOFF_LOCKED, PAUSED_MSG, QUEUED, S, TAKEOVER_OPS } from './state.js'
-import { timeLeft } from './util.js'
+import { timeLeft, within } from './util.js'
 
 export function sensitiveValue(text) {
   return /^\d{4,}$/.test(text) || /(?:\d\s*){6}|(?:bearer\s+|sk[-_]|gh[pousr]_|eyJ|AKIA)[\w./+=-]{6,}/i.test(text) ||
@@ -172,8 +176,11 @@ export function scanPage(selector, scope, query, frame, options) {
       return out;
     };
   }
-  const redact = frame || options ? redactWithin(document, 4) : text => text;
-  const redactMeta = frame || options ? redactWithin(document, 6) : text => text;
+  const deferRedaction = options?.deferRedaction;
+  let idRedact;
+  const pageRedact = () => (idRedact ||= (frame || options) ? redactWithin(document, 4) : text => text);
+  const redact = !deferRedaction ? pageRedact() : text => text;
+  const redactMeta = (frame || options) && !deferRedaction ? redactWithin(document, 6) : text => text;
   const redactUrlParts = (raw, depth = 0) => {
     const s = String(raw ?? '').replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '').replace(/[\t\n\r]+/g, '');
     if (!s) return '';
@@ -226,11 +233,8 @@ export function scanPage(selector, scope, query, frame, options) {
   }
   const key = frame ? '__dshFrameSnap' : '__dshSnap';
   const S = window[key] ||= { next: 1, shadow: new Map(), ids: new WeakMap() };
-  if (frame) S.label = el => {
-    if (sensitive(el, getComputedStyle(el))) return '••••';
-    const text = el.innerText || el.value || el.getAttribute('aria-label') || '';
-    return redactWithin(el)(text).replace(/\s+/g, ' ').trim().slice(0, 60);
-  };
+  if (frame) S.masked = el => maskField(el, getComputedStyle(el), true);
+  if (frame) S.label = el => sensitive(el, getComputedStyle(el)) ? '••••' : '';
   const ATTR = 'data-dsh-ref';
   const norm = (s) => redact(s || '').replace(/\s+/g, ' ').trim();
   const cut = (s, n) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
@@ -297,34 +301,34 @@ export function scanPage(selector, scope, query, frame, options) {
     const r = el.getRootNode();
     return (r.getElementById && r.getElementById(id)) || document.getElementById(id);
   };
-  const nameOf = (el, masked, staticOnly = false) => {
+  const nameOf = (el, masked, staticOnly = false, n = norm) => {
     if (staticOnly && masked) return '••••';
-    const aria = norm(el.getAttribute('aria-label'));
+    const aria = n(el.getAttribute('aria-label'));
     if (aria) return aria;
     const lb = el.getAttribute('aria-labelledby');
     if (lb) {
-      const t = norm(lb.split(/\s+/).map((id) => { const n = byId(el, id); return n ? n.innerText || n.textContent : ''; }).join(' '));
+      const t = n(lb.split(/\s+/).map((id) => { const node = byId(el, id); return node ? node.innerText || node.textContent : ''; }).join(' '));
       if (t) return t;
     }
     if (el.labels && el.labels.length) {
-      const t = norm([...el.labels].map((l) => l.innerText).join(' '));
+      const t = n([...el.labels].map((l) => l.innerText).join(' '));
       if (t) return t;
     }
     if (el.tagName === 'INPUT' && ['button', 'submit', 'reset'].includes(el.type)) {
-      return masked ? '••••' : norm((staticOnly ? el.getAttribute('value') : el.value) || el.type);
+      return masked ? '••••' : n((staticOnly ? el.getAttribute('value') : el.value) || el.type);
     }
-    if (el.tagName === 'INPUT' && el.type === 'image') return norm(el.alt || el.title || 'image');
+    if (el.tagName === 'INPUT' && el.type === 'image') return n(el.alt || el.title || 'image');
     if (!FORM.has(el.tagName) && !masked && !(staticOnly && el.isContentEditable)) {
-      const t = norm(staticOnly ? el.textContent : el.innerText);
+      const t = n(staticOnly ? el.textContent : el.innerText);
       if (t) return t;
       const img = el.querySelector('img[alt]');
-      if (img && norm(img.alt)) return norm(img.alt);
+      if (img && n(img.alt)) return n(img.alt);
       const svgTitle = el.querySelector('svg title');
-      if (svgTitle && norm(svgTitle.textContent)) return norm(svgTitle.textContent);
+      if (svgTitle && n(svgTitle.textContent)) return n(svgTitle.textContent);
     }
-    return norm(el.getAttribute('title'));
+    return n(el.getAttribute('title'));
   };
-  const scrubDynamic = (s) => norm(String(s || '')
+  const scrubDynamic = (s, n = norm) => n(String(s || '')
     .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, '')
     .replace(/\b\d+(?:\.\d+)?\s*(?:ms|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?)(?:\s+ago)?\b/gi, '')
     .replace(/\d+(?:\.\d+)?\s*(?:秒|分钟?|小时|天)(?:前|后)?/g, '')
@@ -348,10 +352,10 @@ export function scanPage(selector, scope, query, frame, options) {
     }
     return null;
   };
-  const rowContext = (row) => {
-    const key = norm(row.getAttribute('data-row-key'));
-    const idx = norm(row.getAttribute('data-index'));
-    const ariaIdx = norm(row.getAttribute('aria-rowindex'));
+  const rowContext = (row, n = norm) => {
+    const key = n(row.getAttribute('data-row-key'));
+    const idx = n(row.getAttribute('data-index'));
+    const ariaIdx = n(row.getAttribute('aria-rowindex'));
     if (key) return [key, '', ''];
     const parts = [];
     let chars = 0;
@@ -365,9 +369,9 @@ export function scanPage(selector, scope, query, frame, options) {
           if (chars >= 512) break;
         }
       } else {
-        const rawText = norm(node.nodeValue || node.textContent);
+        const rawText = n(node.nodeValue || node.textContent);
         if (!rawText || pureCounterRe.test(rawText)) return;
-        const value = scrubDynamic(rawText);
+        const value = scrubDynamic(rawText, n);
         if (value && !pureCounterRe.test(value)) { parts.push(value.slice(0, 512 - chars)); chars += value.length + 1; }
       }
     };
@@ -383,19 +387,22 @@ export function scanPage(selector, scope, query, frame, options) {
       return u.origin === location.origin ? (u.pathname + u.search + u.hash) : (u.host + u.pathname);
     } catch { return h; }
   };
+  const idNorm = (s) => pageRedact()(s || '').replace(/\s+/g, ' ').trim();
   const identityOf = (el, style, scanning) => {
+    const n = deferRedaction ? idNorm : norm;
     const row = rowOf(el);
     let context = row && scanning && rowCache.get(row);
     if (row && !context) {
-      context = rowContext(row);
+      context = rowContext(row, n);
       if (scanning) rowCache.set(row, context);
     }
-    const idAttr = !row && norm(el.getAttribute('id'));
-    const name = idAttr ? '#' + idAttr : scrubDynamic(nameOf(el, sensitive(el, style, true), true));
+    const idAttr = !row && n(el.getAttribute('id'));
+    const name = idAttr ? '#' + idAttr : scrubDynamic(nameOf(el, sensitive(el, style, true), true, n), n);
     const href = el.tagName === 'A' ? hrefOf(el) : '';
     return JSON.stringify([el.tagName.toLowerCase(), roleOf(el), name, href, context || null]);
   };
   const swRedact = Boolean(options?.swRedact);
+  const observation = options?.observation;
   const rawVal = (s) => { const str = String(s ?? ''); return str.length > 16384 ? { tooLong: true } : str; };
   const stateObj = (el, role, masked) => {
     const out = [];
@@ -419,6 +426,17 @@ export function scanPage(selector, scope, query, frame, options) {
     } else if (role === 'textbox' && el.isContentEditable) {
       const t = norm(el.innerText);
       if (t) obj.val = rawVal(t);
+    }
+    if (observation && (obj.maskedVal || obj.val !== undefined)) {
+      // Track field changes without putting the value into the diff rows.
+      const value = String(el.isContentEditable ? el.innerText : el.value);
+      let [a, b] = observation;
+      for (let i = 0; i < value.length; i++) {
+        const code = value.charCodeAt(i);
+        a = Math.imul(a ^ code, 0x01000193);
+        b = Math.imul(b ^ code, 0x85ebca6b);
+      }
+      obj.valueStamp = [value.length, a, b].join(':');
     }
     const ph = el.getAttribute('placeholder');
     if (ph && !el.value) obj.ph = rawVal(norm(ph));
@@ -573,11 +591,13 @@ export function scanPage(selector, scope, query, frame, options) {
       return;
     }
     const masked = sensitive(el, st);
+    let scanDirectText = false;
     if (shown(el, st)) {
-      const heading = /^H([1-3])$/.exec(el.tagName);
+      const heading = (observation ? /^H([1-6])$/ : /^H([1-3])$/).exec(el.tagName);
       if (heading && !masked && !query && (!viewport || inViewport(el))) {
         const title = norm(el.innerText);
         if (title) rows.push({
+          ...(observation && { key: 'heading:' + nodeId(el) }),
           line: '#'.repeat(Number(heading[1])) + ' ' + cut(title, 80),
           ...(swRedact && { raw: { kind: 'h', level: Number(heading[1]), title: rawVal(title) } }),
         });
@@ -592,9 +612,11 @@ export function scanPage(selector, scope, query, frame, options) {
         }
       }
       if (clickable && visibleControls <= 5 && inViewport(el)) visibleControls++;
-      const semantic = textTags.test(el.tagName);
+      const semantic = textTags.test(el.tagName) ||
+        (observation && !el.children.length && /^(DIV|SPAN|SMALL|STRONG|LABEL|EM|B|I)$/.test(el.tagName));
+      const status = observation && el.matches('[role="status"],[role="alert"],[aria-live]:not([aria-live="off"])');
       const metric = pageMode && !el.children.length && /^(SPAN|DIV|STRONG|B)$/.test(el.tagName) && /[0-9¥￥$€£₽%]/.test(el.innerText || '');
-      const readable = pageMode && !clickable && !heading && !masked &&
+      const readable = (pageMode || observation) && !clickable && !heading && !masked &&
         !el.closest?.('a,button,[contenteditable="true"]') && (!viewport || inViewport(el));
       const hasInteractiveDescendant = (node) => {
         if (node.shadowRoot && hasInteractiveDescendant(node.shadowRoot)) return true;
@@ -607,7 +629,9 @@ export function scanPage(selector, scope, query, frame, options) {
       };
       const mixed = readable && (semantic || captureText) && (el.children.length || el.shadowRoot) &&
         (Boolean(el.querySelector?.('a,button,input,select,textarea,[role],p,li,dt,dd,td,th,output,figcaption,blockquote')) || hasInteractiveDescendant(el));
-      if (readable && (semantic || captureText || metric) && !mixed) {
+      scanDirectText = observation && readable && !status && el.children.length &&
+        Array.prototype.some.call(el.childNodes, node => node.nodeType === 3 && node.nodeValue.trim());
+      if (readable && (status || (semantic || captureText || metric) && !mixed && !scanDirectText)) {
         const text = norm(el.innerText);
         if (text && (!query || text.toLowerCase().includes(query))) {
           rows.push({
@@ -615,9 +639,9 @@ export function scanPage(selector, scope, query, frame, options) {
             ...(swRedact && { raw: { kind: 't', text: rawVal(text) } }),
           });
         }
-        return;
+        if (!status || !el.children.length) return;
       }
-      captureText = readable && (semantic || captureText);
+      captureText = readable && !status && (semantic || captureText);
       if (clickable) {
         const role = roleOf(el);
         const name = nameOf(el, masked);
@@ -643,9 +667,9 @@ export function scanPage(selector, scope, query, frame, options) {
       }
     }
     if (el.tagName === 'SELECT' || el.tagName === 'svg' || (masked && el.isContentEditable)) return;
-    if (captureText && el.childNodes) {
+    if ((captureText || scanDirectText) && el.childNodes) {
       for (const node of el.childNodes) {
-        if (node.nodeType === 1) walk(node, depth, path, true);
+        if (node.nodeType === 1) walk(node, depth, path, captureText);
         else if (node.nodeType === 3) {
           const text = norm(node.nodeValue);
           if (text && (!query || text.toLowerCase().includes(query)))
@@ -675,13 +699,14 @@ export function scanPage(selector, scope, query, frame, options) {
     url: options ? redactUrlParts(location.href) : location.href,
     selfOrigin: typeof self !== 'undefined' && typeof self.origin === 'string' ? self.origin : location.origin,
     ...(swRedact && { rawTitle: rawVal(redactMeta(document.title)), rawUrl: rawVal(redactUrlParts(location.href)) }),
+    ...(deferRedaction && { transientSecrets: secretsWithin(document, observation ? 1 : 4) }),
     documentId: S.documentId ||= Math.random().toString(36).slice(2),
   };
 }
 
 // Cross-origin WindowProxy exposes indexed child windows. This associates an
 // owner with its browsing context even for duplicate URLs, srcdoc and redirects.
-function frameInfo(scrollChild = null, metadataOnly = false, point = null) {
+function frameInfo(scrollChild = null, metadataOnly = false, point = null, trackNavigation = false) {
   const path = []
   for (let w = window; w !== w.top; w = w.parent) {
     const index = Array.prototype.indexOf.call(w.parent.frames, w)
@@ -689,6 +714,13 @@ function frameInfo(scrollChild = null, metadataOnly = false, point = null) {
     path.unshift(index)
   }
   const info = { path, width: innerWidth, height: innerHeight, href: location.href, origin: self.origin }
+  if (trackNavigation && globalThis.navigation?.currentEntry) {
+    if (globalThis.__dshFrameNavigation === undefined) {
+      globalThis.__dshFrameNavigation = 0
+      navigation.addEventListener('currententrychange', () => { globalThis.__dshFrameNavigation++ })
+    }
+    info.navigation = [globalThis.__dshFrameNavigation, navigation.currentEntry.id].join(':')
+  }
   if (metadataOnly) return info
   function hitAt(x, y) {
     let hit = document.elementFromPoint(x, y)
@@ -794,7 +826,7 @@ export async function frameAction(local, action, args, mainElement) {
     if (!args?.verifyHit && !args?.verifyPoint) el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' })
     const r = el.getBoundingClientRect()
     if (r.width < 1 || r.height < 1) return null
-    return { tag: el.tagName.toLowerCase(), text: store.label(el),
+    return { tag: el.tagName.toLowerCase(), text: store.label ? store.label(el) : '',
       draggable: Boolean(el.closest && el.closest('[draggable="true"]')),
       box: { x: r.left, y: r.top, width: r.width, height: r.height } }
   }
@@ -887,6 +919,27 @@ export async function frameAction(local, action, args, mainElement) {
     return { scrollTop: Math.round(target.scrollTop), scrollHeight: target.scrollHeight }
   }
   if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') return 'disabled'
+  if (action === 'focusedInput' || action === 'selectInputText') {
+    let node = el
+    for (let root = node.getRootNode(); node; root = node?.getRootNode()) {
+      if (root.activeElement !== node) return { focused: false }
+      node = root.host
+    }
+    if (el.readOnly || el.getAttribute('aria-readonly') === 'true') return { focused: false }
+    const editable = el.isContentEditable || el.tagName === 'TEXTAREA' ||
+      el.tagName === 'INPUT' && /^(text|search|email|tel|password|url|number)$/.test(el.type)
+    if (!editable) return { focused: false }
+    if (action === 'selectInputText') {
+      if (el.isContentEditable) {
+        const range = el.ownerDocument.createRange()
+        range.selectNodeContents(el)
+        const selection = el.getRootNode().getSelection?.() || el.ownerDocument.getSelection()
+        selection.removeAllRanges()
+        selection.addRange(range)
+      } else el.select()
+    }
+    return { focused: true, sensitive: Boolean(store?.masked?.(el)) }
+  }
   if (action === 'focus') {
     el.focus()
     return el.getRootNode().activeElement === el ? 'ok' : 'rejected'
@@ -901,6 +954,7 @@ export async function frameAction(local, action, args, mainElement) {
     await Promise.resolve()
     return el.isConnected && checked() === String(args.checked) ? 'ok' : 'rejected'
   }
+  const wasSensitive = args.reportSensitive && store?.masked?.(el)
   let proto, value, option
   if (action === 'select') {
     if (el.tagName !== 'SELECT') return 'wrong'
@@ -925,10 +979,19 @@ export async function frameAction(local, action, args, mainElement) {
   el.dispatchEvent(new FieldEvent('change', { bubbles: true }))
   await Promise.resolve()
   if (!el.isConnected || el.value !== value) return 'rejected'
-  return option ? { value, label: option.textContent.trim() } : 'ok'
+  const result = option ? { value, label: option.textContent.trim() } : 'ok'
+  return args.reportSensitive ? { result, sensitive: !option && Boolean(wasSensitive || store?.masked?.(el)) } : result
 }
 
 const tabSlots = new Map()
+
+export async function focusedFrameInput(tabId, ref, documentId, selectText = false) {
+  const entry = tabSlots.get(tabId)?.get(Math.floor(ref / 10000))
+  if (!entry || entry.documentId !== documentId) return null
+  const frame = await inDocument(tabId, entry, frameAction, [ref % 10000, selectText ? 'selectInputText' : 'focusedInput'])
+  if (frame?.targetChanged) throw new Error('TARGET_CHANGED')
+  return frame && typeof frame.focused === 'boolean' ? frame : frame === 'disabled' ? { focused: false } : null
+}
 let nextSlot = 0
 let endSlot = 0
 let allocation = Promise.resolve()
@@ -940,6 +1003,7 @@ function reserveSlot() {
       endSlot = nextSlot + 256
       await chrome.storage.session.set({ dshFrameSlot: endSlot }).catch(error => { endSlot = nextSlot; throw error })
     }
+    if (nextSlot * 10000 + 9999 >= AX_REF_BASE) throw new Error('Frame ref space exhausted')
     return nextSlot++
   })
   allocation = pending.catch(() => {})
@@ -1002,7 +1066,7 @@ function geometry(byPath, path) {
   return { x, y, sx, sy, aligned, clip: { left: (left-x)/sx, top: (top-y)/sy, right: (right-x)/sx, bottom: (bottom-y)/sy } }
 }
 
-function frameGate(tabId, op, timeoutMs) {
+function frameGate(tabId, op, timeoutMs, auto = false) {
   const deadline = Number.isFinite(timeoutMs) ? Date.now() + timeoutMs : Infinity
   return async (frames, path, previous) => {
     const urls = new Set()
@@ -1013,7 +1077,11 @@ function frameGate(tabId, op, timeoutMs) {
     add(previous)
     for (let depth = 0; depth <= path.length; depth++) add(frames.get(path.slice(0, depth).join('.')))
     for (const href of urls) {
-      if (!isUrlAllowed(tabId, href)) await ensureUrlAllowed(tabId, href, { op })
+      if (auto && matchesProtectedSite(href)) throw new Error('USER_DENIED_SENSITIVE')
+      if (!isUrlAllowed(tabId, href)) {
+        if (auto) throw new Error('USER_DENIED_SENSITIVE')
+        await ensureUrlAllowed(tabId, href, { op })
+      }
       if (S.paused) throw new Error(PAUSED_MSG)
       if (deadline !== Infinity) timeLeft(deadline)
     }
@@ -1021,7 +1089,7 @@ function frameGate(tabId, op, timeoutMs) {
   }
 }
 
-async function collect({ tabId, paths, scope, query = '', mode, extraSecrets, timeoutMs }, textOnly) {
+async function collect({ tabId, paths, scope, query = '', mode, timeoutMs }, textOnly, { extraSecrets } = {}) {
   tabId = Number(tabId)
   const allow = frameGate(tabId, textOnly ? 'frameTexts' : 'frameSnapshot', timeoutMs)
   let slots = tabSlots.get(tabId)
@@ -1043,9 +1111,7 @@ async function collect({ tabId, paths, scope, query = '', mode, extraSecrets, ti
   let mainSecretsFailed = false
   const mainFrame = frames.get('')
   const mainOrigin = mainFrame?.origin && mainFrame.origin !== 'null' ? mainFrame.origin : ''
-  const cachedEntry = S.recentSecrets.get(tabId)
-  const cachedRecent = (mainOrigin && cachedEntry && cachedEntry.origin === mainOrigin && cachedEntry.expiresAt > Date.now())
-    ? [...cachedEntry.values] : []
+  const cachedRecent = getRecentSecrets(tabId, mainOrigin)
   if (mainFrame) {
     const probedSecrets = await inDocument(tabId, frames.get(''), () => {
       // Self-contained JSON-only scripting call mirroring isSensitiveField (no function in executeScript args).
@@ -1114,53 +1180,11 @@ async function collect({ tabId, paths, scope, query = '', mode, extraSecrets, ti
     }, []).catch(() => null)
     if (!Array.isArray(probedSecrets)) mainSecretsFailed = true
     else {
-      mainSecrets = [...new Set([...probedSecrets, ...cachedRecent])].sort((a, b) => b.length - a.length)
-      if (mainSecrets.length && mainOrigin) {
-        const prev = S.recentSecrets.get(tabId)
-        const values = prev && prev.origin === mainOrigin && prev.expiresAt > Date.now() ? prev.values : new Set()
-        for (const v of mainSecrets) if (typeof v === 'string' && v.length >= 4 && values.size < 50) values.add(v.slice(0, 512))
-        if (values.size) S.recentSecrets.set(tabId, { origin: mainOrigin, expiresAt: Date.now() + 15_000, values })
-      }
+      mainSecrets = [...probedSecrets, ...cachedRecent]
+      if (probedSecrets.length && mainOrigin) rememberSecrets(tabId, mainOrigin, probedSecrets)
       if (mainSecrets.length) {
-        const escRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-        const enc = new TextEncoder()
-        const buildRedactor = (minLen) => {
-          const rules = mainSecrets.filter(s => s.length >= minLen).map(secret => {
-            if (secret.length <= 256) {
-              let pat = ''
-              for (const ch of secret) {
-                if (ch === ' ') { pat += '(?: |%20|\\+)'; continue }
-                if (/^[a-zA-Z0-9]$/.test(ch)) { pat += ch; continue }
-                let pct = ''
-                for (const b of enc.encode(ch)) {
-                  const h = b.toString(16).padStart(2, '0')
-                  pct += '%' + h.replace(/[a-f]/g, c => '[' + c + c.toUpperCase() + ']')
-                }
-                pat += '(?:' + escRe(ch) + '|' + pct + ')'
-              }
-              return { secret, re: new RegExp(pat, 'g'), extras: [] }
-            }
-            const extras = new Set()
-            try {
-              const e1 = encodeURIComponent(secret)
-              if (e1 && e1 !== secret) { extras.add(e1); if (e1.includes('%20')) extras.add(e1.replace(/%20/g, '+')) }
-              const e2 = new URLSearchParams([['x', secret]]).toString().slice(2)
-              if (e2 && e2 !== secret) { extras.add(e2); if (e2.includes('+')) extras.add(e2.replace(/\+/g, '%20')) }
-            } catch {}
-            return { secret, re: null, extras: [...extras].map(v => new RegExp(escRe(v), 'gi')) }
-          })
-          if (!rules.length) return null
-          return (text) => {
-            let out = String(text ?? '')
-            for (const { secret, re, extras } of rules) {
-              if (re) out = out.replace(re, '••••')
-              else { out = out.replaceAll(secret, '••••'); for (const x of extras) out = out.replace(x, '••••') }
-            }
-            return out
-          }
-        }
-        mainMetaRedactor = buildRedactor(6)
-        mainTextRedactor = buildRedactor(4)
+        mainMetaRedactor = makeSecretRedactor(mainSecrets, 6)
+        mainTextRedactor = makeSecretRedactor(mainSecrets, 4)
       }
     }
   }
@@ -1198,27 +1222,163 @@ async function collect({ tabId, paths, scope, query = '', mode, extraSecrets, ti
       continue
     }
     if (mainSecretsFailed) continue
-    const frameOpts = { ...(mode === 'page' && { mode }), swRedact: true }
+    const frameOpts = { ...(mode === 'page' && { mode }), swRedact: true, ...(extraSecrets && { deferRedaction: true }) }
     const data = await inDocument(tabId, f, scanPage, [null, scope || 'all', query, { clip: g.clip }, frameOpts])
     if (!data?.rows) continue
     let slot = [...slots].find(([, entry]) => entry.documentId === f.documentId)?.[0]
     if (!slot) slot = await reserveSlot()
     slots.set(slot, { frameId: f.frameId, documentId: f.documentId, href: f.href, origin: f.origin })
-    const red = (s) => (mainTextRedactor ? mainTextRedactor(s) : String(s ?? ''))
+    const extra = extraSecrets && [...extraSecrets, ...(data.transientSecrets || [])]
+    const red = extra ? makeSecretRedactor(extra, 1) : mainTextRedactor || (s => String(s ?? ''))
     const redUrl = (u) => {
-      if (!mainTextRedactor && !mainMetaRedactor) return String(u ?? '')
-      return redactUrlWith(u, mainTextRedactor || mainMetaRedactor, f.href)
+      if (!extra && !mainTextRedactor && !mainMetaRedactor) return String(u ?? '')
+      return redactUrlWith(u, red, f.href)
     }
     const rows = data.rows.map(row => {
       const ref = row.ref != null ? slot * 10000 + row.ref : undefined
-      return formatRedactedRow({ ...row, ...(ref != null && { ref }) }, red, redUrl, mode, Boolean(mainTextRedactor))
+      return formatRedactedRow({ ...row, ...(ref != null && { ref }) }, red, redUrl, mode, Boolean(extra?.length || mainTextRedactor))
     })
     groups.push({ path, rows, count: data.count, outside: data.outside, capped: data.capped })
   }
   return { groups }
 }
 
-async function act({ tabId, ref, timeoutMs, ...args }, action) {
+// Baselines are scoped to a single active frame document and requesting session.
+const FRAME_BASELINE_TTL = 120_000
+async function observeFrame({ tabId, ref, token, refOwner, controlEpoch, lockOnly, discard, secretTokens, expectedOrigin, timeoutMs = 1800 }) {
+  tabId = Number(tabId)
+  if (discard) {
+    const baseline = token && S.frameObservations.get(token)
+    if (baseline && baseline.owner === refOwner && baseline.tabId === tabId) baseline.dispose()
+    if (secretTokens?.length) consumeActionSecrets(secretTokens, refOwner, tabId)
+    return { discarded: true }
+  }
+  if (lockOnly) return { controlEpoch: S.controlEpoch.get(tabId) || 0, releaseAllEpoch: S.releaseAllEpoch }
+  const slot = Math.floor(ref / 10000)
+  const entry = tabSlots.get(tabId)?.get(slot)
+  const baseline = token && S.frameObservations.get(token)
+  if (!entry || !Number.isSafeInteger(ref) || !(ref % 10000) || token &&
+      (!baseline || baseline.owner !== refOwner || baseline.tabId !== tabId || baseline.slot !== slot ||
+       baseline.entry.documentId !== entry.documentId || Date.now() >= baseline.expiresAt)) return { skipped: true }
+  if (token) S.frameObservations.delete(token)
+  const deadline = Date.now() + Math.min(timeoutMs, 1800)
+  const attach = S.attachSeq.get(tabId)
+  const epoch = S.controlEpoch.get(tabId) || 0
+  const nav = S.mainNavGeneration.get(tabId) || 0
+  const allEpoch = S.releaseAllEpoch
+  const generation = S.frameGeneration.get(tabId), list = S.protectedListEpoch
+  const checkRelease = () => {
+    if (S.releasing.has(tabId) || S.releaseAllEpoch !== allEpoch || (S.controlEpoch.get(tabId) || 0) !== epoch ||
+        Number.isInteger(controlEpoch) && controlEpoch !== epoch) throw new Error(RELEASED_MSG)
+  }
+  const guard = () => {
+    checkRelease()
+    timeLeft(deadline)
+    const user = S.userTakeover.get(tabId)
+    if (S.paused || !S.attached.has(tabId) || S.attachSeq.get(tabId) !== attach ||
+        S.activeHandoff?.tabId === tabId || S.dialogs.has(tabId) || user && Date.now() - user.at <= 12000 ||
+        (S.mainNavGeneration.get(tabId) || 0) !== nav || S.frameGeneration.get(tabId) !== generation ||
+        S.protectedListEpoch !== list || tabSlots.get(tabId)?.get(slot) !== entry ||
+        baseline && (baseline.attach !== attach || baseline.epoch !== epoch || baseline.nav !== nav ||
+          baseline.allEpoch !== allEpoch || Date.now() >= baseline.expiresAt))
+      throw new Error('Unverified frame')
+  }
+  const bounded = (fn) => { guard(); return within(fn(), timeLeft(deadline), 'Frame observation timed out') }
+  const active = async () => {
+    const [frame] = await bounded(() => inject(tabId, { frameIds: [entry.frameId] }, frameInfo, [null, true, null, true]))
+    guard()
+    if (frame?.documentId !== entry.documentId || !frame.result?.path?.length || frame.result.origin !== entry.origin || !frame.result.navigation)
+      throw new Error('Unverified frame')
+    return frame.result
+  }
+  let currentSecrets
+  let saved = false
+  try {
+    const page = await bounded(() => pageAccess(tabId, { autoObserve: true, expectedOrigin: baseline?.origin || expectedOrigin }))
+    if (page.reason || !page.committedSameOrigin) return { skipped: true }
+    const hit = await active()
+    if (baseline && (baseline.href !== hit.href || baseline.navigation !== hit.navigation ||
+        baseline.path !== hit.path.join('.') || baseline.pageUrl !== page.committedUrl)) return { skipped: true }
+    const allow = frameGate(tabId, 'frameObserve', timeLeft(deadline), true)
+    await bounded(() => allow(new Map([[hit.path.join('.'), hit]]), hit.path, entry))
+    const origin = originOf(page.committedUrl)
+    const beforeSecrets = getRecentSecrets(tabId, origin)
+    const observation = baseline?.observation || [...crypto.getRandomValues(new Uint32Array(2))]
+    const data = await bounded(() => inDocument(tabId, entry, scanPage, [null, 'all', '', {}, {
+      swRedact: true, observation, deferRedaction: true,
+    }]))
+    if (!Array.isArray(data?.rows) || data.capped || data.selfOrigin !== entry.origin) return { skipped: true }
+    const current = await active()
+    if (current.href !== hit.href || current.navigation !== hit.navigation || String(current.path) !== String(hit.path)) return { skipped: true }
+    const after = await bounded(() => pageAccess(tabId, { autoObserve: true, expectedOrigin: origin }))
+    guard()
+    if (after.reason || after.committedUrl !== page.committedUrl) return { skipped: true }
+    const inputSecrets = data.rows.map(row => row.raw?.st?.val).filter(value => typeof value === 'string' && sensitiveValue(value))
+    const values = [...data.transientSecrets, ...inputSecrets]
+    const secrets = new Set(values.flatMap(value => [value, value.replace(/\s+/g, ' ').trim()]).filter(Boolean))
+    if ([...secrets].reduce((size, value) => size + value.length, 0) > 64_000) return { skipped: true }
+    currentSecrets = protectSecrets([...secrets])
+    const redact = makeSecretRedactor([...currentSecrets.rules, ...(baseline?.protectedValues.rules || []),
+      ...beforeSecrets, ...getRecentSecrets(tabId, origin)], 1)
+    const rows = new Map()
+    const title = data.rawTitle?.tooLong ? '••••' : redact(data.rawTitle ?? data.title).slice(0, 100)
+    if (title) rows.set('document-title', { line: '# ' + title })
+    for (const row of data.rows) {
+      const ref = row.ref == null ? undefined : slot * 10000 + row.ref
+      const key = ref ?? row.key
+      if (key === undefined) continue
+      const line = formatRedactedRow({ ...row, ref }, redact, href => redactUrlWith(href, redact, hit.href), 'interactive', true).line
+      const stamp = row.raw?.st?.valueStamp
+      if (line) rows.set(key, { line, stamp })
+    }
+    if (!baseline) {
+      const id = crypto.randomUUID()
+      const dispose = () => {
+        currentSecrets.erase()
+        clearTimeout(timer)
+        S.frameObservations.delete(id)
+      }
+      const timer = setTimeout(dispose, FRAME_BASELINE_TTL)
+      timer.unref?.()
+      S.frameObservations.set(id, { owner: refOwner, tabId, slot, entry, rows, origin, attach, epoch, nav, allEpoch,
+        href: hit.href, navigation: hit.navigation, path: hit.path.join('.'), observation, pageUrl: page.committedUrl,
+        expiresAt: Date.now() + FRAME_BASELINE_TTL, protectedValues: currentSecrets, dispose })
+      saved = true
+      while (S.frameObservations.size > 32) S.frameObservations.values().next().value.dispose()
+      return { token: id, controlEpoch: epoch }
+    }
+    const previous = new Map(baseline.rows)
+    const changes = []
+    const safeOld = (key, line) => formatRedactedRow({ ref: typeof key === 'number' ? key : undefined, line }, redact, redact, 'interactive', true).line
+    for (const [key, { line, stamp }] of rows) {
+      const old = previous.get(key)
+      if (!old) changes.push({ line: '[+] ' + line })
+      else if (safeOld(key, old.line) !== line || old.stamp !== stamp) {
+        changes.push({ line: '[~] ' + line, valueUpdated: line.includes('••••') && old.stamp !== stamp })
+      }
+      previous.delete(key)
+    }
+    for (const [key, { line }] of previous) changes.push({ line: '[-] ' + safeOld(key, line) })
+    const output = []
+    const updated = []
+    let chars = 0
+    for (const { line, valueUpdated } of changes) {
+      if (output.length >= 20 || chars + line.length > 1800) break
+      if (valueUpdated) updated.push(output.length)
+      output.push(line)
+      chars += line.length + 1
+    }
+    return { rows: output, updated, more: changes.length > output.length }
+  } catch {
+    checkRelease()
+    return { skipped: true }
+  } finally {
+    if (!saved) currentSecrets?.erase()
+    baseline?.dispose()
+  }
+}
+
+async function act({ tabId, ref, timeoutMs, ...args }, action, { check, verifyDoc } = {}) {
   tabId = Number(tabId)
   const slot = Math.floor(ref / 10000)
   const entry = tabSlots.get(tabId)?.get(slot)
@@ -1232,11 +1392,13 @@ async function act({ tabId, ref, timeoutMs, ...args }, action) {
   await allow(frames, frame.path, entry)
   const apply = async (operation = action, options = args) => {
     if (tabSlots.get(tabId)?.get(slot) !== entry) return null
+    check?.()
     const result = await inDocument(tabId, entry, frameAction, [ref % 10000, operation, options])
     if (result?.targetChanged) throw new Error('TARGET_CHANGED 目标内容已变化，请重新读取快照')
     return result
   }
   if (action !== 'locate') {
+    const origin = originOf(frames.get('')?.href)
     // Confirm the frame still has the active document after the prompt.
     // Pin the write to its document ID to also cover the injection race.
     try {
@@ -1246,8 +1408,12 @@ async function act({ tabId, ref, timeoutMs, ...args }, action) {
       if (/no frame|frame .*removed/i.test(error.message)) return { gone: true }
       throw error
     }
-    const result = await apply()
-    return result == null ? { gone: true } : { result }
+    if (verifyDoc) await verifyDoc()
+    const result = await apply(action, action === 'fill' ? { ...args, reportSensitive: true } : args)
+    check?.()
+    if (action === 'fill' && (result?.sensitive || sensitiveValue(String(args.value ?? ''))) &&
+        origin && entry.origin !== 'null') rememberSecrets(tabId, origin, [args.value])
+    return result == null ? { gone: true } : { result: result?.result ?? result }
   }
   if (!args?.verifyHit && !args?.verifyPoint) {
     for (let depth = 0; depth < frame.path.length; depth++) {
@@ -1373,7 +1539,7 @@ export function formatRedactedRow(row, red, redUrl, mode, hasSecrets) {
       if (st.href) extra += ' → ' + swCut(safe(st.href, true), 70)
       if (st.out?.length) extra += ' (' + st.out.join('，') + ')'
       const name = r.name ? ' ' + swQ(swCut(safe(r.name), 80)) : ''
-      line = '[' + ref + '] ' + r.role + name + extra
+      line = '[' + ref + '] ' + red(r.role) + name + extra
     }
     if (mode === 'page') line = swCut(line, 120)
     if (prefix) line = prefix + line
@@ -1398,12 +1564,13 @@ export function formatRedactedRow(row, red, redUrl, mode, hasSecrets) {
 
 export function initFrames() {
   const ops = {
-    frameSnapshot: args => collect(args, false),
+    frameSnapshot: (args, opts) => collect(args, false, opts),
+    frameObserve: observeFrame,
     frameTexts: args => collect(args, true),
     frameLocate: args => act(args, 'locate'),
     frameScroll: args => act(args, 'scroll'),
-    frameSetField: args => act(args, ['focus', 'fill', 'check'].includes(args.action) ? args.action : 'invalid'),
-    frameSelect: args => act(args, 'select'),
+    frameSetField: (args, opts) => act(args, ['focus', 'fill', 'check'].includes(args.action) ? args.action : 'invalid', opts),
+    frameSelect: (args, opts) => act(args, 'select', opts),
   }
   for (const name of Object.keys(ops)) {
     QUEUED.add(name)

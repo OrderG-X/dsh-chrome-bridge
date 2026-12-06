@@ -3,12 +3,13 @@ import { call } from '../core/transport.js'
 import { defineTool, present, textOutput } from '../core/tooldef.js'
 import { recordAction } from '../core/session.js'
 import { hasCap, emulateFocus, withCursor } from '../core/ext.js'
-import { probeState, finishAction, observeParam, expectParam, validateExpect, performAct, inBatch } from '../core/receipt.js'
+import { probeState, finishAction, observeParam, expectParam, validateExpect, performAct, inBatch, beginFrameObservation, releaseFrameObservations, observeFollowup, closedActionError } from '../core/receipt.js'
 import { chooserNote } from '../core/upload.js'
-import { isFrameRef } from '../features/frames.js'
+import { checkFrameFieldResult, isFrameRef } from '../features/frames.js'
+import { isAxRef } from '../vendor/extension/sw/ref-space.js'
 import { expectedDocId, locate, setField, setFields, staleRefHint } from '../refs.js'
 
-export function buildFill({ resolveTab, TAB }) {
+export function buildFill({ resolveTab, TAB, companion = () => false }) {
   return defineTool({
     name: 'browser_fill',
     description: t('tool.fill.desc'),
@@ -33,7 +34,7 @@ export function buildFill({ resolveTab, TAB }) {
     },
     output: textOutput,
     presentCall: present('fill', 'browser_fill'),
-    async execute({ tab, fields, submitRef, expect, observe }) {
+    async execute({ tab, fields, submitRef, expect, observe }, exec) {
       validateExpect(expect)
       const validRef = (ref) => Number.isSafeInteger(ref) && ref > 0
       if (!Array.isArray(fields) || fields.length < 1 || fields.length > 30) throw new Error(t('err.fillCount'))
@@ -46,13 +47,18 @@ export function buildFill({ resolveTab, TAB }) {
         }
       }
       if (submitRef !== undefined && !validRef(submitRef)) throw new Error(t('err.refNotInt', { ref: submitRef }))
+      if (fields.some(field => isAxRef(field.ref))) throw closedActionError()
 
       const tabId = await resolveTab(tab)
       recordAction(tabId)
       const normalized = fields.map((field) => ({
         ref: field.ref, action: fieldAction(field), value: field.value, checked: field.checked,
       }))
-      const done = (text, result, before, error) => finishAction(tabId, text, { before, result, observe, expect: error ? undefined : expect, error })
+      let frameObservations = []
+      const observedSlots = new Set()
+      const markObserved = ref => { if (isFrameRef(ref)) observedSlots.add(Math.floor(ref / 10000)) }
+      const done = (text, result, before, error) => finishAction(tabId, text, { before, result, observe, expect: error ? undefined : expect, error,
+        frameObservations: frameObservations.filter(({ ref }) => observedSlots.has(Math.floor(ref / 10000))) })
       const filled = []
       const summary = () => t('res.fill.done', { refs: filled.join(', ') || '—' })
       if (await hasCap('actV1') && !isFrameRef(submitRef) && normalized.every(({ ref }) => !isFrameRef(ref))) {
@@ -80,48 +86,70 @@ export function buildFill({ resolveTab, TAB }) {
             ? t('res.fill.submitFailed', { ref: submitRef, reason: error.message })
             : t('res.fill.stopped', { ref: failedRef, reason: error.message }))
           : submitRef !== undefined ? t('res.fill.submitted', { ref: submitRef }) : ''
-        return done(summary() + (note ? '\n' + note : '') + chooserNote(r, tabId), r, undefined, error)
+        return done(summary() + (note ? '\n' + note : '') + chooserNote(r, tabId, () => companion(exec)), r, undefined, error)
       }
 
-      await emulateFocus(tabId)
-      const before = await probeState(tabId)
-      const epoch = Number.isInteger(before?.controlEpoch) ? { controlEpoch: before.controlEpoch } : {}
-      const guardedCall = (op, args, ...rest) => call(op, { ...args, ...epoch }, ...rest)
-      for (let i = 0; i < normalized.length;) {
-        const field = normalized[i]
-        let failedRef = field.ref
+      const modernFrame = await hasCap('frameReceiptV1')
+      if (!modernFrame) await emulateFocus(tabId)
+      const before = modernFrame ? undefined : await probeState(tabId)
+      const { observations, ...control } = await beginFrameObservation(tabId, [...normalized.map(({ ref }) => ref), submitRef], observe, before, true)
+      frameObservations = observations
+      try {
+        const frameOnlyReceipt = observations.length > 0 && (observe === undefined || observe === 'diff')
+        const epoch = Number.isInteger(before?.controlEpoch) ? { controlEpoch: before.controlEpoch } : {}
+        const guardedCall = (op, args, ...rest) => call(op, { ...args, ...epoch, ...control }, ...rest)
+        let lastResult
+        for (let i = 0; i < normalized.length;) {
+          const field = normalized[i]
+          let failedRef = field.ref
+          try {
+            if (isFrameRef(field.ref)) {
+              if (modernFrame) {
+                lastResult = await performAct(tabId, { kind: 'frameField', ...field, ...control,
+                  expectedDocId: expectedDocId(tabId), frameOnlyReceipt })
+                checkFrameFieldResult(lastResult.result)
+              } else await setField(guardedCall, tabId, field)
+              markObserved(field.ref)
+              filled.push(`[${field.ref}]`)
+              i++
+              continue
+            }
+            let end = i + 1
+            while (end < normalized.length && !isFrameRef(normalized[end].ref)) end++
+            const chunk = normalized.slice(i, end)
+            const partial = await setFields(guardedCall, tabId, chunk)
+            filled.push(...chunk.slice(0, partial.completed).map(({ ref }) => `[${ref}]`))
+            if (partial.error) {
+              failedRef = chunk[partial.completed].ref
+              throw partial.error
+            }
+            i = end
+          } catch (error) {
+            if (error.code === 'NO_TAB') throw error
+            return await done(summary() + '\n' + t('res.fill.stopped', { ref: failedRef, reason: error.message }), lastResult, before, error)
+          }
+        }
+        if (submitRef === undefined) return await done(summary(), lastResult, before)
         try {
-          if (isFrameRef(field.ref)) {
-            await setField(guardedCall, tabId, field)
-            filled.push(`[${field.ref}]`)
-            i++
-            continue
+          let r
+          if (modernFrame) {
+            r = await performAct(tabId, { kind: isFrameRef(submitRef) ? 'clickFrameRef' : 'clickRef', ref: submitRef,
+              expectedDocId: expectedDocId(tabId), chooser: true, expect, ...control, frameOnlyReceipt,
+              observeFollowup: observeFollowup(observe) })
+          } else {
+            const el = await locate(guardedCall, tabId, submitRef)
+            r = el.selector
+              ? await guardedCall('clickEl', { tabId, selector: el.selector, ...withCursor(), chooser: true })
+              : await guardedCall('click', { tabId, x: el.x, y: el.y, ...withCursor(), chooser: true })
           }
-          let end = i + 1
-          while (end < normalized.length && !isFrameRef(normalized[end].ref)) end++
-          const chunk = normalized.slice(i, end)
-          const partial = await setFields(guardedCall, tabId, chunk)
-          filled.push(...chunk.slice(0, partial.completed).map(({ ref }) => `[${ref}]`))
-          if (partial.error) {
-            failedRef = chunk[partial.completed].ref
-            throw partial.error
-          }
-          i = end
+          markObserved(submitRef)
+          return await done(summary() + '\n' + t('res.fill.submitted', { ref: submitRef }) + chooserNote(r, tabId, () => companion(exec)), r, before)
         } catch (error) {
           if (error.code === 'NO_TAB') throw error
-          return done(summary() + '\n' + t('res.fill.stopped', { ref: failedRef, reason: error.message }), undefined, before, error)
+          return await done(summary() + '\n' + t('res.fill.submitFailed', { ref: submitRef, reason: error.message }), lastResult, before, error)
         }
-      }
-      if (submitRef === undefined) return done(summary(), undefined, before)
-      try {
-        const el = await locate(guardedCall, tabId, submitRef)
-        const r = el.selector
-          ? await guardedCall('clickEl', { tabId, selector: el.selector, ...withCursor(), chooser: true })
-          : await guardedCall('click', { tabId, x: el.x, y: el.y, ...withCursor(), chooser: true })
-        return done(summary() + '\n' + t('res.fill.submitted', { ref: submitRef }) + chooserNote(r, tabId), r, before)
-      } catch (error) {
-        if (error.code === 'NO_TAB') throw error
-        return done(summary() + '\n' + t('res.fill.submitFailed', { ref: submitRef, reason: error.message }), undefined, before, error)
+      } finally {
+        await releaseFrameObservations(tabId, frameObservations)
       }
     },
   })

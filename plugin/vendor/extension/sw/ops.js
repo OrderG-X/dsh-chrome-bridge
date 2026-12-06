@@ -15,7 +15,8 @@ import { waitCondition } from './conditions.js'
 import { snapshotScan } from './snapshot.js'
 import { act, dragGesture } from './actions.js'
 import { waitPhase, watchLifecycle } from './lifecycle.js'
-import { hashUrl, originOf, pageAccess, receiptOf, receiptState } from './page-access.js'
+import { clearActionSecrets, clearClosedSecretsUnverified } from './recent-secrets.js'
+import { clearRecentSecrets, hashUrl, originOf, pageAccess, receiptOf, receiptState } from './page-access.js'
 import { clickAndDownload } from './download.js'
 import { isSensitiveField, sensitiveValue } from './frames.js'
 import { buildState, diagnostics, releaseAllTabs, setOwnWindow, setPaused, setShowCursor, setCursorPace } from './popup-api.js'
@@ -276,7 +277,7 @@ const OPS = {
 
   async version() {
     return { version: chrome.runtime.getManifest().version, id: chrome.runtime.id,
-      caps: { actV1: true, navLifecycle: true, fastScroll: true, inPageWait: true, swDrag: true, snapshotV2: true, cursorPace: true } }
+      caps: { actV1: true, navLifecycle: true, fastScroll: true, inPageWait: true, swDrag: true, snapshotV2: true, cursorPace: true, closedShadowV1: true, frameReceiptV1: true } }
   },
 
   /**
@@ -363,6 +364,9 @@ const OPS = {
   /** 第二个参数只给扩展内部用（dispatch 只传 args）：空闲自动断开传 reason 'idle'，受保护网站的放行就不跟着作废 */
   async detach({ tabId }, { reason = 'detached' } = {}) {
     const id = Number(tabId)
+    clearRecentSecrets(id)
+    clearClosedSecretsUnverified(id)
+    clearActionSecrets(id)
     if (reason !== 'idle') {
       S.releasing.add(id)
       bumpControlEpoch(id)
@@ -982,7 +986,7 @@ const OPS = {
       };
       return { ...cov, x: ex, y: ey, tag: el.tagName.toLowerCase(),
                text: __dsh_norm(el.innerText || (['button', 'submit', 'reset'].includes(el.type) ? el.value : '') || el.getAttribute('aria-label') ||
-                 el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || '').slice(0, 80) };
+                 el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || '').slice(0, 512) };
     `, dl, guard)
     // mouseMoved 后、mousePressed 前始终核对坐标命中元素，防止遮挡消失或悬停重排后误点同行/邻行同名按钮
     const beforePress = async () => {
@@ -1064,7 +1068,7 @@ const OPS = {
     return { ...hit, target: pt, ...(pt.occluded && { occluded: pt.occluded }) }
   },
 
-  async type({ tabId, text, selector, clear = false, submit = false, chooser, noCursor, timeoutMs, expectedNavGen }, { deadline, check, pressCheck, verifyFrames, verifyFramesOnly, beforePress, docBinding, docGuardJs = '', expectedNavGen: optNavGen, releaseBinding, releaseNavGen, onSensitive } = {}) {
+  async type({ tabId, text, selector, clear = false, submit = false, chooser, noCursor, timeoutMs, expectedNavGen }, { deadline, check, pressCheck, verifyFrames, verifyFramesOnly, beforePress, docBinding, docGuardJs = '', expectedNavGen: optNavGen, releaseBinding, releaseNavGen, onSensitive, verifyPressTarget, selectText, onTyped, maskLabel = false } = {}) {
     const id = Number(tabId)
     const dl = deadline ?? (timeoutMs != null ? Date.now() + timeoutMs : undefined)
     const navGen = Number.isInteger(optNavGen) ? optNavGen : (Number.isInteger(expectedNavGen) ? expectedNavGen : undefined)
@@ -1081,7 +1085,7 @@ const OPS = {
     guard()
     // 名牌写上在输什么。只有确认焦点落在普通（非密码）输入框里才亮原文：焦点在 shadow DOM / 同源 iframe 里
     // 就往里找真正的焦点元素；找不到（跨域 iframe、关闭的 shadow root……）或者是密码/验证码样式的框，一律打码
-    const sensitive = sensitiveValue(text)
+    const sensitive = maskLabel || sensitiveValue(text)
     if (onSensitive && text) {
       const masked = sensitive || await evaluate(tabId, `(() => {
         let el = document.activeElement;
@@ -1161,7 +1165,7 @@ const OPS = {
     }
     guard()
     if (clear) {
-      const cleared = await evaluate(tabId, `(() => {
+      const cleared = selectText ? await selectText() : await evaluate(tabId, `(() => {
         ${docGuardJs}
         let el = document.activeElement;
         while (el) {
@@ -1182,16 +1186,17 @@ const OPS = {
       if (cleared?.navigated) throw new Error('BATCH_NAVIGATED 页面在步骤之间已变化或刷新，已停止后续步骤')
       if (!cleared?.ok) throw new Error('当前焦点不是可编辑输入框')
       await runBefore()
-      await pressKey(tabId, 'Backspace', { deadline: dl, check: pGuard, verifyFramesOnly, docBinding, expectedNavGen: navGen, releaseBinding, releaseNavGen: relGen })
+      await pressKey(tabId, 'Backspace', { deadline: dl, check: pGuard, verifyFramesOnly, verifyPressTarget, docBinding, expectedNavGen: navGen, releaseBinding, releaseNavGen: relGen })
     }
     if (text.length) {
       await runBefore()
-      await send(tabId, 'Input.insertText', { text }, budget(), pGuard, docBinding ? { docBinding } : undefined)
+      await send(tabId, 'Input.insertText', { text }, budget(), pGuard, docBinding ? { docBinding, ...(verifyPressTarget && { verifyPressTarget, verifyFramesOnly }) } : undefined)
     }
+    if (onTyped) await onTyped()
     if (submit) {
       const result = await withChooser(tabId, chooser, async () => {
         await runBefore()
-        await pressKey(tabId, 'Enter', { deadline: dl, check: pGuard, verifyFramesOnly, docBinding, expectedNavGen: navGen, releaseBinding, releaseNavGen: relGen })
+        await pressKey(tabId, 'Enter', { deadline: dl, check: pGuard, verifyFramesOnly, verifyPressTarget, docBinding, expectedNavGen: navGen, releaseBinding, releaseNavGen: relGen })
         return { submitted: true }
       })
       return { typed: text.length, selector: selector || null, ...result }
@@ -1271,7 +1276,7 @@ const OPS = {
 
   // ── 输入类 ───────────────────────────────────────────────────────────────
 
-  async hover({ tabId, x, y, selector, noCursor, timeoutMs, expectedNavGen }, { deadline, check, pressCheck, verifyFrames, verifyFramesOnly, beforePress, docBinding } = {}) {
+  async hover({ tabId, x, y, selector, noCursor, timeoutMs, expectedNavGen }, { deadline, check, pressCheck, verifyFrames, verifyFramesOnly, beforePress, docBinding, verifyPressTarget } = {}) {
     const dl = deadline ?? (timeoutMs != null ? Date.now() + timeoutMs : undefined)
     const fg = resolveFrameGuards(tabId, dl, check, pressCheck, verifyFrames, verifyFramesOnly, expectedNavGen)
     const guard = fg.guard, pGuard = fg.pGuard
@@ -1293,7 +1298,7 @@ const OPS = {
     if (beforePress) await beforePress()
     await verifyFrames()
     pGuard()
-    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: Math.round(px), y: Math.round(py), buttons: 0 }, dl && timeLeft(dl), pGuard, docBinding ? { docBinding } : undefined)
+    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: Math.round(px), y: Math.round(py), buttons: 0 }, dl && timeLeft(dl), pGuard, docBinding ? { docBinding, ...(verifyPressTarget && { verifyPressTarget, verifyFramesOnly }) } : undefined)
     return { x: Math.round(px), y: Math.round(py), target }
   },
 

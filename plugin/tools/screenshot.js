@@ -2,7 +2,8 @@ import { t } from '../core/locale.js'
 import { call } from '../core/transport.js'
 import { defineTool, present } from '../core/tooldef.js'
 import { shotRefs, saveShotResult } from '../core/shots.js'
-import { elementBox, locate, snapshot } from '../refs.js'
+import { closedActionError, elementBox, locate, snapshot } from '../refs.js'
+import { isAxRef } from '../vendor/extension/sw/ref-space.js'
 
 const unknownOp = (error, op) => new RegExp('(?:未知操作|unknown (?:operation|op))\\s*[:：]\\s*' + op + '\\b', 'i')
   .test(String(error && error.message || error))
@@ -175,6 +176,7 @@ export function buildScreenshot({ resolveTab, getAttachments, TAB, REF }) {
     },
     presentCall: present('screenshot', 'browser_screenshot'),
     async execute(args) {
+      if (args.mode === 'element' && isAxRef(args.ref)) throw closedActionError()
       const tabId = await resolveTab(args.tab)
       const format = String(args.format || '').toLowerCase() === 'png' ? 'png' : 'jpeg'
       const isJpeg = format === 'jpeg'

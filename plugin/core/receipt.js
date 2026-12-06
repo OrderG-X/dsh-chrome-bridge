@@ -3,8 +3,10 @@ import { getExtVersion, hasCap, isExtAtLeast } from './ext.js'
 import { hashUrl } from '../vendor/extension/sw/page-access.js'
 import { pageContent, short, WAIT_MAX_MS } from './tooldef.js'
 import { t } from './locale.js'
-import { observationBaseline, snapshot, staleRefHint } from '../refs.js'
+import { closedActionError, observationBaseline, snapshot, staleRefHint } from '../refs.js'
+import { isFrameRef } from '../features/frames.js'
 import { waitForCondition } from '../nav.js'
+import { RELEASED_MSG } from '../vendor/extension/sw/cursor.js'
 
 export const observeParam = () => ({
   type: 'string', enum: ['diff', 'viewport', 'page', 'none'], default: 'diff', description: t('param.observe'),
@@ -161,15 +163,28 @@ export function receiptText(receipt, result) {
   return lines.length ? '\n' + lines.join('\n') : ''
 }
 
-export async function observeResult(tabId, receipt, observe = 'diff', controlEpoch) {
-  if (observe === 'none' || blocksObservation(receipt) || !originOf(receipt.url)) return ''
+export function observeFollowup(observe) {
+  const batch = callInfo.getStore()?.batch
+  return batch ? batch.observe !== 'none' : observe !== 'none'
+}
+
+export async function releaseSecretTokens(tabId, tokens) {
+  const pending = (tokens || []).filter(Boolean)
+  if (!pending.length) return
+  tokens.length = 0
+  await call('frameObserve', { tabId, discard: true, secretTokens: pending }, 1500, true).catch(() => null)
+}
+
+export async function observeResult(tabId, receipt, observe = 'diff', controlEpoch, secretTokens) {
   try {
+    if (observe === 'none' || blocksObservation(receipt) || !originOf(receipt.url)) return ''
     const modern = await hasCap('snapshotV2')
     if (!modern && !receipt.legacySafe) return ''
     const epoch = Number.isInteger(controlEpoch) ? controlEpoch : receipt?.controlEpoch
     const opts = {
       autoObserve: true, expectedOrigin: originOf(receipt.url), details: true,
       ...(Number.isInteger(epoch) ? { controlEpoch: epoch } : {}),
+      ...(secretTokens?.length ? { secretTokens } : {}),
     }
     const base = !receipt.navigated && observe === 'diff' && observationBaseline(tabId, receipt.beforeUrl || receipt.url)
     if (base) {
@@ -184,7 +199,68 @@ export async function observeResult(tabId, receipt, observe = 'diff', controlEpo
       mode: observe === 'page' ? 'page' : 'interactive', maxChars: 2300,
     })
     return view.skipped || !view.text ? '' : '\n' + pageContent(view.text.slice(0, 2500))
-  } catch { return '' }
+  } catch { return '' } finally {
+    await releaseSecretTokens(tabId, secretTokens)
+  }
+}
+
+export async function beginFrameObservation(tabId, refs, observe, before, lockUnobserved = false) {
+  const observations = []
+  if (observe === 'none' && !lockUnobserved || callInfo.getStore()?.batch) return { observations }
+  const targets = new Map()
+  for (const ref of refs) if (isFrameRef(ref)) targets.set(Math.floor(ref / 10000), ref)
+  if (!targets.size || !await hasCap('frameReceiptV1')) return { observations }
+  const lock = await call('frameObserve', { tabId, lockOnly: true, controlEpoch: before?.controlEpoch }, 3000, true)
+  if (!Number.isInteger(lock?.controlEpoch) || !Number.isInteger(lock?.releaseAllEpoch)) throw new Error(t('err.batchControl'))
+  if (observe === 'none') return { observations, ...lock }
+  try {
+    for (const ref of targets.values()) {
+      const reply = await call('frameObserve', { tabId, ref, ...lock,
+        expectedOrigin: originOf(before?.url) || undefined }, 3000, true).catch(error => {
+        if (error.message.includes(RELEASED_MSG)) throw error
+        return null
+      })
+      observations.push({ ref, token: reply?.token })
+    }
+  } catch (error) {
+    await releaseFrameObservations(tabId, observations)
+    throw error
+  }
+  return { observations, ...lock }
+}
+
+export async function releaseFrameObservations(tabId, observations) {
+  const pending = (observations || []).filter(item => item?.token && !item.disposed)
+  if (!pending.length) return
+  for (const item of pending) item.disposed = true
+  await Promise.all(pending.map(({ ref, token }) =>
+    call('frameObserve', { tabId, ref, token, discard: true }, 1500, true).catch(() => null)))
+}
+
+async function frameObservationText(tabId, receipt, observations) {
+  const lines = []
+  try {
+    for (const item of observations) {
+      const { ref, token } = item
+      let diff = null
+      if (token && !blocksObservation(receipt) && !receipt.navigated) {
+        try {
+          diff = await call('frameObserve', { tabId, ref, token, controlEpoch: receipt.controlEpoch }, 3000, true)
+          if (diff && !diff.skipped) item.disposed = true
+        } catch {
+          diff = null
+        }
+      }
+      if (!Array.isArray(diff?.rows)) lines.push(t('res.action.frameUnverified', { ref }))
+      else if (!diff.rows.length && !diff.more) lines.push(t('res.action.frameUnchanged', { ref }))
+      else lines.push(t('res.action.frameChanges', { ref }) + '\n' +
+        pageContent(diff.rows.map((line, i) => diff.updated?.includes(i) ? line + ' ' + t('res.action.valueUpdated') : line)
+          .join('\n') + (diff.more ? '\n…' : '')))
+    }
+  } finally {
+    await releaseFrameObservations(tabId, observations)
+  }
+  return lines.length ? '\n' + lines.join('\n') : ''
 }
 
 const lastReceipts = new Map()
@@ -196,54 +272,81 @@ const receiptKey = (tabId) => {
 }
 export const lastReceipt = (tabId) => lastReceipts.get(receiptKey(tabId))
 
-export async function finishAction(tabId, text, { before, result, observe, expect, opened, error, skipObservation } = {}) {
+export async function finishAction(tabId, text, { before, result, observe = 'diff', expect, opened, error, skipObservation, frameObservations = [] } = {}) {
   const store = callInfo.getStore()
-  const receipt = await actionReceipt(tabId, before ?? store?.batch?.current, result, { opened })
-  const key = receiptKey(tabId)
-  if (key && receipt.url) {
-    lastReceipts.delete(key)
-    lastReceipts.set(key, receipt)
-    if (lastReceipts.size > 256) lastReceipts.delete(lastReceipts.keys().next().value)
-  }
-  let expectMet = result?.expectMet
-  if (expect && expectMet === undefined && !error) {
-    if (!blocksObservation(receipt)) {
-      try {
-        const [modernWait, modernAct] = await Promise.all([hasCap('inPageWait'), hasCap('actV1')])
-        if (!modernAct) {
+  const secretTokens = result?.secretToken ? [result.secretToken] : []
+  if (store?.batch && secretTokens.length) store.batch.secretTokens.push(...secretTokens)
+  try {
+    const receipt = await actionReceipt(tabId, before ?? store?.batch?.current, result, { opened })
+    const key = receiptKey(tabId)
+    if (key && receipt.url) {
+      lastReceipts.delete(key)
+      lastReceipts.set(key, receipt)
+      if (lastReceipts.size > 256) lastReceipts.delete(lastReceipts.keys().next().value)
+    }
+    let expectMet = result?.expectMet
+    if (expect && expectMet === undefined && !error) {
+      if (!blocksObservation(receipt)) {
+        try {
+          const [modernWait, modernAct] = await Promise.all([hasCap('inPageWait'), hasCap('actV1')])
+          if (!modernAct) {
+            expectMet = false
+          } else {
+            const epoch = receipt?.controlEpoch ?? before?.controlEpoch
+            await waitForCondition(call, tabId, expect, modernWait, {
+              ...(Number.isInteger(epoch) ? { controlEpoch: epoch } : {}),
+              noReattach: true,
+            })
+            expectMet = true
+          }
+        } catch (e) {
+          error ??= e
           expectMet = false
-        } else {
-          const epoch = receipt?.controlEpoch ?? before?.controlEpoch
-          await waitForCondition(call, tabId, expect, modernWait, {
-            ...(Number.isInteger(epoch) ? { controlEpoch: epoch } : {}),
-            noReattach: true,
-          })
-          expectMet = true
         }
-      } catch (e) {
-        error ??= e
+      } else {
         expectMet = false
       }
-    } else {
-      expectMet = false
     }
+    if (store?.batch) {
+      store.batch.receipt = receipt
+      store.batch.error = error ?? receipt.error
+      store.batch.skipObservation = Boolean(skipObservation)
+      if (expectMet === false && !store.batch.error) store.batch.error = new Error(t('res.action.expectUnmet'))
+    }
+    const note = expectMet === true ? '\n' + t('res.action.expectMet')
+      : expectMet === false ? '\n' + t('res.action.expectUnmet') : ''
+    const local = observe === 'none' || store?.batch || skipObservation ? ''
+      : await frameObservationText(tabId, receipt, frameObservations)
+    const closed = observe === 'diff' && result?.closedValue
+    let closedText = ''
+    if (closed && !store?.batch && !error && !skipObservation && !blocksObservation(receipt)) {
+      closedText = '\n' + (!closed.role || receipt.navigated
+        ? t('res.action.closedUnverified', closed)
+        : t('res.action.closedValue', closed) + (closed.hasValue ? ' = ••••' : '') +
+          ' ' + (closed.changed ? t('res.action.valueUpdated') : t('res.action.valueUnchanged')))
+    }
+    const targetOnly = observe === 'diff' && (closed || frameObservations.length)
+    const view = store?.batch || error || skipObservation || targetOnly ? ''
+      : await observeResult(tabId, receipt, observe, undefined, secretTokens)
+    return { text: text + receiptText(receipt, result) + note +
+      view + local + closedText }
+  } finally {
+    await releaseFrameObservations(tabId, frameObservations)
+    if (!store?.batch) await releaseSecretTokens(tabId, secretTokens)
   }
-  if (store?.batch) {
-    store.batch.receipt = receipt
-    store.batch.error = error ?? receipt.error
-    store.batch.skipObservation = Boolean(skipObservation)
-    if (expectMet === false && !store.batch.error) store.batch.error = new Error(t('res.action.expectUnmet'))
-  }
-  const note = expectMet === true ? '\n' + t('res.action.expectMet')
-    : expectMet === false ? '\n' + t('res.action.expectUnmet') : ''
-  return { text: text + receiptText(receipt, result) + note +
-    (store?.batch || error || skipObservation ? '' : await observeResult(tabId, receipt, observe)) }
 }
+
+export { closedActionError }
 
 export async function performAct(tabId, args) {
   try {
     return await call('act', { tabId, ...args, receipt: true, timeoutMs: actionTimeout(args.expect) - 65_000 }, actionTimeout(args.expect))
   } catch (error) {
+    if (error.message === 'AX_REF_COVERED') throw new Error(t('err.axCovered'), { cause: error })
+    if (error.message === 'AX_REF_OUTSIDE') throw new Error(t('err.axOutside'), { cause: error })
+    if (error.message === 'AX_REF_FOCUS') throw new Error(t('err.axFocus'), { cause: error })
+    if (error.message === 'FRAME_REF_FOCUS') throw Object.assign(new Error(t('err.frameFocus'), { cause: error }), { code: 'FRAME_REF_FOCUS' })
+    if (error.message === 'CLOSED_SHADOW_UNSUPPORTED_ACTION') throw closedActionError()
     if (/\bTARGET_CHANGED\b/.test(error.message)) throw new Error(t('err.targetChanged'), { cause: error })
     const match = /\bREF_GONE\s+(\d+)\b/.exec(error.message)
     if (!match) throw error

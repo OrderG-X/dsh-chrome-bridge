@@ -51,6 +51,7 @@ async function handle(msg) {
   if (!msg.op) return
   const { id, op, client } = msg
   const args = { ...msg.args }
+  if (['act', 'snapshotScan', 'frameObserve'].includes(op)) args.refOwner = clientKey(client)
   const t0 = Date.now()
   // 两笔时间分开算：整次请求（DSH 那头等多久）从收到起算；操作自己的执行预算（nav 30 秒、waitFor 15 秒……）
   // 从前置闸门（受保护网站确认）放行之后才开始算 —— 用户想一想再点放行，不该把操作本身的时间吃光
@@ -75,8 +76,9 @@ async function handle(msg) {
   const rawInput = op === 'cdp' && typeof args.method === 'string' && args.method.startsWith('Input.')
   const isDragReleaseCleanup = op === 'cdp' && args.method === 'Input.dispatchMouseEvent' &&
     args.params?.type === 'mouseReleased' && Number.isInteger(args.releaseOnlyForAttachSeq)
+  const isFrameObserveDiscard = op === 'frameObserve' && args.discard === true
   const controlledEval = op === 'eval' && args.requireControl === true
-  const guardedOp = !isDragReleaseCleanup && (TAKEOVER_OPS.has(op) || rawInput || op === 'cursor' || op === 'waitCondition' || op === 'networkIdle' || op === 'nav' || op === 'historyNav' || op === 'dialog' || controlledEval)
+  const guardedOp = !isDragReleaseCleanup && !isFrameObserveDiscard && (TAKEOVER_OPS.has(op) || rawInput || op === 'cursor' || op === 'waitCondition' || op === 'networkIdle' || op === 'nav' || op === 'historyNav' || op === 'dialog' || op === 'frameObserve' || controlledEval)
   const reqEpoch = Number.isInteger(tabId) ? (S.controlEpoch.get(tabId) || 0) : null
   const reqReleaseAll = S.releaseAllEpoch
   if (isDragReleaseCleanup && !Number.isInteger(args.controlEpoch) && reqEpoch !== null) {
@@ -88,9 +90,15 @@ async function handle(msg) {
     if (!Object.hasOwn(ops, op)) throw new Error(`未知操作: ${op}`)
     const fn = ops[op]
     await S.startupReady
+    if (isFrameObserveDiscard) {
+      const result = await fn(args)
+      post({ id, ok: true, result })
+      return
+    }
     const checkEpoch = () => {
       if (isDragReleaseCleanup) return
       if (guardedOp && S.releaseAllEpoch !== reqReleaseAll) throw new Error(RELEASED_MSG)
+      if (Number.isInteger(args.releaseAllEpoch) && S.releaseAllEpoch !== args.releaseAllEpoch) throw new Error(RELEASED_MSG)
       if (!Number.isInteger(tabId)) return
       if (Number.isInteger(args.controlEpoch) && (S.controlEpoch.get(tabId) || 0) !== args.controlEpoch) {
         throw new Error(RELEASED_MSG)

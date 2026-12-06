@@ -5,6 +5,7 @@ import {
 import { bumpControlEpoch, hidePageCursor, isAgentInputActive, markCursor } from './cursor.js'
 import { connect, post } from './native.js'
 import { getOps } from './ops.js'
+import { clearActionSecrets, clearClosedSecretsUnverified, clearRecentSecrets } from './recent-secrets.js'
 import { ACTIVITY_MAX, DETACH_IDLE_MS, S } from './state.js'
 import { CURSOR_FAVICON } from './tabui.js'
 import { controlledCount, isExtUrl, log, updateBadge } from './util.js'
@@ -168,6 +169,9 @@ async function diagnostics(state) {
 
 async function releaseAllTabs() {
   S.releaseAllEpoch += 1
+  for (const id of S.recentSecrets.keys()) clearRecentSecrets(id)
+  for (const id of [...S.unverifiedClosedDocs.keys()]) clearClosedSecretsUnverified(id)
+  for (const entry of [...S.actionSecrets.values()]) entry.dispose()
   for (const id of new Set([...S.attached, ...S.ensureInflight.keys(), ...S.tabQueues.keys()])) bumpControlEpoch(id)
   revokeAllGrants('detached')   // 全部放开 = 全部解绑：受保护网站的放行和正在等的确认一起作废
   await Promise.all([...new Set([...S.attached, ...S.ensureInflight.keys()])].map(releaseTab))

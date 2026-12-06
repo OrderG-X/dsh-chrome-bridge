@@ -3,9 +3,10 @@ import { call } from '../core/transport.js'
 import { defineTool, present, textOutput } from '../core/tooldef.js'
 import { hasCap, emulateFocus, withCursor, hasBuiltinCursor } from '../core/ext.js'
 import { isFrameRef } from '../features/frames.js'
-import { expectedDocId, locate, staleRefHint } from '../refs.js'
+import { closedActionError, expectedDocId, locate, staleRefHint } from '../refs.js'
 import { finishAction, observeParam, probeState, inBatch } from '../core/receipt.js'
 import { describeDragEnd, drag } from '../drag.js'
+import { isAxRef } from '../vendor/extension/sw/ref-space.js'
 
 export function buildDrag({ resolveTab, TAB, REF }) {
   return defineTool({
@@ -29,6 +30,7 @@ export function buildDrag({ resolveTab, TAB, REF }) {
     output: textOutput,
     presentCall: present('drag', 'browser_drag'),
     async execute(args) {
+      if (isAxRef(args.fromRef) || isAxRef(args.toRef)) throw closedActionError()
       const tabId = await resolveTab(args.tab)
       const end = (p) => {
         const ref = args[`${p}Ref`]

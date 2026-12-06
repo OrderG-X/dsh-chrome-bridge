@@ -673,6 +673,7 @@ async function pressKey(tabId, spec, opts = {}) {
     docBinding: opts.docBinding ? { ...relBinding, ...opts.docBinding, expectedDocToken: opts.docBinding.expectedDocToken ?? relBinding.expectedDocToken } : relBinding,
     ...(opts.docBinding ? {} : { docBindingError: bindErr }),
     ...(typeof opts.verifyFramesOnly === 'function' ? { verifyFramesOnly: opts.verifyFramesOnly } : {}),
+    verifyPressTarget: opts.verifyPressTarget,
   }
   await send(tabId, 'Input.dispatchKeyEvent', {
     ...base, type: suppressText ? 'rawKeyDown' : 'keyDown',
