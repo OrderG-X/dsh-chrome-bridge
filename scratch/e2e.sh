@@ -8,7 +8,11 @@ fail=0
 t() { echo; echo "════ $* ════"; "$@" || fail=1; }
 
 t node scratch/e2e-chrome.mjs
-t node scratch/e2e-dsh.mjs
+# 每次启动独立的 DSH / Chrome；保留滚动的 npm 通道，日志打印实际版本。
+t node scratch/e2e-dsh.mjs --dsh latest
+case "$(node -p process.platform)" in
+  darwin|win32) t node scratch/e2e-dsh.mjs --dsh next ;;
+esac
 
 if [ "$(node -p process.platform)" = win32 ]; then
   t node scratch/e2e-chrome.mjs --cjk-home

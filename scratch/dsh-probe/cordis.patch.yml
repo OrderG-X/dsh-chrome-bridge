@@ -1,0 +1,3 @@
+- insert:
+    - id: chrome-bridge-ci-probe
+      name: 'dsh-chrome-bridge-ci-probe'
