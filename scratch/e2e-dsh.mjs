@@ -3,12 +3,15 @@
  *   ① 打包插件，装进一个全新的 DSH（dsh plugin add），启动网页版 —— 插件在 DSH 里加载时自己装好宿主、写好注册
  *   ② 起一个真浏览器，加载扩展，等它按注册拉起宿主
  *   ③ 问 DSH 网页端上插件的设置页接口：插件（在 DSH 进程里）→ 宿主 → 扩展 整条线连上了没有
+ *   ④ 测试插件从真 DSH 注册表调用 browser_tabs + browser_read，核对临时页面独有的随机文本
  *
  *   node scratch/e2e-dsh.mjs [--dsh latest|next|<版本>] [--headed]
  * CI 里用真 HOME 和默认宿主目录；本地跑时 HOME、宿主目录、DSH_HOME 全换成临时的。
  */
 
 import fs from 'node:fs'
+import { createServer } from 'node:http'
+import { randomBytes } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn, spawnSync, execFile } from 'node:child_process'
@@ -30,7 +33,7 @@ if (LOCAL) {
   for (const k of ['DSH_BRIDGE_SOCK', 'DSH_BRIDGE_TOKEN', 'DSH_BRIDGE_LOG']) delete process.env[k]
   fs.mkdirSync(process.env.HOME, { recursive: true })
 }
-const env = { ...process.env, DSH_HOME: path.join(tmp, 'dsh-home'), npm_config_registry: REGISTRY }
+const env = { ...process.env, BRIDGE_CI_PROBE_DIR: tmp, DSH_HOME: path.join(tmp, 'dsh-home'), npm_config_registry: REGISTRY }
 const PATH_KEY = Object.keys(env).find((k) => k.toUpperCase() === 'PATH') || 'PATH'
 env[PATH_KEY] = `${path.join(tmp, 'cli', 'node_modules', '.bin')}${path.delimiter}${env[PATH_KEY]}`
 const npm = WIN ? 'npm.cmd' : 'npm'
@@ -40,6 +43,7 @@ const run = (cmd, args, opts = {}) => {
 }
 
 const { check, failed, summary } = checker()
+let fixture
 let web = null
 let browser = null
 let webLog = ''
@@ -61,6 +65,13 @@ try {
 
   const add = run(process.execPath, [path.join(cliDir, 'lib', 'bin.js'), 'plugin', '--profile', 'web', 'add', path.join(tmp, tgz)], { cwd: tmp })
   if (!check('DSH 装上插件', add.code === 0, add.out.slice(-1500))) throw new Error('插件没装上')
+
+  // 独立测试包，不改、不重新打包被测插件，也不向 DSH 增加 HTTP 路由。
+  const probe = run(npm, ['pack', '--pack-destination', tmp, '--silent'], { cwd: path.join(ROOT, 'scratch', 'dsh-probe') })
+  if (probe.code !== 0) throw new Error('探针打包失败')
+  const probeFile = fs.readdirSync(tmp).find((f) => f.startsWith('dsh-chrome-bridge-ci-probe-') && f.endsWith('.tgz'))
+  const installProbe = run(process.execPath, [path.join(cliDir, 'lib', 'bin.js'), 'plugin', '--profile', 'web', 'add', path.join(tmp, probeFile)], { cwd: tmp })
+  if (!check('装入独立 DSH 测试探针', installProbe.code === 0, installProbe.out.slice(-1000))) throw new Error('探针安装失败')
 
   const url = await new Promise((resolve) => {
     web = spawn(process.execPath, [path.join(cliDir, 'lib', 'bin.js'), 'web', '--no-open', '--port', '0', '--host', '127.0.0.1'], { env, cwd: tmp, stdio: ['ignore', 'pipe', 'pipe'] })
@@ -111,10 +122,29 @@ try {
     check('设置页报的插件版本对', state.plugin === JSON.parse(fs.readFileSync(path.join(ROOT, 'plugin/package.json'), 'utf8')).version, state.plugin)
     check('设置页认出的是本地解压版扩展', state.ext && state.ext.id === FIXED_EXT_ID, JSON.stringify(state.ext))
   }
+  if (!state?.connected) throw new Error('未连接，不发起工具调用')
+  const proof = 'BRIDGE-' + randomBytes(16).toString('hex')
+  fixture = createServer((req, res) => {
+    if (req.url !== '/fixture') return res.writeHead(404).end()
+    res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' })
+    res.end(`<!doctype html><p id="proof">${proof}</p>`)
+  })
+  await new Promise((resolve, reject) => {
+    fixture.once('error', reject)
+    fixture.listen(0, '127.0.0.1', resolve)
+  })
+  fs.writeFileSync(path.join(tmp, 'start.tmp'), String(fixture.address().port))
+  fs.renameSync(path.join(tmp, 'start.tmp'), path.join(tmp, 'start'))
+  const receipt = path.join(tmp, 'proof.json')
+  for (let i = 0; i < 600 && !fs.existsSync(receipt) && web.exitCode === null; i++) await sleep(250)
+  if (!fs.existsSync(receipt)) throw new Error('DSH 工具调用未返回')
+  const result = JSON.parse(fs.readFileSync(receipt, 'utf8'))
+  check('DSH 注册表 browser_tabs 打开本地页面 → browser_read 读回随机文本', result.proof === proof, result.phase + ': ' + (result.error || '文本不符'))
 } catch (e) {
   check('没有异常', false, e && e.stack || e)
 } finally {
   if (failed().length) dumpLogs(`── DSH 网页版日志 ──\n${webLog.split('\n').slice(-40).join('\n')}${browser ? `\n── 浏览器 stderr ──\n${browser.log().split('\n').slice(-20).join('\n')}` : ''}`)
+  fixture?.close()
   if (browser) await browser.close()
   if (web && web.exitCode === null) {
     if (WIN) await new Promise((r) => execFile('taskkill', ['/pid', String(web.pid), '/T', '/F'], () => r()))
