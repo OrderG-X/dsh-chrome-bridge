@@ -31,7 +31,9 @@ window.__ModuleLoader__.load({
     const PKG = 'dsh-chrome-bridge'
     const ROW = 'chrome-bridge'
     const NS = 'dsh-chrome-bridge'
-    const ROUTE = '/dsh-chrome-bridge/panel'
+    // 子路径反代下接口随 document.baseURI 偏移，根路径与桌面壳仍为 '/'
+    const BASE = (() => { try { const p = new URL('.', document.baseURI).pathname.replace(/^\/+/, '/'); return p.startsWith('/') && p.endsWith('/') ? p : '/' } catch { return '/' } })()
+    const ROUTE = BASE + 'dsh-chrome-bridge/panel'
     const REPO = 'https://github.com/OrderG-X/dsh-chrome-bridge'
 
     // 占位符用 %x：不跟 DSH 自己的 {name} 插值撞
