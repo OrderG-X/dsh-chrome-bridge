@@ -2,6 +2,13 @@
 
 本文件汇总 `dsh-chrome-bridge` 历次正式发布记录，完整安装包与附件见 [GitHub Releases](https://github.com/OrderG-X/dsh-chrome-bridge/releases)。
 
+## [v2.2.1](https://github.com/OrderG-X/dsh-chrome-bridge/releases/tag/v2.2.1) — 支持从子路径打开 DSH（2026-12-19）
+
+- DSH 放在带路径的反向代理后面时（比如 NAS 的 `/app/Harness/dsh/`），浏览器桥的设置页能正常读到连接状态。
+- Chrome 扩展没有改动，不用更新扩展。
+
+When DSH sits behind a reverse proxy with a path prefix (for example `/app/Harness/dsh/` on a NAS), the settings page now loads the connection status. The Chrome extension is unchanged and needs no update.
+
 ## v2.2.0 — 闭合 Shadow 快照、跨站框架回看和 macOS 原生对话框提示
 
 - `browser_read what=snapshot source=ax` 按需查找主文档闭合 Shadow DOM 的可操作控件，支持按编号点击、聚焦、悬停和键入。默认 DOM 快照保持原路径。
