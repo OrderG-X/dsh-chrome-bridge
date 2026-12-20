@@ -16,6 +16,8 @@ const UID = typeof process.getuid === 'function' ? process.getuid() : null
 
 let sessionHostGetter = null
 let forgetClosedTab = null
+let connectedHostHandler = null
+let lastConnected = null
 let cachedEndpoint
 const ENDPOINT_TTL_MS = 1000
 
@@ -25,38 +27,56 @@ export function setClosedTabHandler(fn) {
 export function setSessionHostGetter(fn) {
   sessionHostGetter = typeof fn === 'function' ? fn : null
 }
+export function setConnectedHostHandler(fn) {
+  connectedHostHandler = typeof fn === 'function' ? fn : null
+}
+export function lastConnectedEndpoint() {
+  return lastConnected
+}
 
 // 统一按 host/profile、当前调用上下文（callInfo.host）、会话绑定宿主、最近聚焦宿主或旧单路径解析目标。
 export function resolveEndpoint(host) {
   const store = callInfo.getStore()
   const selectedHost = host || store?.host || null
-  const explicit = Boolean(selectedHost)
-  const sessionHost = !selectedHost && sessionHostGetter ? sessionHostGetter() : null
+  const legacyOnly = !host && !selectedHost && Boolean(store?.legacyOnly)
+  const exact = !host && !legacyOnly && Boolean(store?.host && store?.exactHost)
+  const explicit = Boolean(selectedHost) || legacyOnly
+  const sessionHost = !selectedHost && !legacyOnly && sessionHostGetter ? sessionHostGetter() : null
   const env = JSON.stringify([bridgeDir(), process.env.DSH_BRIDGE_SOCK, process.env.DSH_BRIDGE_TOKEN])
-  const route = selectedHost || sessionHost
+  const route = legacyOnly ? `legacy:only:${store?.legacyToken || ''}` : exact ? `exact:${selectedHost}` : (selectedHost || sessionHost)
   if (cachedEndpoint?.env === env && performance.now() < cachedEndpoint.until &&
       cachedEndpoint.explicit === explicit &&
-      (cachedEndpoint.route === route || (route !== null && route === cachedEndpoint.endpoint.id))) {
+      (cachedEndpoint.route === route || (!exact && route !== null && route === cachedEndpoint.endpoint.id))) {
     return cachedEndpoint.endpoint
   }
   cachedEndpoint = undefined
-  const endpoint = resolveHost({ host: selectedHost, sessionHost })
+  const endpoint = legacyOnly
+    ? resolveHost({ legacyOnly: true, legacyToken: store?.legacyToken || null })
+    : exact
+      ? resolveHost({ exactHost: selectedHost })
+      : resolveHost({ host: selectedHost, sessionHost })
   if (typeof route !== 'object' || route === null) {
     cachedEndpoint = { route, explicit, env, endpoint, until: performance.now() + ENDPOINT_TTL_MS }
   }
   return endpoint
 }
 
+function singleEndpointUp(ep) {
+  const socket = ep && ep.socket
+  return Boolean(socket) && (WIN || fs.existsSync(socket))
+}
+
 /** 宿主起没起：socket 文件在不在；Windows 看 token 文件或注册表里有没有管道名（宿主退出时会删掉） */
 export function hostUp(endpoint) {
-  let target = endpoint
-  if (!target) {
-    try { target = resolveEndpoint() } catch {
-      try { target = resolveHost() } catch { return false }
-    }
+  if (endpoint) return singleEndpointUp(endpoint)
+  let target = null
+  try { target = resolveEndpoint() } catch {
+    try { target = resolveHost() } catch { return false }
   }
-  const socket = target && target.socket
-  return Boolean(socket) && (WIN || fs.existsSync(socket))
+  for (let cur = target; cur; cur = cur.fallback) {
+    if (singleEndpointUp(cur)) return true
+  }
+  return false
 }
 
 const { O_WRONLY, O_CREAT, O_APPEND, O_NOFOLLOW } = fs.constants
@@ -77,7 +97,9 @@ export function trace(line) {
     if (traceDir !== dir) {
       traceDir = dir
       traceOk = false
-      try { fs.mkdirSync(dir, { mode: 0o700 }) } catch {}
+      if (!fs.lstatSync(dir, { throwIfNoEntry: false })) {
+        try { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }) } catch {}
+      }
       checkDir(dir)
       traceOk = true
     }
@@ -104,7 +126,7 @@ export const BASE_CLIENT = { kind: 'dsh', pid: process.pid }
  */
 let aided = false
 function firstAid() {
-  if (aided) return ''
+  if (aided || process.env.DSH_BRIDGE_NO_FIRST_AID === '1' || process.env.DSH_BRIDGE_DIR || process.env.DSH_BRIDGE_SOCK || process.env.DSH_BRIDGE_TOKEN) return ''
   aided = true
   try {
     if (hostUp()) return ''
@@ -146,23 +168,29 @@ export function call(op, args = {}, timeoutMs = 65000, quiet = false, opts = {})
       }
     }
   }
-  return new Promise((resolve, reject) => {
-    let endpoint
-    try {
-      endpoint = resolveEndpoint(opts && (opts.host ?? opts.profile))
-    } catch (e) {
-      return reject(e)
-    }
+  const attempt = (ep, allowFallback) => new Promise((resolve, reject) => {
     const fail = (error) => {
-      if (cachedEndpoint?.endpoint === endpoint) cachedEndpoint = undefined
+      if (cachedEndpoint?.endpoint === ep) cachedEndpoint = undefined
       reject(error)
     }
-    const { socket, tokenFile, dir } = endpoint
-    if (!hostUp(endpoint)) {
+    const { socket, tokenFile, dir } = ep
+    if (!singleEndpointUp(ep)) {
+      if (allowFallback && ep.fallback) {
+        if (cachedEndpoint?.endpoint === endpoint) cachedEndpoint = undefined
+        return resolve(attempt(ep.fallback, true))
+      }
       return fail(new Error(t('err.bridgeDown', { sock: socket || tokenFile || dir, hint: hint() })))
     }
-    try { checkDir(WIN ? dir : path.dirname(socket)) } catch (e) { return fail(e) }
-    const token = endpoint.token || null
+    try {
+      checkDir(WIN ? dir : path.dirname(socket))
+    } catch (e) {
+      if (allowFallback && ep.fallback) {
+        if (cachedEndpoint?.endpoint === endpoint) cachedEndpoint = undefined
+        return resolve(attempt(ep.fallback, true))
+      }
+      return fail(e)
+    }
+    const token = ep.token || null
     const id = crypto.randomUUID()
     const sock = net.connect(socket)
     let acc = ''
@@ -178,7 +206,7 @@ export function call(op, args = {}, timeoutMs = 65000, quiet = false, opts = {})
     sock.setEncoding('utf8')
     let client = BASE_CLIENT
     if (store) {
-      const { host: _host, batch: _batch, ...rest } = store
+      const { host: _host, exactHost: _exactHost, pendingTab: _pendingTab, pendingEpoch: _pendingEpoch, epochGuard: _epochGuard, legacyOnly: _legacyOnly, legacyToken: _legacyToken, batch: _batch, ...rest } = store
       client = rest
     }
     // timeoutMs 也带给宿主：它按这个等扩展，不再一律 45 秒（等元素、截图这类慢操作以前必定被它掐掉）
@@ -189,11 +217,23 @@ export function call(op, args = {}, timeoutMs = 65000, quiet = false, opts = {})
       if (i < 0) return
       let msg
       try { msg = JSON.parse(acc.slice(0, i)) } catch { return finish(fail, new Error(t('err.badJson'))) }
-      if (msg.ok) return finish(resolve, msg.result)
+      lastConnected = ep
+      const curStore = callInfo.getStore()
+      if (curStore && ep.id && (!explicitHost || !curStore.host)) {
+        curStore.host = String(ep.id)
+        curStore.exactHost = true
+      }
+      if (ep !== endpoint && cacheBefore) {
+        cachedEndpoint = { ...cacheBefore, endpoint: ep, until: performance.now() + ENDPOINT_TTL_MS }
+      }
+      if (msg.ok) {
+        connectedHostHandler?.(ep, endpoint, curStore, op, Boolean(explicitHost))
+        return finish(resolve, msg.result)
+      }
       const message = String(msg.error || t('err.unknownHostError'))
       const tabId = args.tabId ?? args.openerTabId
       if (tabId != null && /No tab with id|tab (?:has been |was |is )?closed|标签页已经不存在|标签页(?:已被|已|被)关闭|вкладка закрыта/i.test(message)) {
-        forgetClosedTab?.(tabId, endpoint.id)
+        forgetClosedTab?.(tabId, ep.id)
         const error = new Error(t('err.noTab'))
         error.code = 'NO_TAB'
         return finish(fail, error)
@@ -228,6 +268,10 @@ export function call(op, args = {}, timeoutMs = 65000, quiet = false, opts = {})
       finish(fail, failure)
     })
     sock.on('error', (e) => {
+      if (allowFallback && ep.fallback && ['ENOENT', 'ECONNREFUSED'].includes(e.code)) {
+        if (cachedEndpoint?.endpoint === endpoint) cachedEndpoint = undefined
+        return finish(resolve, attempt(ep.fallback, true))
+      }
       const message = e.code === 'ECONNREFUSED' ? t('err.staleSocket')
         : ['ECONNRESET', 'EPIPE'].includes(e.code) ? t('err.closed')
           : t('err.connect', { message: e.message, hint: hint() })
@@ -240,6 +284,15 @@ export function call(op, args = {}, timeoutMs = 65000, quiet = false, opts = {})
       finish(fail, err)
     }, timeoutMs)
   })
+  const explicitHost = opts && (opts.host ?? opts.profile)
+  let endpoint
+  try {
+    endpoint = resolveEndpoint(explicitHost)
+  } catch (e) {
+    return Promise.reject(e)
+  }
+  const cacheBefore = cachedEndpoint && cachedEndpoint.endpoint === endpoint ? cachedEndpoint : null
+  return attempt(endpoint, true)
 }
 
 /**

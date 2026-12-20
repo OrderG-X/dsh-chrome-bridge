@@ -2,6 +2,14 @@
 
 本文件汇总 `dsh-chrome-bridge` 历次正式发布记录，完整安装包与附件见 [GitHub Releases](https://github.com/OrderG-X/dsh-chrome-bridge/releases)。
 
+## [v2.2.2](https://github.com/OrderG-X/dsh-chrome-bridge/releases/tag/v2.2.2) — 修复 Windows `%TEMP%` 权限异常导致原生宿主秒断（2026-12-20）
+
+- Windows `%TEMP%` 父目录权限异常时，即使子目录已存在，`mkdirSync` 也会抛 `EPERM` 撞崩宿主（[#11](https://github.com/OrderG-X/dsh-chrome-bridge/issues/11)）。现改为先 `lstatSync` 检查目录，并将 Windows 默认运行目录迁至 `~/.dsh/chrome-bridge/run`（避开 `%TEMP%` 权限问题与存储感知自动清理，升级未重启浏览器期间平滑兼容旧目录）。
+- 宿主目录落盘 `package.json`（`"type": "module"`），防止上级用户目录存在 CommonJS `package.json` 导致宿主启动报错；宿主启动失败原因与 Windows `cmd AutoRun` 风险直接透出到 DSH 插件设置页。
+- 浏览器扩展日志时间改为本地时间显示（扩展 v2.2.1；仅更新 DSH 插件即可立即修复 [#11](https://github.com/OrderG-X/dsh-chrome-bridge/issues/11) 断连，无需等待商店版扩展更新）。
+
+Fixes immediate native host disconnects on Windows when `%TEMP%` parent ACLs cause `mkdirSync` to throw `EPERM` even on existing directories ([#11](https://github.com/OrderG-X/dsh-chrome-bridge/issues/11)): checks `lstatSync` first, moves the default Windows runtime directory to `~/.dsh/chrome-bridge/run` with seamless fallback to legacy `%TEMP%\dsh-bridge`, writes `{"type":"module"}` to the host directory, surfaces host startup errors and Windows `cmd AutoRun` warnings on the DSH settings page, and formats extension log timestamps in local time. Updating the DSH plugin alone fixes the disconnect immediately without waiting for a Web Store extension update.
+
 ## [v2.2.1](https://github.com/OrderG-X/dsh-chrome-bridge/releases/tag/v2.2.1) — 支持从子路径打开 DSH（2026-12-19）
 
 - DSH 放在带路径的反向代理后面时（比如 NAS 的 `/app/Harness/dsh/`），浏览器桥的设置页能正常读到连接状态。

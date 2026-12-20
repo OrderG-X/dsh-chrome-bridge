@@ -49,19 +49,65 @@ import crypto from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
-// 和宿主同一个约定：只有当前用户进得去的 /tmp/dsh-bridge-<uid>/（Windows：%TEMP%\dsh-bridge）
+// 和宿主同一个约定：Unix 为 /tmp/dsh-bridge-<uid>/；Windows 默认 ~/.dsh/chrome-bridge/run（兼容旧版 %TEMP%\dsh-bridge）
 const WIN = process.platform === 'win32'
-const DIR = process.env.DSH_BRIDGE_DIR || (WIN ? path.join(os.tmpdir(), 'dsh-bridge') : `/tmp/dsh-bridge-${process.getuid()}`)
+const WIN_DIRS = [path.join(os.homedir(), '.dsh', 'chrome-bridge', 'run'), path.join(os.tmpdir(), 'dsh-bridge')]
+const DIR = process.env.DSH_BRIDGE_DIR || (WIN ? WIN_DIRS[0] : `/tmp/dsh-bridge-${process.getuid()}`)
+const SEARCH_DIRS = process.env.DSH_BRIDGE_DIR || !WIN ? [DIR] : WIN_DIRS
 const HOSTS_DIR = path.join(DIR, 'hosts')
 const TOKEN_FILE = process.env.DSH_BRIDGE_TOKEN || path.join(DIR, 'dsh-bridge.token')
 const FIXED_SOCK = process.env.DSH_BRIDGE_SOCK || (WIN ? null : path.join(DIR, 'dsh-bridge.sock'))
 const STORE_EXT_IDS = ['bippcbbbipppmhjkjomgdnjbooecbimo']
 const STALE_MS = 120_000
+const seenHostIds = new Set()
+
+function rememberSeenHostId(id) {
+  const key = String(id || '').trim().toLowerCase()
+  if (!key) return
+  seenHostIds.delete(key)
+  seenHostIds.add(key)
+  while (seenHostIds.size > 512) {
+    const oldest = seenHostIds.values().next().value
+    if (oldest === undefined) break
+    seenHostIds.delete(oldest)
+  }
+}
 
 /** token 文件：第一行 token；Windows 上第二行是宿主这次起的命名管道 */
-function tokenLines() {
-  try { return fs.readFileSync(TOKEN_FILE, 'utf8').split('\n').map((l) => l.trim()) } catch { return [] }
+function legacyTokenInfo() {
+  if (process.env.DSH_BRIDGE_TOKEN) {
+    const tf = path.resolve(process.env.DSH_BRIDGE_TOKEN)
+    const td = (process.env.DSH_BRIDGE_DIR || !WIN) ? DIR : path.dirname(tf)
+    try {
+      const lines = fs.readFileSync(tf, 'utf8').split('\n').map((l) => l.trim())
+      return { dir: td, tokenFile: tf, lines, alt: null }
+    } catch { return { dir: td, tokenFile: tf, lines: [], alt: null } }
+  }
+  if (!WIN || process.env.DSH_BRIDGE_DIR) {
+    try {
+      const lines = fs.readFileSync(TOKEN_FILE, 'utf8').split('\n').map((l) => l.trim())
+      return { dir: DIR, tokenFile: TOKEN_FILE, lines, alt: null }
+    } catch { return { dir: DIR, tokenFile: TOKEN_FILE, lines: [], alt: null } }
+  }
+  const explicitSock = process.env.DSH_BRIDGE_SOCK || null
+  const found = []
+  for (const d of SEARCH_DIRS) {
+    const tf = path.join(d, 'dsh-bridge.token')
+    try {
+      const lines = fs.readFileSync(tf, 'utf8').split('\n').map((l) => l.trim())
+      if (lines[0]) found.push({ dir: d, tokenFile: tf, lines })
+    } catch {}
+  }
+  if (explicitSock) {
+    const exact = found.find((x) => x.lines[1] === explicitSock)
+    if (exact) return { ...exact, alt: null }
+  }
+  const viable = explicitSock ? found : found.filter((x) => Boolean(x.lines[1]))
+  const primary = viable[0] || found[0] || { dir: DIR, tokenFile: TOKEN_FILE, lines: [] }
+  const alt = !explicitSock && viable.length > 1 ? viable.find((x) => x !== primary && x.lines[1] !== primary.lines[1]) : null
+  return { ...primary, alt: alt || null }
 }
+function tokenLines() { return legacyTokenInfo().lines }
 function hostSock() { return FIXED_SOCK || tokenLines()[1] || null }
 function endpointUp(ep) { return Boolean(ep && ep.socket) && (WIN || fs.existsSync(ep.socket)) }
 
@@ -139,42 +185,47 @@ function isUnixSocket(sockPath) {
 }
 
 function scanHosts() {
-  if (!safeDir(DIR) || !safeDir(HOSTS_DIR)) return { hosts: [], duplicates: [], possibleDuplicates: [] }
-  let files = []
-  try { files = fs.readdirSync(HOSTS_DIR) } catch { return { hosts: [], duplicates: [], possibleDuplicates: [] } }
   const now = Date.now()
   const raw = []
-  for (const name of files) {
-    if (!name.endsWith('.json')) continue
-    const full = path.join(HOSTS_DIR, name)
-    try {
-      const st = fs.lstatSync(full)
-      if (!st.isFile() || (!WIN && st.uid !== process.getuid())) continue
-      const data = JSON.parse(fs.readFileSync(full, 'utf8'))
-      if (!data || typeof data !== 'object') continue
-      if (!isPidAlive(data.pid)) continue
-      const ts = Number(data.lastSeenAt || data.startedAt || 0)
-      if (!Number.isFinite(ts) || ts <= 0 || now - ts > STALE_MS || ts - now > STALE_MS) continue
-      if (typeof data.socket !== 'string' || !data.socket || typeof data.token !== 'string' || !data.token) continue
-      if (!isUnixSocket(data.socket)) continue
-      raw.push({
-        id: String(data.id || `pid-${data.pid}`),
-        pid: data.pid,
-        socket: data.socket,
-        token: data.token,
-        extId: String(data.extId || ''),
-        extVersion: String(data.extVersion || ''),
-        browser: String(data.browser || ''),
-        label: String(data.label || ''),
-        hostHash: String(data.hostHash || ''),
-        startedAt: Number(data.startedAt) || 0,
-        lastSeenAt: Number(data.lastSeenAt) || 0,
-        focusedAt: Number(data.focusedAt) || 0,
-        extConnected: data.extConnected !== false,
-        isPrimary: Boolean(data.isPrimary),
-        installKind: extInstallKind(data.extId),
-      })
-    } catch {}
+  for (const baseDir of new Set(SEARCH_DIRS)) {
+    const hostsDir = path.join(baseDir, 'hosts')
+    if (!safeDir(baseDir) || !safeDir(hostsDir)) continue
+    let files = []
+    try { files = fs.readdirSync(hostsDir) } catch { continue }
+    for (const name of files) {
+      if (!name.endsWith('.json')) continue
+      const full = path.join(hostsDir, name)
+      try {
+        const st = fs.lstatSync(full)
+        if (!st.isFile() || (!WIN && st.uid !== process.getuid())) continue
+        const data = JSON.parse(fs.readFileSync(full, 'utf8'))
+        if (!data || typeof data !== 'object') continue
+        if (!isPidAlive(data.pid)) continue
+        const ts = Number(data.lastSeenAt || data.startedAt || 0)
+        if (!Number.isFinite(ts) || ts <= 0 || now - ts > STALE_MS || ts - now > STALE_MS) continue
+        if (typeof data.socket !== 'string' || !data.socket || typeof data.token !== 'string' || !data.token) continue
+        if (!isUnixSocket(data.socket)) continue
+        raw.push({
+          id: String(data.id || `pid-${data.pid}`),
+          pid: data.pid,
+          dir: baseDir,
+          socket: data.socket,
+          token: data.token,
+          extId: String(data.extId || ''),
+          extVersion: String(data.extVersion || ''),
+          browser: String(data.browser || ''),
+          label: String(data.label || ''),
+          hostHash: String(data.hostHash || ''),
+          startedAt: Number(data.startedAt) || 0,
+          lastSeenAt: Number(data.lastSeenAt) || 0,
+          focusedAt: Number(data.focusedAt) || 0,
+          extConnected: data.extConnected !== false,
+          isPrimary: Boolean(data.isPrimary),
+          installKind: extInstallKind(data.extId),
+        })
+        rememberSeenHostId(raw[raw.length - 1].id)
+      } catch {}
+    }
   }
 
   const kept = []
@@ -241,13 +292,16 @@ function scanHosts() {
 }
 
 function sanitizeHost(h) {
-  const { token: _token, ...pub } = h
+  const { token: _token, dir: _dir, ...pub } = h
   return pub
 }
 
 function matchHost(hosts, query) {
   const q = String(query || '').trim().toLowerCase()
   if (!q) return null
+  if (seenHostIds.has(q) || /^[0-9a-f]{8}$/.test(q)) {
+    return hosts.find((h) => String(h.id || '').toLowerCase() === q) || null
+  }
   const fields = (h) => [
     String(h.id || '').toLowerCase(),
     String(h.label || '').toLowerCase(),
@@ -293,23 +347,81 @@ function requestedHost() {
   return typeof val === 'string' && val.trim() ? val.trim() : null
 }
 
+function attachFallbacks(list) {
+  const seen = new Set()
+  const unique = []
+  const pushOne = (item) => {
+    if (!item || !item.socket) return
+    const key = `${item.socket}\0${item.token || ''}`
+    if (seen.has(key)) return
+    seen.add(key)
+    const { fallback: _fb, ...clean } = item
+    unique.push(clean)
+  }
+  for (const item of list) {
+    if (!item) continue
+    pushOne(item)
+    for (let fb = item.fallback; fb; fb = fb.fallback) pushOne(fb)
+  }
+  if (unique.length === 0) return list.find(Boolean) || null
+  let cur = unique[unique.length - 1]
+  for (let i = unique.length - 2; i >= 0; i--) {
+    cur = { ...unique[i], fallback: cur }
+  }
+  return cur
+}
+
+function buildLegacyEndpoint() {
+  const leg = legacyTokenInfo()
+  return {
+    dir: leg.dir,
+    tokenFile: leg.tokenFile,
+    socket: FIXED_SOCK || leg.lines[1] || null,
+    token: leg.lines[0] || null,
+    host: null,
+    legacy: true,
+    ...(leg.alt ? {
+      fallback: {
+        dir: leg.alt.dir,
+        tokenFile: leg.alt.tokenFile,
+        socket: leg.alt.lines[1] || null,
+        token: leg.alt.lines[0] || null,
+        host: null,
+        legacy: true,
+      },
+    } : {}),
+  }
+}
+
 function resolveEndpoint() {
   const req = requestedHost()
+  const { hosts } = scanHosts()
   if (req) {
-    const { hosts } = scanHosts()
     const hit = matchHost(hosts, req)
     if (!hit) throw new Error(`找不到匹配的宿主/Profile：「${req}」。运行 cb profiles 查看可用列表`)
-    return { socket: hit.socket, token: hit.token, host: hit, legacy: false }
+    const hd = hit.dir || DIR
+    return { dir: hd, tokenFile: process.env.DSH_BRIDGE_TOKEN || path.join(hd, 'dsh-bridge.token'), socket: hit.socket, token: hit.token, host: hit, legacy: false }
   }
   if (process.env.DSH_BRIDGE_SOCK) {
-    return { socket: FIXED_SOCK, token: readToken(), host: null, legacy: true }
+    const bySock = hosts.find((h) => h.socket === FIXED_SOCK)
+    if (bySock) {
+      const hd = bySock.dir || DIR
+      const tf = process.env.DSH_BRIDGE_TOKEN || path.join(hd, 'dsh-bridge.token')
+      const tk = process.env.DSH_BRIDGE_TOKEN ? (readToken() || bySock.token) : bySock.token
+      return { dir: hd, tokenFile: tf, socket: FIXED_SOCK, token: tk, host: bySock, legacy: false }
+    }
+    const leg = legacyTokenInfo()
+    return { dir: leg.dir, tokenFile: leg.tokenFile, socket: FIXED_SOCK, token: leg.lines[0] || null, host: null, legacy: true }
   }
-  const { hosts } = scanHosts()
+  const legEp = buildLegacyEndpoint()
   if (hosts.length > 0) {
-    const pick = hosts[0]
-    return { socket: pick.socket, token: pick.token, host: pick, legacy: false }
+    const hostEps = hosts.map((h) => {
+      const hd = h.dir || DIR
+      return { dir: hd, tokenFile: process.env.DSH_BRIDGE_TOKEN || path.join(hd, 'dsh-bridge.token'), socket: h.socket, token: h.token, host: h, legacy: false }
+    })
+    return attachFallbacks([...hostEps, legEp])
   }
-  return { socket: hostSock(), token: readToken(), host: null, legacy: true }
+  return legEp
 }
 
 function die(msg) {
@@ -359,6 +471,8 @@ function nudgeLegacyHost() {
   })
 }
 
+let lastConnectedEp = null
+
 async function call(op, args = {}, timeoutMs = 60000) {
   let ep = resolveEndpoint()
   if (!endpointUp(ep) && ep.legacy && !requestedHost() && !process.env.DSH_BRIDGE_SOCK && await nudgeLegacyHost()) {
@@ -369,23 +483,29 @@ async function call(op, args = {}, timeoutMs = 60000) {
     }
     if (op === 'reload' && endpointUp(ep)) return { reloading: true }   // 刚才那下就是重载，不用再来一次
   }
-  return new Promise((resolve, reject) => {
-    const SOCK = ep.socket
-    if (!endpointUp(ep)) {
-      if (!WIN && ep.legacy && fs.existsSync(LEGACY_SOCK)) {
+  const attempt = (target, allowFallback) => new Promise((resolve, reject) => {
+    const SOCK = target.socket
+    if (!endpointUp(target)) {
+      if (allowFallback && target.fallback) return resolve(attempt(target.fallback, true))
+      if (!WIN && target.legacy && fs.existsSync(LEGACY_SOCK)) {
         return reject(new Error(`宿主没在跑（找不到 ${SOCK}）。老版宿主还占着 ${LEGACY_SOCK}、叫不醒：重启一次 Chrome`))
       }
-      return reject(new Error(`宿主没在跑（找不到 ${SOCK || TOKEN_FILE}）。Chrome 开着吗？扩展装了吗？`))
+      return reject(new Error(`宿主没在跑（找不到 ${SOCK || target.tokenFile || TOKEN_FILE}）。Chrome 开着吗？扩展装了吗？`))
     }
-    try { checkDir(WIN ? DIR : path.dirname(SOCK)) } catch (e) { return reject(e) }
-    const token = ep.token
+    try {
+      checkDir(WIN ? (target.dir || DIR) : path.dirname(SOCK))
+    } catch (e) {
+      if (allowFallback && target.fallback) return resolve(attempt(target.fallback, true))
+      return reject(e)
+    }
+    const token = target.token
     const id = crypto.randomUUID()
     const sock = net.connect(SOCK)
     let acc = ''
     let done = false
     const finish = (fn, v) => { if (!done) { done = true; try { sock.destroy() } catch {}; fn(v) } }
     sock.setEncoding('utf8')
-    sock.on('connect', () => sock.write(JSON.stringify({ token, id, op, args, timeoutMs }) + '\n'))
+    sock.on('connect', () => { lastConnectedEp = target; sock.write(JSON.stringify({ token, id, op, args, timeoutMs }) + '\n') })
     sock.on('data', (d) => {
       acc += d
       const i = acc.indexOf('\n')
@@ -396,6 +516,9 @@ async function call(op, args = {}, timeoutMs = 60000) {
       else finish(reject, new Error(msg.error || '未知错误'))
     })
     sock.on('error', (e) => {
+      if (allowFallback && target.fallback && ['ENOENT', 'ECONNREFUSED'].includes(e.code)) {
+        return finish(resolve, attempt(target.fallback, true))
+      }
       const hint = e.code === 'ECONNREFUSED'
         ? '宿主进程已不在，socket 是残留；请重启 Chrome 或运行 `cb doctor`'
         : e.code === 'ENOENT' ? '宿主进程已不在，socket 已消失；请重启 Chrome 或运行 `cb doctor`' : ''
@@ -406,6 +529,7 @@ async function call(op, args = {}, timeoutMs = 60000) {
     sock.on('close', () => finish(reject, new Error('宿主连接被关掉了')))
     setTimeout(() => finish(reject, new Error(`等宿主超时（${Math.round(timeoutMs / 1000)}s）`)), timeoutMs)
   })
+  return attempt(ep, true)
 }
 
 async function resolveTab(spec) {
@@ -477,6 +601,16 @@ function within(root, file) {
   return rel === '' || (!rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel))
 }
 
+function isWithinUploadRoots(realPath) {
+  if (process.env.DSH_CB_ALLOW_ANY_UPLOAD === '1') return true
+  const roots = [process.cwd(), os.tmpdir(), path.join(os.homedir(), 'Downloads')]
+    .map((root) => { try { return fs.realpathSync(root) } catch { return null } })
+    .filter(Boolean)
+  const key = (p) => (WIN ? p.toLowerCase() : p)
+  const target = key(realPath)
+  return roots.some((root) => within(key(root), target))
+}
+
 function validateUpload(file) {
   const s = String(file)
   const absolute = path.isAbsolute(s) || (WIN && /^\\\\[^\\]/.test(s))
@@ -486,33 +620,94 @@ function validateUpload(file) {
   try { real = fs.realpathSync(s) } catch (e) { throw new Error(`上传文件不存在或不可访问：${s}（${e.code || e.message}）`) }
   if (real.split(/[\\/]/).some(seg => seg.startsWith('.'))) throw new Error(`不能上传隐藏文件或隐藏目录：${real}`)
   if (!fs.statSync(real).isFile()) throw new Error(`上传目标不是普通文件：${real}`)
-  if (process.env.DSH_CB_ALLOW_ANY_UPLOAD !== '1') {
-    const roots = [process.cwd(), os.tmpdir(), path.join(os.homedir(), 'Downloads')]
-      .map(root => { try { return fs.realpathSync(root) } catch { return null } }).filter(Boolean)
-    const key = p => WIN ? p.toLowerCase() : p
-    if (!roots.some(root => within(key(root), key(real)))) {
-      throw new Error(`上传路径不在当前目录、临时目录或 ~/Downloads 内：${real}；如确认安全，可显式设置 DSH_CB_ALLOW_ANY_UPLOAD=1`)
-    }
+  if (!isWithinUploadRoots(real)) {
+    throw new Error(`上传路径不在当前目录、临时目录或 ~/Downloads 内：${real}；如确认安全，可显式设置 DSH_CB_ALLOW_ANY_UPLOAD=1`)
   }
   return real
+}
+
+function hasSymlinkSegment(p) {
+  const abs = path.resolve(String(p))
+  const parsed = path.parse(abs)
+  let cur = parsed.root
+  const parts = abs.slice(parsed.root.length).split(/[\\/]/).filter(Boolean)
+  for (let i = 0; i < parts.length; i++) {
+    cur = path.join(cur, parts[i])
+    if (!WIN && i === 0 && ['/tmp', '/var', '/etc', '/home'].includes(cur)) continue
+    const lst = fs.lstatSync(cur, { throwIfNoEntry: false })
+    if (lst && lst.isSymbolicLink()) return true
+  }
+  return false
+}
+
+function canWriteUploadableDir(d, { create = false, checkRoots = true } = {}) {
+  try {
+    if (!d || String(d).split(/[\\/]/).some((seg) => seg.startsWith('.'))) return false
+    if (hasSymlinkSegment(d)) return false
+    let st = fs.lstatSync(d, { throwIfNoEntry: false })
+    if (st && st.isSymbolicLink()) return false
+    if (!st && create) {
+      const parent = path.dirname(d)
+      if (hasSymlinkSegment(parent)) return false
+      const pst = fs.lstatSync(parent, { throwIfNoEntry: false })
+      if (!pst || pst.isSymbolicLink() || !pst.isDirectory()) return false
+      const parentReal = fs.realpathSync(parent)
+      if (parentReal.split(/[\\/]/).some((seg) => seg.startsWith('.'))) return false
+      if (checkRoots && !isWithinUploadRoots(parentReal)) return false
+      const createdTarget = path.join(parentReal, path.basename(d))
+      fs.mkdirSync(createdTarget, { mode: 0o700 })
+      const cst = fs.lstatSync(createdTarget, { throwIfNoEntry: false })
+      if (!cst || cst.isSymbolicLink() || !cst.isDirectory()) return false
+      if (!WIN) {
+        if (cst.uid !== process.getuid()) return false
+        if (cst.mode & 0o077) fs.chmodSync(createdTarget, 0o700)
+      }
+      st = fs.lstatSync(d, { throwIfNoEntry: false })
+      if (!st || st.isSymbolicLink() || !st.isDirectory()) return false
+    }
+    if (!st || !st.isDirectory()) return false
+    if (create && !WIN && (st.uid !== process.getuid() || (st.mode & 0o077) !== 0)) return false
+    const real = fs.realpathSync(d)
+    if (real.split(/[\\/]/).some((seg) => seg.startsWith('.'))) return false
+    if (checkRoots && !isWithinUploadRoots(real)) return false
+    if (!fs.statSync(real).isDirectory()) return false
+    const probe = path.join(real, `dsh-shot-probe-${process.pid}-${crypto.randomBytes(4).toString('hex')}`)
+    const fd = fs.openSync(probe, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600)
+    try { fs.closeSync(fd) } finally { fs.rmSync(probe, { force: true }) }
+    return true
+  } catch { return false }
 }
 
 function shotOutputPath(format) {
   const explicit = typeof flags.out === 'string'
   if (explicit) {
-    try { if (fs.lstatSync(flags.out).isSymbolicLink()) throw new Error(`--out 目标是软链接，拒绝覆盖：${flags.out}`) } catch (e) { if (e.code !== 'ENOENT') throw e }
+    if (hasSymlinkSegment(flags.out)) throw new Error(`--out 路径包含软链接，拒绝覆盖：${flags.out}`)
     return flags.out
   }
-  let dir = os.tmpdir()
-  try {
-    if (fs.statSync(DIR).isDirectory()) { fs.accessSync(DIR, fs.constants.W_OK); dir = DIR }
-  } catch {}
-  return path.join(dir, `dsh-shot-${Date.now()}.${format === 'jpeg' ? 'jpg' : 'png'}`)
+  const explicitDir = Boolean(process.env.DSH_BRIDGE_DIR)
+  const epDir = (() => { try { return resolveEndpoint()?.dir || null } catch { return null } })()
+  const tmpBridgeDir = path.join(os.tmpdir(), WIN ? 'dsh-bridge' : `dsh-bridge-${process.getuid()}`)
+  const candidates = [
+    [DIR, { create: false, checkRoots: !explicitDir }],
+    [epDir, { create: false, checkRoots: true }],
+    ...(WIN ? [[WIN_DIRS[1], { create: true, checkRoots: true }]] : []),
+    [tmpBridgeDir, { create: true, checkRoots: true }],
+    [os.tmpdir(), { create: false, checkRoots: true }],
+    [path.join(os.homedir(), 'Downloads'), { create: false, checkRoots: true }],
+    [process.cwd(), { create: false, checkRoots: true }],
+  ]
+  const picked = candidates.find(([d, opts]) => canWriteUploadableDir(d, opts))
+  if (!picked) throw new Error('找不到可写且可上传的默认截图目录，请用 --out 指定输出路径')
+  const dir = picked[0]
+  return path.join(dir, `dsh-shot-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${format === 'jpeg' ? 'jpg' : 'png'}`)
 }
 
-function writeShot(file, data) {
+function writeShot(file, data, exclusive = false) {
   const nofollow = fs.constants.O_NOFOLLOW || 0
-  const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | nofollow, 0o600)
+  const modeFlags = exclusive
+    ? (fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | nofollow)
+    : (fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | nofollow)
+  const fd = fs.openSync(file, modeFlags, 0o600)
   try {
     if (!WIN) fs.fchmodSync(fd, 0o600)
     fs.writeFileSync(fd, data)
@@ -607,11 +802,13 @@ async function doctor() {
   add('node', nodeMajor >= 18 ? 'ok' : 'error', `Node ${process.versions.node}${nodeMajor >= 18 ? '' : '，要求 ≥18'}`, nodeMajor >= 18 ? null : '升级 Node.js 到 18 或更高版本后重试')
   let resolvedEp = null
   try { resolvedEp = resolveEndpoint() } catch {}
+  const activeDir = (resolvedEp && resolvedEp.dir) || DIR
+  const activeTokenFile = (resolvedEp && resolvedEp.tokenFile) || (process.env.DSH_BRIDGE_TOKEN || path.join(activeDir, 'dsh-bridge.token'))
   const sock = (resolvedEp && resolvedEp.socket) || hostSock()
   const socketLength = sock ? Buffer.byteLength(sock) : 0
   const pathStatus = !WIN && socketLength > 107 ? 'error' : !WIN && socketLength > 103 ? 'warn' : 'ok'
-  add('socket-path', pathStatus, `DSH_BRIDGE_DIR=${DIR}；socket=${sock || '(Windows 管道待宿主启动)'}；路径 ${socketLength} 字节（Unix 建议 ≤103，上限 107）`,
-    pathStatus === 'ok' ? null : '缩短 DSH_BRIDGE_DIR 或 socket 文件名，避免 Unix socket 路径超限', { dir: DIR, socket: sock, bytes: socketLength })
+  add('socket-path', pathStatus, `DSH_BRIDGE_DIR=${activeDir}；socket=${sock || '(Windows 管道待宿主启动)'}；路径 ${socketLength} 字节（Unix 建议 ≤103，上限 107）`,
+    pathStatus === 'ok' ? null : '缩短 DSH_BRIDGE_DIR 或 socket 文件名，避免 Unix socket 路径超限', { dir: activeDir, socket: sock, bytes: socketLength })
 
   const hostDir = path.join(os.homedir(), '.dsh/chrome-bridge/host')
   const hostFile = path.join(hostDir, 'host.js')
@@ -668,13 +865,13 @@ async function doctor() {
     dupFix,
     { profiles: publicProfiles, duplicates: dupHosts, possibleDuplicates })
 
-  const hasToken = Boolean((resolvedEp && !resolvedEp.legacy && resolvedEp.token) || fs.existsSync(TOKEN_FILE))
+  const hasToken = Boolean((resolvedEp && resolvedEp.token) || fs.existsSync(activeTokenFile))
   add('token', hasToken ? 'ok' : 'error',
     resolvedEp && !resolvedEp.legacy && resolvedEp.token
       ? `独立宿主 token 就绪（${resolvedEp.host.id}, pid ${resolvedEp.host.pid}）`
-      : `${fs.existsSync(TOKEN_FILE) ? '存在' : '缺失'}：${TOKEN_FILE}`,
+      : `${fs.existsSync(activeTokenFile) ? '存在' : '缺失'}：${activeTokenFile}`,
     hasToken ? null : '重启 Chrome 让扩展拉起宿主；若 Chrome 已开，检查启动错误日志')
-  add('socket', sock && (WIN || fs.existsSync(sock)) ? 'ok' : 'error', `${sock && (WIN || fs.existsSync(sock)) ? '存在' : '缺失'}：${sock || TOKEN_FILE}`,
+  add('socket', sock && (WIN || fs.existsSync(sock)) ? 'ok' : 'error', `${sock && (WIN || fs.existsSync(sock)) ? '存在' : '缺失'}：${sock || activeTokenFile}`,
     sock && (WIN || fs.existsSync(sock)) ? null : '重启 Chrome；若路径存在但连接被拒绝，说明是残留死 socket')
   let status = null
   try {
@@ -718,7 +915,8 @@ async function doctor() {
     { disk: diskVersion, running: runningVersion })
 
   for (const suffix of ['', '.1']) {
-    const log = process.env.DSH_BRIDGE_LOG || path.join(DIR, 'dsh-bridge.log')
+    const logDir = (lastConnectedEp && lastConnectedEp.dir) || activeDir
+    const log = process.env.DSH_BRIDGE_LOG || path.join(logDir, 'dsh-bridge.log')
     const file = suffix ? log + suffix : log
     try {
       const lines = fs.readFileSync(file, 'utf8').trim().split(/\r?\n/).slice(-5)
@@ -996,7 +1194,7 @@ async function main() {
         full: !!flags.full,
         selector: flags.sel || undefined,
       }, 90000)
-      writeShot(file, Buffer.from(r.data, 'base64'))
+      writeShot(file, Buffer.from(r.data, 'base64'), typeof flags.out !== 'string')
       out(file, { file, format, url: r.url, title: r.title, bytes: fs.statSync(file).size, full: r.full, clip: r.clip })
       return
     }

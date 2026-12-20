@@ -57,7 +57,12 @@ TESTS.forEach(([rel, what], i) => {
   }
   console.log(`\n▶  ${label} —— ${what}`)
   const t0 = Date.now()
-  const r = spawnSync(process.execPath, [file], { cwd: root, stdio: 'inherit', timeout: 90_000 })
+  const r = spawnSync(process.execPath, [file], {
+    cwd: root,
+    stdio: 'inherit',
+    timeout: 90_000,
+    env: { ...process.env, DSH_BRIDGE_NO_FIRST_AID: '1' },
+  })
   const ms = Date.now() - t0
   if (r.error) {
     failed.push({ rel, why: r.error.message })

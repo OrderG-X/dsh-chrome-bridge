@@ -62,6 +62,13 @@ function checkExtensionVersion() {
   entry.probe = call('version', {}, 1200, true).then((r) => {
     entry.version = r?.version
     entry.caps = r?.caps
+    const actualKey = currentHostKey()
+    if (actualKey !== key) {
+      const actual = hostEntry(actualKey)
+      actual.version = r?.version
+      actual.caps = r?.caps
+      actual.lastProbe = entry.lastProbe
+    }
     return r || {}
   }).catch(() => ({})).finally(() => { entry.probe = undefined })
   return entry.probe

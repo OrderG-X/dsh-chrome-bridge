@@ -1,15 +1,28 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { listHostEntries, STALE_MS, STORE_EXT_IDS } from '../setup.js'
+import { listHostEntries, defaultWinBridgeDirs, STALE_MS, STORE_EXT_IDS } from '../setup.js'
 export { STALE_MS }
 import { t } from './locale.js'
 
 const WIN = process.platform === 'win32'
 const UID = typeof process.getuid === 'function' ? process.getuid() : null
+const seenHostIds = new Set()
+
+function rememberSeenHostId(id) {
+  const key = String(id || '').trim().toLowerCase()
+  if (!key) return
+  seenHostIds.delete(key)
+  seenHostIds.add(key)
+  while (seenHostIds.size > 512) {
+    const oldest = seenHostIds.values().next().value
+    if (oldest === undefined) break
+    seenHostIds.delete(oldest)
+  }
+}
 
 export function bridgeDir() {
-  return process.env.DSH_BRIDGE_DIR || (WIN ? path.join(os.tmpdir(), 'dsh-bridge') : `/tmp/dsh-bridge-${UID ?? 'user'}`)
+  return process.env.DSH_BRIDGE_DIR || (WIN ? defaultWinBridgeDirs()[0] : `/tmp/dsh-bridge-${UID ?? 'user'}`)
 }
 
 export function tokenLines(tokenFile) {
@@ -78,7 +91,7 @@ function sortHosts(list) {
  */
 export function scanHosts({ dir } = {}) {
   const targetDir = dir || bridgeDir()
-  const raw = listHostEntries(targetDir)
+  const raw = listHostEntries(dir)
   const kept = []
   const duplicates = []
 
@@ -101,6 +114,7 @@ export function scanHosts({ dir } = {}) {
       installKind: extInstallKind(item.extId),
       registryFile: item.registryFile,
     }
+    if (normalized.id) rememberSeenHostId(normalized.id)
 
     let dupIdx = -1
     let dupReason = null
@@ -178,6 +192,9 @@ export function isMultiHost({ dir } = {}) {
 export function matchHost(hosts, query) {
   const q = String(query || '').trim().toLowerCase()
   if (!q) return null
+  if (seenHostIds.has(q) || /^[0-9a-f]{8}$/.test(q)) {
+    return hosts.find((h) => String(h.id || '').toLowerCase() === q) || null
+  }
   const fields = (h) => [
     String(h.id || '').toLowerCase(),
     String(h.label || '').toLowerCase(),
@@ -204,18 +221,53 @@ export function matchHost(hosts, query) {
 }
 
 export function legacyEndpoint(dir) {
-  const d = dir || bridgeDir()
-  const useEnv = !dir || path.resolve(dir) === path.resolve(bridgeDir())
-  const tokenFile = (useEnv && process.env.DSH_BRIDGE_TOKEN) || path.join(d, 'dsh-bridge.token')
-  const lines = tokenLines(tokenFile)
-  const socket = (useEnv && process.env.DSH_BRIDGE_SOCK) || (WIN ? lines[1] || null : path.join(d, 'dsh-bridge.sock'))
+  const explicitToken = (!dir || path.resolve(dir) === path.resolve(bridgeDir())) ? process.env.DSH_BRIDGE_TOKEN : null
+  const explicitSock = (!dir || path.resolve(dir) === path.resolve(bridgeDir())) ? process.env.DSH_BRIDGE_SOCK : null
+  if (explicitToken && !dir && !process.env.DSH_BRIDGE_DIR) {
+    const tf = path.resolve(explicitToken)
+    const td = WIN ? path.dirname(tf) : bridgeDir()
+    const lines = tokenLines(tf)
+    return {
+      id: null,
+      dir: td,
+      tokenFile: tf,
+      socket: explicitSock || (WIN ? lines[1] || null : path.join(td, 'dsh-bridge.sock')),
+      token: lines[0] || null,
+      legacy: true,
+    }
+  }
+  const candidates = !dir && !process.env.DSH_BRIDGE_DIR && WIN ? defaultWinBridgeDirs() : [dir || bridgeDir()]
+  const entries = candidates.map((d) => {
+    const useEnv = !dir || path.resolve(d) === path.resolve(bridgeDir())
+    const tokenFile = (useEnv && process.env.DSH_BRIDGE_TOKEN) || path.join(d, 'dsh-bridge.token')
+    const lines = tokenLines(tokenFile)
+    const socket = (useEnv && process.env.DSH_BRIDGE_SOCK) || (WIN ? lines[1] || null : path.join(d, 'dsh-bridge.sock'))
+    return { d, tokenFile, lines, socket }
+  })
+  const viable = entries.filter((e) => Boolean(e.lines[0]) && (explicitSock || Boolean(e.socket)))
+  const hit = (explicitSock && !process.env.DSH_BRIDGE_TOKEN
+    ? entries.find((e) => Boolean(e.lines[0]) && (e.lines[1] === explicitSock || (!WIN && path.join(e.d, 'dsh-bridge.sock') === explicitSock)))
+    : null)
+    || viable[0]
+    || entries[0]
+  const alt = !explicitSock && !explicitToken && viable.length > 1 ? viable.find((e) => e !== hit && e.socket !== hit.socket) : null
   return {
     id: null,
-    dir: d,
-    tokenFile,
-    socket,
-    token: lines[0] || null,
+    dir: hit.d,
+    tokenFile: hit.tokenFile,
+    socket: hit.socket,
+    token: hit.lines[0] || null,
     legacy: true,
+    ...(alt ? {
+      fallback: {
+        id: null,
+        dir: alt.d,
+        tokenFile: alt.tokenFile,
+        socket: alt.socket,
+        token: alt.lines[0] || null,
+        legacy: true,
+      },
+    } : {}),
   }
 }
 
@@ -227,35 +279,89 @@ export function legacyEndpoint(dir) {
  * 4. 最近聚焦（focusedAt 最大）→ 最近活跃（lastSeenAt 最大）的存活宿主
  * 5. 回退兼容旧单一路径 dsh-bridge.sock / dsh-bridge.token
  */
-export function resolveHost({ profile, host, sessionHost, dir } = {}) {
+function attachFallbacks(list) {
+  const seen = new Set()
+  const unique = []
+  const pushOne = (item) => {
+    if (!item || !item.socket) return
+    const key = `${item.socket}\0${item.token || ''}`
+    if (seen.has(key)) return
+    seen.add(key)
+    const { fallback: _fb, ...clean } = item
+    unique.push(clean)
+  }
+  for (const item of list) {
+    if (!item) continue
+    pushOne(item)
+    for (let fb = item.fallback; fb; fb = fb.fallback) pushOne(fb)
+  }
+  if (unique.length === 0) return list.find(Boolean) || null
+  let cur = unique[unique.length - 1]
+  for (let i = unique.length - 2; i >= 0; i--) {
+    cur = { ...unique[i], fallback: cur }
+  }
+  return cur
+}
+
+export function resolveHost({ profile, host, exactHost, legacyOnly, legacyToken, sessionHost, dir } = {}) {
   const d = dir || bridgeDir()
+  if (legacyOnly) {
+    const leg = legacyEndpoint(dir)
+    const { hosts } = scanHosts({ dir })
+    if ((legacyToken ? leg.token !== legacyToken : hosts.length > 0) ||
+        hosts.some((h) => (leg.token && h.token === leg.token) || (leg.socket && h.socket === leg.socket))) {
+      throw new Error(t('err.hostNotFound', { profile: 'legacy' }))
+    }
+    const { fallback: _fb, ...strictLeg } = leg
+    return strictLeg
+  }
   const useEnv = !dir || path.resolve(dir) === path.resolve(bridgeDir())
   const explicit = profile !== undefined && profile !== null && profile !== '' ? profile : host
   if (explicit && typeof explicit === 'object' && explicit.socket) {
     return { dir: d, legacy: false, ...explicit }
   }
 
+  const hasExact = exactHost !== undefined && exactHost !== null && String(exactHost).trim() !== ''
   const hasExplicit = explicit !== undefined && explicit !== null && String(explicit).trim() !== ''
-  if (!hasExplicit && useEnv && process.env.DSH_BRIDGE_SOCK) return legacyEndpoint(d)
+  const { hosts } = scanHosts({ dir })
+  const hostDirOf = (h) => (h.registryFile ? path.dirname(path.dirname(h.registryFile)) : d)
+  const toHostEndpoint = (h) => ({ ...h, dir: hostDirOf(h), legacy: false })
+  if (hasExact) {
+    const exactId = String(exactHost).trim()
+    const found = hosts.find((h) => h.id === exactId)
+    if (found) return toHostEndpoint(found)
+    throw new Error(t('err.hostNotFound', { profile: exactId }))
+  }
+  if (!hasExplicit && useEnv && process.env.DSH_BRIDGE_SOCK) {
+    const bySock = hosts.find((h) => h.socket === process.env.DSH_BRIDGE_SOCK)
+    if (bySock) {
+      const hd = hostDirOf(bySock)
+      const tf = process.env.DSH_BRIDGE_TOKEN || path.join(hd, 'dsh-bridge.token')
+      const tk = process.env.DSH_BRIDGE_TOKEN ? (tokenLines(tf)[0] || bySock.token) : bySock.token
+      return { ...bySock, dir: hd, tokenFile: tf, token: tk, legacy: false }
+    }
+    return legacyEndpoint(dir)
+  }
 
-  const { hosts } = scanHosts({ dir: d })
-
-  if (explicit !== undefined && explicit !== null && String(explicit).trim() !== '') {
+  if (hasExplicit) {
     const found = matchHost(hosts, explicit)
-    if (found) return { ...found, dir: d, legacy: false }
+    if (found) return toHostEndpoint(found)
     throw new Error(t('err.hostNotFound', { profile: String(explicit).trim() }))
   }
 
   if (sessionHost) {
-    const found = hosts.find((h) => h.id === sessionHost) || matchHost(hosts, sessionHost)
-    if (found) return { ...found, dir: d, legacy: false }
+    const found = hosts.find((h) => h.id === sessionHost)
+    if (found) {
+      const rest = hosts.filter((h) => h !== found).map(toHostEndpoint)
+      return attachFallbacks([toHostEndpoint(found), ...rest, legacyEndpoint(dir)])
+    }
   }
 
   if (hosts.length > 0) {
-    return { ...hosts[0], dir: d, legacy: false }
+    return attachFallbacks([...hosts.map(toHostEndpoint), legacyEndpoint(dir)])
   }
 
-  return legacyEndpoint(d)
+  return legacyEndpoint(dir)
 }
 
 /** 解析纯数字 / "active" / "profile:tabId" 复合标签页标识 */

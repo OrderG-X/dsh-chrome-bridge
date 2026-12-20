@@ -12,7 +12,7 @@
  */
 
 import fs from 'node:fs'
-import { installState, assistInstall, paths, STORE_EXT_IDS } from './setup.js'
+import { installState, assistInstall, paths, hostDiagnostics, STORE_EXT_IDS } from './setup.js'
 import { tt } from './i18n/index.js'
 
 export const PANEL_ROUTE = '/dsh-chrome-bridge/panel'
@@ -38,12 +38,25 @@ export async function panelState(call, sock) {
     extDir: paths().extDir,
     connected: false,
   }
-  if (!(typeof sock === 'function' ? sock() : fs.existsSync(sock))) return base
+  if (!(typeof sock === 'function' ? sock() : fs.existsSync(sock))) {
+    const diag = hostDiagnostics()
+    return {
+      ...base,
+      ...(diag.launchError ? { launchError: diag.launchError } : {}),
+      ...(diag.autoRun ? { autoRun: true } : {}),
+    }
+  }
   let ver
   try {
     ver = await call('version', {}, 3000)
   } catch (e) {
-    return { ...base, error: String((e && e.message) || e) }
+    const diag = hostDiagnostics()
+    return {
+      ...base,
+      error: String((e && e.message) || e),
+      ...(diag.launchError ? { launchError: diag.launchError } : {}),
+      ...(diag.autoRun ? { autoRun: true } : {}),
+    }
   }
   const ext = { version: ver.version, id: ver.id, store: STORE_EXT_IDS.includes(ver.id) }
   try {

@@ -20,13 +20,10 @@ import crypto from 'node:crypto'
 
 // socket / token / 日志都放进只有当前用户进得去的目录（0700）：/tmp 人人可写，
 // 固定文件名会被别的用户抢先占位、或者用软链接把我们的写入引到别处。插件和 cb 用同一个约定。
-// Windows 上 %TEMP% 本来就是每个用户自己的目录
+// Windows 没有 Unix socket 路径长度限制，默认放 ~/.dsh/chrome-bridge/run（避开 %TEMP% 权限异常与系统存储感知自动清理）
 const WIN = process.platform === 'win32'
-const DIR = process.env.DSH_BRIDGE_DIR || (WIN ? path.join(os.tmpdir(), 'dsh-bridge') : `/tmp/dsh-bridge-${process.getuid()}`)
-const HOSTS_DIR = path.join(DIR, 'hosts')
-const TOKEN_FILE = process.env.DSH_BRIDGE_TOKEN || path.join(DIR, 'dsh-bridge.token')
-const UNIX_SOCK = process.env.DSH_BRIDGE_SOCK || path.join(DIR, 'dsh-bridge.sock')
-const LOG_FILE = process.env.DSH_BRIDGE_LOG || path.join(DIR, 'dsh-bridge.log')
+const WIN_PRIMARY_DIR = path.join(os.homedir(), '.dsh', 'chrome-bridge', 'run')
+const WIN_LEGACY_DIR = path.join(os.tmpdir(), 'dsh-bridge')
 const TIMEOUT_MS = Number(process.env.DSH_BRIDGE_TIMEOUT_MS || 45000)
 const MAX_TIMEOUT_MS = 10 * 60_000
 const HEARTBEAT_MS = Number(process.env.DSH_BRIDGE_HEARTBEAT_MS || 30_000)
@@ -35,11 +32,14 @@ const STANDALONE = process.argv.includes('--standalone') || process.stdin.isTTY
 const { O_WRONLY, O_CREAT, O_EXCL, O_TRUNC, O_NOFOLLOW } = fs.constants
 
 const hostFile = fileURLToPath(import.meta.url)
+const LAUNCH_ERR_FILE = path.join(path.dirname(hostFile), 'launch-error.txt')
+const recordLaunchError = (msg) => {
+  try { if (!STANDALONE) fs.writeFileSync(LAUNCH_ERR_FILE, `${msg}\n`, { mode: 0o600 }) } catch {}
+}
 const hostHash = () => crypto.createHash('sha256').update(fs.readFileSync(hostFile)).digest('hex').slice(0, 16)
 const HOST_HASH = hostHash()
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 const TOKEN = crypto.randomBytes(24).toString('hex')
-const REGISTRY_FILE = path.join(HOSTS_DIR, `${process.pid}.json`)
 
 function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false
@@ -67,17 +67,49 @@ function isEntryAlive(data, now = Date.now()) {
   return true
 }
 
-/** 没有就建（0700）；有的话必须是自己的真目录（不是软链接），权限多了就收回 0700 */
+/** 没有就建（0700）；先 lstatSync 避免 Windows 父目录 ACL 异常时对已存在目录调 CreateDirectoryW 误抛 EPERM（issue #11） */
 function privateDir(dir) {
-  try { fs.mkdirSync(dir, { mode: 0o700 }) } catch (e) { if (e.code !== 'EEXIST') throw e }
-  const st = fs.lstatSync(dir)
-  if (!st.isDirectory() || (!WIN && st.uid !== process.getuid())) throw new Error(`${dir} 不是当前用户自己的目录，拒绝使用`)
+  let st = fs.lstatSync(dir, { throwIfNoEntry: false })
+  if (!st) {
+    try { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }) } catch (e) { if (e.code !== 'EEXIST') throw e }
+    st = fs.lstatSync(dir)
+  }
+  if (!st || !st.isDirectory() || (!WIN && st.uid !== process.getuid())) throw new Error(`${dir} 不是当前用户自己的目录，拒绝使用`)
   if (!WIN && (st.mode & 0o077)) fs.chmodSync(dir, 0o700)
 }
+
+function probeWritableDir(dir) {
+  const probe = path.join(dir, `.probe-${process.pid}-${crypto.randomBytes(4).toString('hex')}`)
+  const fd = fs.openSync(probe, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+  try { fs.closeSync(fd) } finally { fs.rmSync(probe, { force: true }) }
+}
+
+function resolveRuntimeDir() {
+  if (process.env.DSH_BRIDGE_DIR) return process.env.DSH_BRIDGE_DIR
+  if (!WIN) return `/tmp/dsh-bridge-${process.getuid()}`
+  try {
+    const hosts = path.join(WIN_PRIMARY_DIR, 'hosts')
+    privateDir(WIN_PRIMARY_DIR)
+    privateDir(hosts)
+    probeWritableDir(WIN_PRIMARY_DIR)
+    probeWritableDir(hosts)
+    return WIN_PRIMARY_DIR
+  } catch {
+    return WIN_LEGACY_DIR
+  }
+}
+
+const DIR = resolveRuntimeDir()
+const HOSTS_DIR = path.join(DIR, 'hosts')
+const TOKEN_FILE = process.env.DSH_BRIDGE_TOKEN || path.join(DIR, 'dsh-bridge.token')
+const UNIX_SOCK = process.env.DSH_BRIDGE_SOCK || path.join(DIR, 'dsh-bridge.sock')
+const LOG_FILE = process.env.DSH_BRIDGE_LOG || path.join(DIR, 'dsh-bridge.log')
+const REGISTRY_FILE = path.join(HOSTS_DIR, `${process.pid}.json`)
 
 try {
   for (const d of new Set([DIR, HOSTS_DIR, ...(WIN ? [] : [UNIX_SOCK]), TOKEN_FILE, LOG_FILE].map((f) => (f === DIR || f === HOSTS_DIR ? f : path.dirname(f))))) privateDir(d)
 } catch (e) {
+  recordLaunchError(e.message)
   process.stderr.write(`dsh-bridge: ${e.message}\n`)   // Chrome 会把宿主的 stderr 记进它自己的日志
   process.exit(1)
 }
@@ -112,6 +144,9 @@ function log(...args) {
   try { if (logFd !== null) fs.writeSync(logFd, line + '\n') } catch {}
 }
 
+const EXPLICIT_TOKEN = Boolean(process.env.DSH_BRIDGE_TOKEN)
+const TOKEN_OWNER_FILE = `${TOKEN_FILE}.owner`
+
 /** token 先写进新建的临时文件（O_EXCL：已存在、或是软链接都直接失败），再原子改名过去 */
 function writeToken() {
   const tmp = `${TOKEN_FILE}.${process.pid}.tmp`
@@ -126,6 +161,39 @@ function writeToken() {
       }
     }
   } finally { fs.rmSync(tmp, { force: true }) }
+  if (EXPLICIT_TOKEN) {
+    const otmp = `${TOKEN_OWNER_FILE}.${process.pid}.tmp`
+    try {
+      try { fs.unlinkSync(otmp) } catch {}
+      const ofd = fs.openSync(otmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+      try { fs.writeSync(ofd, JSON.stringify({ pid: process.pid, socket: HOST_SOCK, token: TOKEN }) + '\n') } finally { fs.closeSync(ofd) }
+      fs.renameSync(otmp, TOKEN_OWNER_FILE)
+    } catch {} finally {
+      try { fs.rmSync(otmp, { force: true }) } catch {}
+    }
+  }
+}
+
+function hasAliveExplicitTokenOwner() {
+  if (!EXPLICIT_TOKEN) return false
+  try {
+    const st = fs.lstatSync(TOKEN_OWNER_FILE, { throwIfNoEntry: false })
+    if (!st || !st.isFile() || (!WIN && st.uid !== process.getuid())) return false
+    const owner = JSON.parse(fs.readFileSync(TOKEN_OWNER_FILE, 'utf8'))
+    if (!owner || owner.pid === process.pid || !isPidAlive(owner.pid)) return false
+    if (!owner.socket || typeof owner.socket !== 'string') return false
+    if (!WIN && !isUnixSocket(owner.socket)) return false
+    const cur = fs.readFileSync(TOKEN_FILE, 'utf8').split('\n')[0]?.trim()
+    return Boolean(cur && cur === owner.token) ? owner : false
+  } catch {
+    return false
+  }
+}
+
+async function hasVerifiedExplicitTokenOwner() {
+  const owner = hasAliveExplicitTokenOwner()
+  if (!owner) return false
+  return await probeUnixSocket(owner.socket)
 }
 
 // ── 宿主注册表与元数据 ──────────────────────────────────────────────────────
@@ -175,6 +243,7 @@ function writeRegistry() {
       browser: meta.browser,
       label: meta.label,
       hostHash: HOST_HASH,
+      tokenScope: PIPE_SCOPE,
       startedAt: STARTED_AT,
       lastSeenAt: now,
       focusedAt: meta.focusedAt,
@@ -237,23 +306,53 @@ function cleanupDeadHosts() {
   }
 }
 
-/** 扫描 DIR/hosts/ 检查是否有活着的兄弟宿主占着主入口 */
-function hasAliveSiblingPrimary(matchSocket = null) {
+// 仅在同一目录内，或显式设置了共享 DSH_BRIDGE_TOKEN 时才跨目录协调主宿主；
+// 独立设置了 DSH_BRIDGE_DIR（如隔离测试或多实例）且未共享 token 文件时，绝不受默认目录宿主干扰
+const SIBLING_HOSTS_DIRS = EXPLICIT_TOKEN
+  ? [...new Set([
+      HOSTS_DIR,
+      path.join(path.dirname(TOKEN_FILE), 'hosts'),
+      ...(WIN ? [path.join(WIN_PRIMARY_DIR, 'hosts'), path.join(WIN_LEGACY_DIR, 'hosts')] : [`/tmp/dsh-bridge-${process.getuid()}/hosts`]),
+    ])]
+  : [HOSTS_DIR]
+
+/** 扫描同 token 作用域内的 hosts/ 检查是否有真实可连通的兄弟宿主占着主入口 */
+async function hasAliveSiblingPrimary(matchSocket = null) {
   const now = Date.now()
-  try {
-    for (const name of fs.readdirSync(HOSTS_DIR)) {
-      if (!name.endsWith('.json')) continue
-      const full = path.join(HOSTS_DIR, name)
-      try {
-        const st = fs.lstatSync(full)
-        if (!st.isFile()) continue
-        const data = JSON.parse(fs.readFileSync(full, 'utf8'))
-        if (!data || data.pid === process.pid || !isEntryAlive(data, now)) continue
-        if (matchSocket && data.socket === matchSocket) return true
-        if (data.isPrimary) return true
-      } catch {}
-    }
-  } catch {}
+  let curSharedToken = null
+  if (EXPLICIT_TOKEN) {
+    try { curSharedToken = fs.readFileSync(TOKEN_FILE, 'utf8').split('\n')[0]?.trim() || null } catch {}
+  }
+  const normTok = (p) => (WIN ? path.resolve(p).toLowerCase() : path.resolve(p))
+  const targetRealTok = normTok(realToken)
+  const isDefaultTokenInDir = (dir) => {
+    const defTok = path.join(dir, 'dsh-bridge.token')
+    let realDef = defTok
+    try { realDef = path.join(fs.realpathSync.native(path.dirname(defTok)), path.basename(defTok)) } catch {}
+    return normTok(realDef) === targetRealTok
+  }
+  for (const hDir of SIBLING_HOSTS_DIRS) {
+    const hostRoot = path.dirname(path.resolve(hDir))
+    const defaultTokenMatches = isDefaultTokenInDir(hostRoot)
+    try {
+      for (const name of fs.readdirSync(hDir)) {
+        if (!name.endsWith('.json')) continue
+        const full = path.join(hDir, name)
+        try {
+          const st = fs.lstatSync(full)
+          if (!st.isFile()) continue
+          const data = JSON.parse(fs.readFileSync(full, 'utf8'))
+          if (!data || data.pid === process.pid || !isEntryAlive(data, now)) continue
+          const sameScope = data.tokenScope
+            ? data.tokenScope === PIPE_SCOPE
+            : (defaultTokenMatches || Boolean(curSharedToken && data.token === curSharedToken))
+          if (!sameScope) continue
+          if (!(matchSocket && data.socket === matchSocket) && !data.isPrimary) continue
+          if (await probeUnixSocket(data.socket)) return true
+        } catch {}
+      }
+    } catch {}
+  }
   return false
 }
 
@@ -500,20 +599,75 @@ let primaryServer = null
 let ownHostSock = null
 let hostPublished = false
 let claimingPrimary = false
+let yieldedExplicitToken = null
+
+function isOwnUnixPrimarySock() {
+  if (WIN || !ownSock) return false
+  try {
+    const st = fs.lstatSync(SOCK)
+    return st.dev === ownSock.dev && st.ino === ownSock.ino
+  } catch { return false }
+}
 
 async function maybeReconcilePrimary() {
   if (draining || claimingPrimary) return
   if (isPrimary) {
+    if (await hasVerifiedExplicitTokenOwner()) {
+      isPrimary = false
+      ownsToken = false
+      writeRegistry()
+      log('显式共享 token 已由其他存活宿主持有，降级为非主宿主')
+      return
+    }
     if (!WIN && !isCurrentHost()) {
       isPrimary = false
       ownsToken = false
       published = false
+      ownSock = null
+      try { primaryServer?.close() } catch {}
+      primaryServer = null
       log('主入口已被其他宿主接管，降级为非主宿主')
+    } else if (WIN) {
+      let cur = null
+      try { cur = fs.readFileSync(TOKEN_FILE, 'utf8') } catch {}
+      const lines = cur ? cur.split('\n').map((s) => s.trim()) : []
+      if (lines[0] && lines[0] !== TOKEN && lines[1] && lines[1] !== SOCK && await probeUnixSocket(lines[1])) {
+        isPrimary = false
+        ownsToken = false
+        writeRegistry()
+        log('共享 token 已被其他存活宿主占用，降级为非主宿主')
+      }
     }
     return
   }
-  if (hasAliveSiblingPrimary()) return
+  if (await hasAliveSiblingPrimary() || await hasVerifiedExplicitTokenOwner()) return
+  if (EXPLICIT_TOKEN && yieldedExplicitToken) {
+    let curLine = null
+    let fresh = false
+    try {
+      curLine = fs.readFileSync(TOKEN_FILE, 'utf8').split('\n')[0]?.trim() || null
+      const tst = fs.statSync(TOKEN_FILE)
+      fresh = Date.now() - tst.mtimeMs < Math.max(HEAL_MS * 2.5, 1500)
+    } catch {}
+    if (curLine && curLine === yieldedExplicitToken && fresh) return
+    yieldedExplicitToken = null
+  }
   if (!WIN) {
+    if (primaryServer && isOwnUnixPrimarySock()) {
+      try {
+        isPrimary = true
+        ownsToken = true
+        published = true
+        writeToken()
+        writeRegistry()
+        log(`显式共享 token 原主已退出，恢复主宿主 ${SOCK}`)
+      } catch (e) {
+        isPrimary = false
+        ownsToken = false
+        log('恢复主宿主写 token 失败:', String(e))
+      }
+      return
+    }
     const existing = fs.lstatSync(SOCK, { throwIfNoEntry: false })
     if (existing && existing.isSocket() && await probeUnixSocket(SOCK)) return
     claimingPrimary = true
@@ -522,7 +676,7 @@ async function maybeReconcilePrimary() {
   }
   let curPipe = null
   try { curPipe = fs.readFileSync(TOKEN_FILE, 'utf8').split('\n')[1]?.trim() || null } catch {}
-  if (hasAliveSiblingPrimary(curPipe)) return
+  if (await hasAliveSiblingPrimary(curPipe) || (curPipe && curPipe !== SOCK && await probeUnixSocket(curPipe))) return
   try {
     isPrimary = true
     ownsToken = true
@@ -600,7 +754,7 @@ function startServer() {
         hostPublished = true
       } catch (e) { log('放独立 socket 失败:', String(e)); return shutdown(1) }
       listening = true
-      if (hasAliveSiblingPrimary()) {
+      if (await hasAliveSiblingPrimary() || await hasVerifiedExplicitTokenOwner()) {
         isPrimary = false
         ownsToken = false
         return finishStartup()
@@ -618,13 +772,14 @@ function startServer() {
     listening = true
     let curPipe = null
     try { curPipe = fs.readFileSync(TOKEN_FILE, 'utf8').split('\n')[1]?.trim() || null } catch {}
-    if (hasAliveSiblingPrimary(curPipe)) {
+    const pipeAlive = Boolean(curPipe && curPipe !== SOCK && await probeUnixSocket(curPipe))
+    if (await hasAliveSiblingPrimary(curPipe) || pipeAlive || await hasVerifiedExplicitTokenOwner()) {
       isPrimary = false
       ownsToken = false
     } else {
       isPrimary = true
       ownsToken = true
-      try { writeToken() } catch (e) { log('写 token 失败:', String(e)); return shutdown(1) }
+      try { writeToken() } catch (e) { recordLaunchError(`写 token 失败: ${e.message}`); log('写 token 失败:', String(e)); return shutdown(1) }
     }
     finishStartup()
   })
@@ -684,7 +839,10 @@ function healFiles() {
     }
   }
   if (!fs.existsSync(REGISTRY_FILE)) writeRegistry()
-  if (!isPrimary) return
+  if (!isPrimary) {
+    maybeReconcilePrimary().catch(() => {})
+    return
+  }
   let cur = null
   try {
     cur = fs.readFileSync(TOKEN_FILE, 'utf8')
@@ -698,6 +856,67 @@ function healFiles() {
     return
   }
   if (!isCurrentHost()) return
+  const curToken = cur ? cur.split('\n')[0]?.trim() || null : null
+  const otherPipe = WIN && cur ? cur.split('\n')[1]?.trim() || null : null
+  if (EXPLICIT_TOKEN && curToken && curToken !== TOKEN) {
+    hasVerifiedExplicitTokenOwner().then(async (verifiedOwner) => {
+      if (draining || !isPrimary) return
+      if (verifiedOwner || (WIN && otherPipe && otherPipe !== SOCK && await probeUnixSocket(otherPipe)) || await hasAliveSiblingPrimary(otherPipe)) {
+        isPrimary = false
+        ownsToken = false
+        writeRegistry()
+        log('显式共享 token 仍由其他存活宿主持有，降级为非主宿主')
+        return
+      }
+      // Unix 上旧版（无 .owner）跨目录共享同一 DSH_BRIDGE_TOKEN 覆写了 token：若 .owner 仍写着自己，说明对方是不写 .owner 的旧宿主，让出主位避免 1↔2 互抢
+      if (!WIN) {
+        let selfOwner = false
+        try {
+          const own = JSON.parse(fs.readFileSync(TOKEN_OWNER_FILE, 'utf8'))
+          selfOwner = Boolean(own && own.pid === process.pid && own.token === TOKEN)
+        } catch {}
+        if (selfOwner && /^[0-9a-f]{48}$/.test(curToken)) {
+          yieldedExplicitToken = curToken
+          isPrimary = false
+          ownsToken = false
+          try { fs.rmSync(TOKEN_OWNER_FILE, { force: true }) } catch {}
+          writeRegistry()
+          log('检测到旧版宿主跨目录共享同一 token，主动让出主位避免互抢')
+          return
+        }
+      }
+      try {
+        privateDir(path.dirname(TOKEN_FILE))
+        writeToken()
+        ownsToken = true
+        log('旧共享 token 持有者已退出，已改回当前主宿主')
+      } catch (err) {
+        log('写回 token 失败:', String(err))
+      }
+    })
+    return
+  }
+  if (WIN && otherPipe && otherPipe !== SOCK) {
+    probeUnixSocket(otherPipe).then(async (alive) => {
+      if (draining || !isPrimary) return
+      if (alive || await hasAliveSiblingPrimary(otherPipe)) {
+        isPrimary = false
+        ownsToken = false
+        writeRegistry()
+        log('共享 token 仍由其他存活宿主持有，降级为非主宿主')
+        return
+      }
+      try {
+        privateDir(path.dirname(TOKEN_FILE))
+        writeToken()
+        ownsToken = true
+        log('旧 token 管道已失效，已改回当前主宿主')
+      } catch (err) {
+        log('写回 token 失败:', String(err))
+      }
+    })
+    return
+  }
   try {
     privateDir(path.dirname(TOKEN_FILE))
     writeToken()
@@ -741,6 +960,12 @@ function cleanupOwnFiles() {
   // 不调 server.close()：Node 关 Unix socket 服务时会按路径无条件 unlink（实测），
   // 正好会删掉后来接管的新宿主的 socket。反正马上退出，fd 由系统回收。
   try { fs.rmSync(REGISTRY_FILE, { force: true }) } catch {}
+  if (EXPLICIT_TOKEN && isPrimary) {
+    try {
+      const owner = JSON.parse(fs.readFileSync(TOKEN_OWNER_FILE, 'utf8'))
+      if (owner && owner.pid === process.pid) fs.rmSync(TOKEN_OWNER_FILE, { force: true })
+    } catch {}
+  }
   try {
     if (WIN) {
       // 命名管道随进程消失；token 文件还指着自己的管道就删掉，免得客户端连一个不存在的管道

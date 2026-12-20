@@ -190,20 +190,66 @@ export function storeExtension(home = os.homedir()) {
  * Windows 注册表里某一项的默认值；读不到回 null。
  * 用 reg export 导出成 UTF-16 文件再读：reg query 的输出按控制台代码页编码，DSH 桌面版里没有控制台，中文路径会变成问号。
  */
-export function regValue(key) {
-  const file = path.join(os.tmpdir(), `dsh-bridge-reg-${process.pid}.reg`)
+export function regValue(key, name = null) {
+  const bridgeDir = path.join(os.homedir(), '.dsh', 'chrome-bridge')
+  const tmpBase = fs.existsSync(bridgeDir) ? bridgeDir : os.tmpdir()
+  const file = path.join(tmpBase, `dsh-bridge-reg-${process.pid}.reg`)
   try {
     execFileSync('reg', ['export', key, file, '/y'], { stdio: 'ignore', windowsHide: true })
-    return parseRegExport(fs.readFileSync(file, 'utf16le'))
+    return parseRegExport(fs.readFileSync(file, 'utf16le'), name)
   } catch { return null } finally {
     try { fs.rmSync(file, { force: true }) } catch {}
   }
 }
 
-/** reg export 导出的文本里取默认值（@="…"，反斜杠和引号是转义过的） */
-export function parseRegExport(text) {
-  const m = /^@="((?:[^"\\]|\\.)*)"/m.exec(text)
-  return m ? m[1].replace(/\\(.)/g, '$1') : null
+/** reg export 导出的文本里取值（默认取 @="…"，传 name 时取 "name"="…" 或 REG_EXPAND_SZ 的 hex(2):…） */
+export function parseRegExport(text, name = null) {
+  const esc = name ? String(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : null
+  const re = esc ? new RegExp(`^"${esc}"="((?:[^"\\\\]|\\\\.)*)"`, 'mi') : /^@="((?:[^"\\]|\\.)*)"/m
+  const m = re.exec(text)
+  if (m) return m[1].replace(/\\(.)/g, '$1')
+  if (!esc) return null
+  const hexRe = new RegExp(`^"${esc}"=hex\\(2\\):([0-9a-fA-F,\\s\\\\]+)`, 'mi')
+  const hm = hexRe.exec(text)
+  if (!hm) return null
+  const pairs = hm[1].replace(/\\\r?\n/g, '').split(',').map((x) => x.trim()).filter((x) => /^[0-9a-fA-F]{2}$/.test(x))
+  if (!pairs.length) return null
+  return Buffer.from(pairs.map((h) => parseInt(h, 16))).toString('utf16le').replace(/\0+$/, '')
+}
+
+export const CMD_AUTORUN_KEYS = [
+  'HKCU\\Software\\Microsoft\\Command Processor',
+  'HKLM\\Software\\Microsoft\\Command Processor',
+]
+
+let autoRunCache = { at: 0, value: false }
+
+/**
+ * Windows cmd AutoRun 是否存在：只返回布尔值，绝不向外回传命令原文（里面可能带密钥或私有路径参数）。
+ * 浏览器拉起 .bat 原生宿主时不带 /d，AutoRun 一旦往 stdout 打字就会立刻冲断管道。
+ */
+export function cmdAutoRun({ fresh = false } = {}) {
+  if (process.platform !== 'win32') return false
+  if (!fresh && autoRunCache.at && Date.now() - autoRunCache.at < 30_000) return autoRunCache.value
+  let found = false
+  for (const key of CMD_AUTORUN_KEYS) {
+    const v = regValue(key, 'AutoRun')
+    if (v && v.trim()) { found = true; break }
+  }
+  autoRunCache = { at: Date.now(), value: found }
+  return found
+}
+
+/** 宿主连不上时的本地诊断信息（供设置卡和错误提示共用） */
+export function hostDiagnostics(home = os.homedir()) {
+  const p = paths(home)
+  let launchError = null
+  try {
+    const t = fs.readFileSync(path.join(p.hostDir, 'launch-error.txt'), 'utf8').trim()
+    if (t) launchError = t.slice(0, 500)
+  } catch {}
+  const autoRun = !launchError && process.platform === 'win32' ? Boolean(cmdAutoRun()) : false
+  return { launchError, autoRun }
 }
 
 /** 批处理里原样写路径：% 要写成 %%，不然会被当成变量展开（引号挡不住） */
@@ -506,12 +552,24 @@ export function unixLauncher(execPath = process.execPath, electron = Boolean(pro
 
 export const STALE_MS = 120_000
 
+export function defaultWinBridgeDirs(home = os.homedir()) {
+  return [path.join(home, '.dsh', 'chrome-bridge', 'run'), path.join(os.tmpdir(), 'dsh-bridge')]
+}
+
 /**
  * 列出 DIR/hosts/ 下所有存活的宿主注册项（只读，供插件多宿主路由和 cb CLI 复用）。
  * 校验 DIR 和 DIR/hosts/ 为当前用户自有真目录（防软链接/宽松权限），过滤死 PID、过期心跳和缺 socket 的残留。
+ * Windows 未指定目录时先查 ~/.dsh/chrome-bridge/run，再兼容旧版 %TEMP%\dsh-bridge（升级未重启浏览器期间无缝衔接）。
  */
-export function listHostEntries(dir = process.env.DSH_BRIDGE_DIR || (process.platform === 'win32' ? path.join(os.tmpdir(), 'dsh-bridge') : `/tmp/dsh-bridge-${process.getuid()}`)) {
+export function listHostEntries(dir) {
   const win = process.platform === 'win32'
+  const dirs = dir !== undefined
+    ? [dir]
+    : process.env.DSH_BRIDGE_DIR
+      ? [process.env.DSH_BRIDGE_DIR]
+      : win
+        ? defaultWinBridgeDirs()
+        : [`/tmp/dsh-bridge-${process.getuid()}`]
   const safeDir = (d) => {
     try {
       const st = fs.lstatSync(d)
@@ -520,8 +578,6 @@ export function listHostEntries(dir = process.env.DSH_BRIDGE_DIR || (process.pla
       return true
     } catch { return false }
   }
-  const hostsDir = path.join(dir, 'hosts')
-  if (!safeDir(dir) || !safeDir(hostsDir)) return []
   const alive = (pid) => {
     if (!Number.isInteger(pid) || pid <= 0) return false
     try { process.kill(pid, 0); return true } catch (e) { return e.code === 'EPERM' }
@@ -532,23 +588,27 @@ export function listHostEntries(dir = process.env.DSH_BRIDGE_DIR || (process.pla
   }
   const now = Date.now()
   const entries = []
-  let files = []
-  try { files = fs.readdirSync(hostsDir) } catch { return [] }
-  for (const name of files) {
-    if (!name.endsWith('.json')) continue
-    const full = path.join(hostsDir, name)
-    try {
-      const st = fs.lstatSync(full)
-      if (!st.isFile() || (!win && st.uid !== process.getuid())) continue
-      const data = JSON.parse(fs.readFileSync(full, 'utf8'))
-      if (!data || typeof data !== 'object') continue
-      if (!alive(data.pid)) continue
-      const ts = Number(data.lastSeenAt || data.startedAt || 0)
-      if (!Number.isFinite(ts) || ts <= 0 || now - ts > STALE_MS || ts - now > STALE_MS) continue
-      if (typeof data.socket !== 'string' || !data.socket || typeof data.token !== 'string' || !data.token) continue
-      if (!hasUnixSocket(data.socket)) continue
-      entries.push({ ...data, registryFile: full })
-    } catch {}
+  for (const baseDir of new Set(dirs)) {
+    const hostsDir = path.join(baseDir, 'hosts')
+    if (!safeDir(baseDir) || !safeDir(hostsDir)) continue
+    let files = []
+    try { files = fs.readdirSync(hostsDir) } catch { continue }
+    for (const name of files) {
+      if (!name.endsWith('.json')) continue
+      const full = path.join(hostsDir, name)
+      try {
+        const st = fs.lstatSync(full)
+        if (!st.isFile() || (!win && st.uid !== process.getuid())) continue
+        const data = JSON.parse(fs.readFileSync(full, 'utf8'))
+        if (!data || typeof data !== 'object') continue
+        if (!alive(data.pid)) continue
+        const ts = Number(data.lastSeenAt || data.startedAt || 0)
+        if (!Number.isFinite(ts) || ts <= 0 || now - ts > STALE_MS || ts - now > STALE_MS) continue
+        if (typeof data.socket !== 'string' || !data.socket || typeof data.token !== 'string' || !data.token) continue
+        if (!hasUnixSocket(data.socket)) continue
+        entries.push({ ...data, registryFile: full })
+      } catch {}
+    }
   }
   return entries.sort((a, b) => (Number(b.focusedAt) || 0) - (Number(a.focusedAt) || 0)
     || (Number(b.lastSeenAt) || 0) - (Number(a.lastSeenAt) || 0)
@@ -624,14 +684,16 @@ export function ensureInstalled(options = {}) {
     let launcherPrev = null
     try { launcherPrev = fs.readFileSync(p.launcher, 'utf8') } catch {}
     const restartMark = path.join(p.hostDir, 'restart-hosts.pending')
+    const hostPkg = '{\n  "type": "module"\n}\n'
     const regOk = !win || REG_KEYS.every((k) => regValue(k) === p.nmFile)
     const upToDate = !options.force && prev === stamp && manifests.every((f) => readText(f) === nmBody) && launcherPrev === launcherBody && regOk
-      && allPresent(vExt, p.extDir) && fs.existsSync(path.join(p.hostDir, 'host.js'))
+      && allPresent(vExt, p.extDir) && fs.existsSync(path.join(p.hostDir, 'host.js')) && readText(path.join(p.hostDir, 'package.json')) === hostPkg
     if (!upToDate) {
       fs.mkdirSync(p.extDir, { recursive: true })
       fs.cpSync(vExt, p.extDir, { recursive: true, force: true })
       fs.mkdirSync(p.hostDir, { recursive: true })
       atomicWrite(path.join(p.hostDir, 'host.js'), fs.readFileSync(path.join(vHost, 'host.js')))
+      atomicWrite(path.join(p.hostDir, 'package.json'), hostPkg)
       // 换了 node：先记一笔「还有旧宿主要换」再写启动脚本（后面哪步失败了，下次加载也还记得要换），换完才删
       if (primary && launcherPrev !== launcherBody) fs.writeFileSync(restartMark, `${primary}\n`)
       atomicWrite(p.launcher, launcherBody, win ? 0o644 : 0o755)
@@ -749,6 +811,8 @@ export function installHint(home = os.homedir()) {
   let launchErr = ''
   try { launchErr = fs.readFileSync(path.join(s.hostDir, 'launch-error.txt'), 'utf8').trim() } catch {}
   if (launchErr) return tt('setup.launchFailed', { err: launchErr })
+  const autoRun = process.platform === 'win32' && cmdAutoRun()
+  const autoRunTail = autoRun ? `\n${tt('setup.cmdAutoRun')}` : ''
   if (s.store) {
     return [
       tt('setup.storeHead', { version: s.store.version }),
@@ -756,7 +820,7 @@ export function installHint(home = os.homedir()) {
       tt('setup.storeStep2'),
       tt('setup.storeStep3'),
       tt('setup.storeTail'),
-    ].join('\n')
+    ].join('\n') + autoRunTail
   }
   return [
     tt('setup.manualHead'),
@@ -768,7 +832,7 @@ export function installHint(home = os.homedir()) {
     tt('setup.manualStep3', { paste: pasteTip() }),
     tt('setup.manualDir', { dir: s.extDir }),
     tt('setup.manualTail'),
-  ].join('\n')
+  ].join('\n') + autoRunTail
 }
 
 /** 文件框里怎么直接粘路径（按当前语言取，别在模块加载时就定死） */

@@ -257,6 +257,64 @@ try {
     if (process.platform !== 'win32') assert.equal(fs.statSync(defaultShot.file).mode & 0o777, 0o600)
   })
 
+  // DIR 位于隐藏目录（如 ~/.dsh/chrome-bridge/run）且 TEMP 根目录只读、但 TEMP/dsh-bridge-<uid> 可写时，shot + upload 闭环成功
+  if (!WIN) {
+    const dotRun = path.join(HOME, '.dsh', 'chrome-bridge', 'run')
+    const roTmp = path.join(TMP, 'ro-tmp')
+    const writableBridgeSub = path.join(roTmp, `dsh-bridge-${process.getuid()}`)
+    fs.mkdirSync(dotRun, { recursive: true, mode: 0o700 })
+    fs.mkdirSync(writableBridgeSub, { recursive: true, mode: 0o700 })
+    fs.chmodSync(roTmp, 0o555)
+    try {
+      const specialEnv = { ...ENV, DSH_BRIDGE_DIR: dotRun, TMPDIR: roTmp, TMP: roTmp, TEMP: roTmp }
+      const shotRes = JSON.parse((await ok(['shot', 'active', '--json'], { env: specialEnv })).stdout)
+      const upRes = await run(['upload', 'active', 'input[type=file]', shotRes.file], { env: specialEnv })
+      check('DIR 含 .dsh 且 TEMP 根只读时，shot 自动落入可写子目录并可通过 upload 校验', () => {
+        assert.equal(fs.realpathSync(path.dirname(shotRes.file)), fs.realpathSync(writableBridgeSub))
+        assert.equal(upRes.code, 0, upRes.stderr)
+      })
+    } finally {
+      try { fs.chmodSync(roTmp, 0o700) } catch {}
+    }
+
+    // 临时子目录若是软链接（指向白名单外 0755 目录），shot 必须拒绝该软链接、不篡改目标目录权限，并回退到合法可上传目录
+    const symTmp = path.join(TMP, 'sym-tmp')
+    const victim0755 = path.join(OUTSIDE, 'victim-0755')
+    fs.mkdirSync(symTmp, { recursive: true, mode: 0o700 })
+    fs.mkdirSync(victim0755, { recursive: true, mode: 0o755 })
+    fs.chmodSync(victim0755, 0o755)
+    if (canSymlink) {
+      fs.symlinkSync(victim0755, path.join(symTmp, `dsh-bridge-${process.getuid()}`))
+      const symEnv = { ...ENV, DSH_BRIDGE_DIR: dotRun, TMPDIR: symTmp, TMP: symTmp, TEMP: symTmp }
+      const symShot = JSON.parse((await ok(['shot', 'active', '--json'], { env: symEnv })).stdout)
+      const symUp = await run(['upload', 'active', 'input[type=file]', symShot.file], { env: symEnv })
+      check('临时子目录为软链接时不改目标目录 0755 权限且截图仍可上传', () => {
+        assert.equal(fs.statSync(victim0755).mode & 0o777, 0o755)
+        assert.notEqual(fs.realpathSync(path.dirname(symShot.file)), fs.realpathSync(victim0755))
+        assert.equal(symUp.code, 0, symUp.stderr)
+      })
+
+      // 上层祖先目录为软链接（如 TMPDIR 或 DSH_BRIDGE_DIR 的中间段是软链接）时同样拒绝跟随
+      const realInsideVictim = path.join(victim0755, 'real-sub')
+      fs.mkdirSync(realInsideVictim, { recursive: true, mode: 0o755 })
+      const ancestorLink = path.join(TMP, 'ancestor-link')
+      fs.symlinkSync(victim0755, ancestorLink)
+      const ancEnv = {
+        ...ENV,
+        DSH_BRIDGE_DIR: path.join(ancestorLink, 'real-sub'),
+        TMPDIR: path.join(ancestorLink, 'real-sub'),
+        TMP: path.join(ancestorLink, 'real-sub'),
+        TEMP: path.join(ancestorLink, 'real-sub'),
+      }
+      const ancShot = JSON.parse((await ok(['shot', 'active', '--json'], { env: ancEnv })).stdout)
+      const ancUp = await run(['upload', 'active', 'input[type=file]', ancShot.file], { env: ancEnv })
+      check('上层祖先目录含软链接时不跟随写入且截图落在可上传白名单目录', () => {
+        assert.equal(fs.realpathSync(path.dirname(ancShot.file)), fs.realpathSync(WORK))
+        assert.equal(ancUp.code, 0, ancUp.stderr)
+      })
+    }
+  }
+
   const expression = path.join(WORK, 'expression.js')
   fs.writeFileSync(expression, '40 + 2')
   const evaluated = JSON.parse((await ok(['eval', 'active', '--file', expression, '--json'])).stdout)

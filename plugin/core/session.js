@@ -1,5 +1,5 @@
 import path from 'node:path'
-import { call, callInfo, resolveEndpoint, setClosedTabHandler, setSessionHostGetter } from './transport.js'
+import { call, callInfo, lastConnectedEndpoint, resolveEndpoint, setClosedTabHandler, setConnectedHostHandler, setSessionHostGetter } from './transport.js'
 import { parseTabRef } from './hosts.js'
 import { t } from './locale.js'
 
@@ -28,10 +28,48 @@ export function remember(map, key, value, ttl) {
 
 export const currentTab = new Map()
 export const currentHost = new Map()
+export const sessionEpoch = new Map()
 export const sessionKey = () => (callInfo.getStore() || {}).session || 'default'
 
+export function currentEpoch(key = sessionKey()) {
+  return sessionEpoch.get(key) || 0
+}
+
+export function startEpochGuard() {
+  const cur = currentEpoch()
+  const store = callInfo.getStore()
+  if (store) store.epochGuard = cur
+  return cur
+}
+
+export function epochUnchanged(fallbackEpoch) {
+  const cur = currentEpoch()
+  const store = callInfo.getStore()
+  if (store && store.epochGuard !== undefined) return store.epochGuard === cur
+  return fallbackEpoch === cur
+}
+
+export function bumpEpoch(key = sessionKey()) {
+  const next = (sessionEpoch.get(key) || 0) + 1
+  sessionEpoch.delete(key)
+  sessionEpoch.set(key, next)
+  while (sessionEpoch.size > MAP_LIMIT) {
+    const oldest = sessionEpoch.keys().next().value
+    if (oldest === undefined) break
+    sessionEpoch.delete(oldest)
+  }
+  const store = callInfo.getStore()
+  if (store && store.epochGuard !== undefined && sessionKey() === key) {
+    store.epochGuard = next
+  }
+  return next
+}
+
 export function rememberHost(hostId) {
-  if (hostId) remember(currentHost, sessionKey(), String(hostId), SESSION_TTL)
+  if (hostId) {
+    remember(currentHost, sessionKey(), String(hostId), SESSION_TTL)
+    bumpEpoch()
+  }
 }
 
 export function getSessionHost() {
@@ -43,23 +81,64 @@ export function getSessionHost() {
 export function getSessionTab() {
   pruneEntries(currentTab, SESSION_TTL)
   const entry = currentTab.get(sessionKey())
-  return entry ? { id: entry.value, host: entry.host || null } : null
+  return entry ? { id: entry.value, host: entry.host || null, legacyOnly: Boolean(entry.legacyOnly), legacyToken: entry.legacyToken || null } : null
 }
 
-export function bindCallHost(hostId) {
+export function bindCallHost(hostId, exact = false) {
   const store = callInfo.getStore()
-  if (store && hostId) store.host = String(hostId)
+  if (store && hostId) {
+    store.host = String(hostId)
+    if (exact) store.exactHost = true
+  }
+}
+
+export function syncDiscoveryHost(hostId) {
+  if (!hostId) return
+  const key = sessionKey()
+  const tabEntry = currentTab.get(key)
+  if (tabEntry && tabEntry.host !== String(hostId)) {
+    currentTab.delete(key)
+  }
+  bumpEpoch()
+  rememberHost(hostId)
 }
 
 setSessionHostGetter(getSessionHost)
 setClosedTabHandler((id, hostId) => forgetTab(id, hostId, true))
+setConnectedHostHandler((ep, initialEp, curStore, op, wasExplicit) => {
+  const liveId = ep?.id ? String(ep.id) : null
+  if (curStore && curStore.pendingTab !== undefined && op !== 'version' && op !== 'status') {
+    const pid = curStore.pendingTab
+    const pendingEpoch = curStore.pendingEpoch
+    delete curStore.pendingTab
+    delete curStore.pendingEpoch
+    if (pendingEpoch === undefined || pendingEpoch === currentEpoch()) rememberTab(pid, liveId, ep?.token || null)
+    return
+  }
+  if (!liveId || wasExplicit) return
+  if (ep !== initialEp) {
+    const key = sessionKey()
+    const cur = getSessionHost()
+    if (!cur || !initialEp?.id || cur === initialEp.id) {
+      if (curStore && curStore.epochGuard !== undefined && !epochUnchanged(curStore.epochGuard)) return
+      const tabEntry = currentTab.get(key)
+      if (tabEntry && tabEntry.host !== liveId) {
+        currentTab.delete(key)
+      }
+      rememberHost(liveId)
+    }
+  }
+})
 
-export function rememberTab(id, hostId = null) {
-  const resolvedHost = hostId || callInfo.getStore()?.host || getSessionHost() || null
+export function rememberTab(id, hostId = null, legacyToken = null) {
+  const store = callInfo.getStore()
+  const resolvedHost = hostId || (store?.legacyOnly ? null : (store?.host || getSessionHost() || null))
+  const resolvedLegacyToken = !resolvedHost ? (legacyToken || lastConnectedEndpoint()?.token || null) : null
   const key = sessionKey()
   currentTab.delete(key)
-  currentTab.set(key, { value: Number(id), host: resolvedHost, at: Date.now() })
+  currentTab.set(key, { value: Number(id), host: resolvedHost, legacyOnly: !resolvedHost, legacyToken: resolvedLegacyToken, at: Date.now() })
   pruneEntries(currentTab, SESSION_TTL)
+  bumpEpoch()
   if (resolvedHost) rememberHost(resolvedHost)
 }
 
@@ -83,19 +162,55 @@ export async function resolveTab(tab, userTab) {
     const id = isActive ? null : Number(parsed.tab)
     if (!isActive && !Number.isInteger(id)) throw new Error(t('err.badTab', { tab }))
 
-    const resolved = resolveEndpoint(parsed.host)
-    const hostId = resolved.id || null
-    if (hostId) {
-      bindCallHost(hostId)
-      rememberHost(hostId)
+    if (parsed.host) {
+      const resolved = resolveEndpoint(parsed.host)
+      const hostId = resolved.id || null
+      if (hostId) {
+        bindCallHost(hostId, true)
+        rememberHost(hostId)
+      }
+      if (isActive) {
+        const ep0 = startEpochGuard()
+        const active = userTab(await call('tabs', {}, 60000, false, hostId ? { host: hostId } : {}))
+        if (!active) throw new Error(t('err.noActiveTab'))
+        if (epochUnchanged(ep0)) rememberTab(active.id, hostId)
+        return active.id
+      }
+      rememberTab(id, hostId)
+      return id
     }
+
     if (isActive) {
-      const active = userTab(await call('tabs', {}, 60000, false, hostId ? { host: hostId } : {}))
+      const ep0 = startEpochGuard()
+      const active = userTab(await call('tabs', {}, 60000, false))
       if (!active) throw new Error(t('err.noActiveTab'))
-      rememberTab(active.id, hostId)
+      const hostId = callInfo.getStore()?.host || lastConnectedEndpoint()?.id || getSessionHost() || null
+      const legTok = hostId ? null : (lastConnectedEndpoint()?.token || null)
+      if (hostId) bindCallHost(hostId, true)
+      else {
+        const store = callInfo.getStore()
+        if (store) {
+          store.legacyOnly = true
+          store.legacyToken = legTok
+        }
+      }
+      if (epochUnchanged(ep0)) {
+        rememberTab(active.id, hostId, legTok)
+      }
       return active.id
     }
-    rememberTab(id, hostId)
+
+    const hostId = getSessionHost() || null
+    if (hostId) {
+      bindCallHost(hostId, true)
+      rememberTab(id, hostId)
+    } else {
+      const store = callInfo.getStore()
+      if (store) {
+        store.pendingTab = id
+        store.pendingEpoch = currentEpoch()
+      } else rememberTab(id, null)
+    }
     return id
   }
   pruneEntries(currentTab, SESSION_TTL)
@@ -103,9 +218,17 @@ export async function resolveTab(tab, userTab) {
   const entry = currentTab.get(key)
   if (entry) {
     const id = entry.value
-    const hostId = entry.host || getSessionHost() || null
-    if (hostId) bindCallHost(hostId)
-    rememberTab(id, hostId)
+    const legacyOnly = Boolean(entry.legacyOnly)
+    const hostId = legacyOnly ? null : (entry.host || getSessionHost() || null)
+    if (hostId) bindCallHost(hostId, true)
+    if (legacyOnly) {
+      const store = callInfo.getStore()
+      if (store) {
+        store.legacyOnly = true
+        store.legacyToken = entry.legacyToken || null
+      }
+      rememberTab(id, null, entry.legacyToken || null)
+    } else rememberTab(id, hostId)
     return id
   }
   throw new Error(t('err.noTab'))

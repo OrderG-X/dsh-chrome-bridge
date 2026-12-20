@@ -21,6 +21,7 @@ import {
   currentHost,
   currentTab,
   getSessionHost,
+  getSessionTab,
   resolveTab,
 } from '../plugin/core/session.js'
 import { buildTabs } from '../plugin/tools/tabs.js'
@@ -679,6 +680,789 @@ try {
     delete cbEnv.DSH_BRIDGE_TOKEN
     const st = JSON.parse((await exec(process.execPath, [CB, 'status', '--json'], { env: cbEnv, timeout: 15000 })).stdout)
     assert.equal(st.instanceId, 'legacy')
+  })
+
+  await check('残留更新 focusedAt 且 PID 被复用的死注册记录时，browser_tabs (list/find/open/activate/close)、resolveTab(active) 与缓存均自动回退到存活宿主', async () => {
+    const fbDir = makeDir()
+    let liveHost = null
+    try {
+      const deadSock = WIN ? `\\\\.\\pipe\\dsh-mp-dead-focused-${process.pid}-${Date.now()}` : path.join(fbDir, 'h-dead-focused.sock')
+      if (!WIN) {
+        const killer = spawn(process.execPath, ['-e', `require('node:net').createServer().listen(${JSON.stringify(deadSock)},()=>process.stdout.write('ok'))`], { stdio: ['ignore', 'pipe', 'ignore'] })
+        await new Promise((r, rej) => { killer.once('error', rej); killer.stdout.once('data', r) })
+        killer.kill('SIGKILL')
+        await new Promise((r) => killer.once('close', r))
+      }
+      const liveSock = WIN ? `\\\\.\\pipe\\dsh-mp-live-surv-${process.pid}-${Date.now()}` : path.join(fbDir, 'h-live-surv.sock')
+      const liveTok = 'cccccccccccccccccccccccccccccccccccccccccccccccc'
+      const liveTabs = [
+        { id: 31, active: true, focused: true, agentWindow: false, title: 'Survivor Active Tab', url: 'https://survivor.example.com' },
+      ]
+      liveHost = await startMockHost({ socket: liveSock, token: liveTok, name: 'surv0001', tabs: liveTabs })
+
+      const tNow = Date.now()
+      writeHostEntry(fbDir, '9001.json', {
+        id: 'dead0001',
+        pid: process.pid,
+        socket: deadSock,
+        token: 'dddddddddddddddddddddddddddddddddddddddddddddddd',
+        browser: 'Edge',
+        label: 'StaleDead',
+        startedAt: tNow - 1000,
+        lastSeenAt: tNow,
+        focusedAt: tNow + 60_000, // 死记录聚焦时间更新，排在第一位
+        extConnected: true,
+      })
+      writeHostEntry(fbDir, '9002.json', {
+        id: 'surv0001',
+        pid: process.pid,
+        socket: liveSock,
+        token: liveTok,
+        browser: 'Chrome',
+        label: 'LiveSurvivor',
+        startedAt: tNow - 500,
+        lastSeenAt: tNow,
+        focusedAt: tNow - 500,
+        extConnected: true,
+      })
+
+      process.env.DSH_BRIDGE_DIR = fbDir
+      delete process.env.DSH_BRIDGE_SOCK
+      delete process.env.DSH_BRIDGE_TOKEN
+
+      currentTab.clear()
+      currentHost.clear()
+      const userTab = (list) => list.find((tb) => tb.active && tb.focused) || list.find((tb) => tb.active)
+      const tabsTool = buildTabs({ resolveTab: (tab) => resolveTab(tab, userTab), userTab })
+
+      // 1. list 默认不传 profile -> 自动回退到 surv0001 并缓存存活端点
+      const listed = await tabsTool.execute({ action: 'list' }, { sessionId: 'fb-s1' })
+      assert.match(listed.text, /surv0001:31/)
+      assert.match(listed.text, /Survivor Active Tab/)
+      assert.equal(resolveEndpoint().id, 'surv0001', '回退成功后 cachedEndpoint 应已刷新为存活宿主')
+
+      // 2. find 默认不传 profile
+      const found = await tabsTool.execute({ action: 'find', query: 'survivor' }, { sessionId: 'fb-s2' })
+      assert.match(found.text, /surv0001:31/)
+
+      // 3. open 默认不传 profile（先跨过缓存确保 open 自身触发首次回退，且回退后记住新开的标签，省略 tab 可直接关闭）
+      await new Promise((r) => setTimeout(r, 1050))
+      const opened = await tabsTool.execute({ action: 'open', url: 'https://new-on-survivor.test', observe: 'none' }, { sessionId: 'fb-s3' })
+      assert.match(opened.text, /surv0001:101/)
+      assert.deepEqual(getSessionTab(), null) // getSessionTab 在无 callInfo 时读 default 会话
+      const remembered = await callInfo.run({ kind: 'dsh', pid: process.pid, session: 'fb-s3' }, () => getSessionTab())
+      assert.equal(remembered?.id, 101)
+      assert.equal(remembered?.host, 'surv0001')
+
+      // 4. resolveTab('active') 默认不带 profile 前缀
+      const activeRead = await callInfo.run({ kind: 'dsh', pid: process.pid, session: 'fb-s4' }, async () => {
+        const tid = await resolveTab('active', userTab)
+        assert.equal(tid, 31)
+        assert.equal(getSessionHost(), 'surv0001')
+        return call('text', { tabId: tid }, 5000, true)
+      })
+      assert.equal(activeRead.text, 'host=surv0001 tab=31')
+
+      // 5. activate / 省略 tab 的 close
+      const actRes = await tabsTool.execute({ action: 'activate', tab: 'active' }, { sessionId: 'fb-s5' })
+      assert.match(actRes.text, /surv0001:31/)
+      const closeRes = await tabsTool.execute({ action: 'close' }, { sessionId: 'fb-s3' })
+      assert.match(closeRes.text, /surv0001:101/)
+    } finally {
+      if (liveHost) await liveHost.close()
+      fs.rmSync(fbDir, { recursive: true, force: true })
+    }
+  })
+
+  await check('跨 Profile 安全：首次传裸数字 tab 自动锁定连通宿主（焦点切换后不串读另一浏览器同号标签），原宿主退出后省略 tab 的 close 严禁误关另一浏览器同号标签', async () => {
+    const isoDir = makeDir()
+    let mA = null
+    let mB = null
+    try {
+      const sA = WIN ? `\\\\.\\pipe\\dsh-mp-iso-a-${process.pid}-${Date.now()}` : path.join(isoDir, 'h-iso-a.sock')
+      const sB = WIN ? `\\\\.\\pipe\\dsh-mp-iso-b-${process.pid}-${Date.now()}` : path.join(isoDir, 'h-iso-b.sock')
+      const tA = '121212121212121212121212121212121212121212121212'
+      const tB = '343434343434343434343434343434343434343434343434'
+      const sameIdTabsA = [{ id: 12, active: true, focused: true, agentWindow: false, title: 'Browser A Tab 12', url: 'https://a.example.com' }]
+      const sameIdTabsB = [{ id: 12, active: true, focused: true, agentWindow: false, title: 'Browser B Tab 12', url: 'https://b.example.com' }]
+      mA = await startMockHost({ socket: sA, token: tA, name: 'isoA0001', tabs: sameIdTabsA })
+      mB = await startMockHost({ socket: sB, token: tB, name: 'isoB0002', tabs: sameIdTabsB })
+
+      const tNow = Date.now()
+      writeHostEntry(isoDir, '3001.json', {
+        id: 'isoA0001',
+        pid: process.pid,
+        socket: sA,
+        token: tA,
+        browser: 'Chrome',
+        focusedAt: tNow + 1000, // 初始 A 聚焦
+        lastSeenAt: tNow,
+        extConnected: true,
+      })
+      writeHostEntry(isoDir, '3002.json', {
+        id: 'isoB0002',
+        pid: process.pid,
+        socket: sB,
+        token: tB,
+        browser: 'Edge',
+        focusedAt: tNow,
+        lastSeenAt: tNow,
+        extConnected: true,
+      })
+
+      process.env.DSH_BRIDGE_DIR = isoDir
+      delete process.env.DSH_BRIDGE_SOCK
+      delete process.env.DSH_BRIDGE_TOKEN
+      currentTab.clear()
+      currentHost.clear()
+      const userTab = (list) => list.find((tb) => tb.active && tb.focused) || list.find((tb) => tb.active)
+      const tabsTool = buildTabs({ resolveTab: (tab) => resolveTab(tab, userTab), userTab })
+
+      // 1. 首次传裸数字 tab="12" 读取 -> 命中 A 并自动把 tab 12 锁在 isoA0001
+      const firstRead = await callInfo.run({ kind: 'dsh', pid: process.pid, session: 'iso-s1' }, async () => {
+        const tid = await resolveTab('12', userTab)
+        return call('text', { tabId: tid }, 5000, true)
+      })
+      assert.equal(firstRead.text, 'host=isoA0001 tab=12')
+
+      // 2. 切换焦点到 B（focusedAt 更大），再省略 tab 读取 -> 仍必须读 A 的 tab 12，绝不串到 B！
+      writeHostEntry(isoDir, '3002.json', {
+        id: 'isoB0002',
+        pid: process.pid,
+        socket: sB,
+        token: tB,
+        browser: 'Edge',
+        focusedAt: tNow + 90_000,
+        lastSeenAt: tNow,
+        extConnected: true,
+      })
+      await new Promise((r) => setTimeout(r, 1100)) // 跨过 1s ENDPOINT_TTL_MS 缓存
+      const secondRead = await callInfo.run({ kind: 'dsh', pid: process.pid, session: 'iso-s1' }, async () => {
+        const tid = await resolveTab(undefined, userTab)
+        return call('text', { tabId: tid }, 5000, true)
+      })
+      assert.equal(secondRead.text, 'host=isoA0001 tab=12', '切换焦点后省略 tab 仍必须路由到已锁定的 isoA0001')
+
+      // 3. 原宿主 A 退出（既测残留死 socket 也测删掉注册文件）：省略 tab 的 close 必须报错拒绝，绝不能关掉 B 的同号 tab 12！
+      await mA.close()
+      mA = null
+      await assert.rejects(
+        tabsTool.execute({ action: 'close' }, { sessionId: 'iso-s1' }),
+        /找不到|拒绝|关闭|不存在|连不上|not found|refused|closed/i,
+      )
+      assert.equal(sameIdTabsB.length, 1, '残留注册文件场景下 B 的同号 tab 12 绝不能被误关')
+
+      fs.rmSync(path.join(isoDir, 'hosts', '3001.json'), { force: true })
+      await assert.rejects(
+        tabsTool.execute({ action: 'close' }, { sessionId: 'iso-s1' }),
+        /找不到|not found/i,
+      )
+      assert.equal(sameIdTabsB.length, 1, '注册文件移除后 B 的同号 tab 12 同样绝不能被误关')
+    } finally {
+      if (mA) await mA.close()
+      if (mB) await mB.close()
+      fs.rmSync(isoDir, { recursive: true, force: true })
+    }
+  })
+
+  await check('跨 Profile 深度边界：并发慢读与 list 隔离、首次断连零残留、A 消失列 B 后 A 恢复关裸号命中 B、B 的 label 等于 A 的 id 时绝不误关 B', async () => {
+    const edgeDir = makeDir()
+    const servers = []
+    const closeAll = async () => { while (servers.length) { const s = servers.pop(); try { await s() } catch {} } }
+    try {
+      process.env.DSH_BRIDGE_DIR = edgeDir
+      delete process.env.DSH_BRIDGE_SOCK
+      delete process.env.DSH_BRIDGE_TOKEN
+      const userTab = (list) => list.find((tb) => tb.active && tb.focused) || list.find((tb) => tb.active)
+      const tabsTool = buildTabs({ resolveTab: (tab) => resolveTab(tab, userTab), userTab })
+
+      // (a) 首次读取断连：绝不遗留未绑定标签号导致后续省略 tab 误关 B
+      const discSockA = WIN ? `\\\\.\\pipe\\dsh-mp-disc-a-${process.pid}-${Date.now()}` : path.join(edgeDir, 'h-disc-a.sock')
+      const discSockB = WIN ? `\\\\.\\pipe\\dsh-mp-disc-b-${process.pid}-${Date.now()}` : path.join(edgeDir, 'h-disc-b.sock')
+      const discSrvA = net.createServer((sock) => { sock.once('data', () => sock.destroy()) })
+      await new Promise((r, rej) => { discSrvA.once('error', rej); discSrvA.listen(discSockA, r) })
+      servers.push(() => new Promise((r) => discSrvA.close(r)))
+      const tabsB1 = [{ id: 12, active: true, focused: true, agentWindow: false, title: 'B1 Tab 12', url: 'https://b1.test' }]
+      const mockB1 = await startMockHost({ socket: discSockB, token: 'b1'.repeat(24), name: 'hostB001', tabs: tabsB1 })
+      servers.push(mockB1.close)
+
+      const now1 = Date.now()
+      writeHostEntry(edgeDir, '4001.json', { id: 'hostA001', pid: process.pid, socket: discSockA, token: 'a1'.repeat(24), focusedAt: now1 + 5000, lastSeenAt: now1, extConnected: true })
+      writeHostEntry(edgeDir, '4002.json', { id: 'hostB001', pid: process.pid, socket: discSockB, token: 'b1'.repeat(24), focusedAt: now1, lastSeenAt: now1, extConnected: true })
+      currentTab.clear()
+      currentHost.clear()
+
+      await assert.rejects(
+        callInfo.run({ kind: 'dsh', pid: process.pid, session: 's-disc' }, async () => {
+          const tid = await resolveTab('12', userTab)
+          return call('text', { tabId: tid }, 3000, true)
+        }),
+      )
+      fs.rmSync(path.join(edgeDir, 'hosts', '4001.json'), { force: true })
+      await new Promise((r) => setTimeout(r, 1050))
+      await assert.rejects(
+        tabsTool.execute({ action: 'close' }, { sessionId: 's-disc' }),
+        /没指定|没有|no tab/i,
+      )
+      assert.equal(tabsB1.length, 1, '首次读取断连后省略 tab 的 close 绝不能误关 B')
+
+      // (b) 首次慢读取 A 尚未返回，并发 list 抢先命中 B：待定标签按单次调用隔离，绝不被 list 绑到 B 上
+      const slowSockA = WIN ? `\\\\.\\pipe\\dsh-mp-slow-a-${process.pid}-${Date.now()}` : path.join(edgeDir, 'h-slow-a.sock')
+      let releaseSlowA = null
+      const slowSrvA = net.createServer((sock) => {
+        let buf = ''
+        sock.setEncoding('utf8')
+        sock.on('data', (d) => {
+          buf += d
+          if (!buf.includes('\n')) return
+          const req = JSON.parse(buf.split('\n')[0])
+          releaseSlowA = () => sock.destroy() // 随后断连或退出
+          void req
+        })
+      })
+      await new Promise((r, rej) => { slowSrvA.once('error', rej); slowSrvA.listen(slowSockA, r) })
+      servers.push(() => new Promise((r) => slowSrvA.close(r)))
+      const now2 = Date.now()
+      writeHostEntry(edgeDir, '4001.json', { id: 'hostA002', pid: process.pid, socket: slowSockA, token: 'a2'.repeat(24), focusedAt: now2 + 5000, lastSeenAt: now2, extConnected: true })
+      writeHostEntry(edgeDir, '4002.json', { id: 'hostB001', pid: process.pid, socket: discSockB, token: 'b1'.repeat(24), focusedAt: now2, lastSeenAt: now2, extConnected: true })
+      currentTab.clear()
+      currentHost.clear()
+      await new Promise((r) => setTimeout(r, 1050))
+
+      const slowReadPromise = callInfo.run({ kind: 'dsh', pid: process.pid, session: 's-race' }, async () => {
+        const tid = await resolveTab('12', userTab)
+        return call('text', { tabId: tid }, 5000, true)
+      })
+      for (let i = 0; i < 30 && !releaseSlowA; i++) await new Promise((r) => setTimeout(r, 20))
+      // 并发期间焦点切到 B 并跑 list
+      writeHostEntry(edgeDir, '4002.json', { id: 'hostB001', pid: process.pid, socket: discSockB, token: 'b1'.repeat(24), focusedAt: now2 + 99_000, lastSeenAt: now2, extConnected: true })
+      await new Promise((r) => setTimeout(r, 1050))
+      await tabsTool.execute({ action: 'list' }, { sessionId: 's-race' })
+      // 此时慢读仍在途或断连，省略 tab 的 close 必须拒绝（无已提交 tab），绝不误关 B
+      await assert.rejects(tabsTool.execute({ action: 'close' }, { sessionId: 's-race' }), /没指定|没有|no tab/i)
+      releaseSlowA?.()
+      await assert.rejects(slowReadPromise)
+      assert.equal(tabsB1.length, 1, '并发慢读与 list 竞争下 B 的同号 tab 12 绝不能被误关')
+
+      // (c) A 注册消失后 list 列出 B，随后 A 恢复上线（且 focusedAt 更新）：关闭刚才列表里的裸数字 "12" 必须关 B，不能误关 A；同时 B 的 label 与 A 的 id 同名时 A 退出后绝不误关 B
+      const liveSockA3 = WIN ? `\\\\.\\pipe\\dsh-mp-a3-${process.pid}-${Date.now()}` : path.join(edgeDir, 'h-a3.sock')
+      const tabsA3 = [{ id: 12, active: true, focused: true, agentWindow: false, title: 'A3 Tab 12', url: 'https://a3.test' }]
+      const mockA3 = await startMockHost({ socket: liveSockA3, token: 'a3'.repeat(24), name: 'hostA003', tabs: tabsA3 })
+      servers.push(mockA3.close)
+      const now3 = Date.now()
+      writeHostEntry(edgeDir, '4001.json', { id: 'hostA003', pid: process.pid, socket: liveSockA3, token: 'a3'.repeat(24), focusedAt: now3 + 5000, lastSeenAt: now3, extConnected: true })
+      writeHostEntry(edgeDir, '4002.json', { id: 'hostB001', pid: process.pid, socket: discSockB, token: 'b1'.repeat(24), label: 'hostA003', focusedAt: now3, lastSeenAt: now3, extConnected: true })
+      currentTab.clear()
+      currentHost.clear()
+      await new Promise((r) => setTimeout(r, 1050))
+
+      // 先在 A 上读 tab 12 绑定会话到 hostA003
+      await callInfo.run({ kind: 'dsh', pid: process.pid, session: 's-recover' }, async () => {
+        const tid = await resolveTab('12', userTab)
+        return call('text', { tabId: tid }, 3000, true)
+      })
+      // 测试同名 label 防护：A 注册消失时（B 的 label === 'hostA003'！），省略 tab 的 close 仍必须拒绝，绝不能因 label 撞名误关 B！
+      fs.rmSync(path.join(edgeDir, 'hosts', '4001.json'), { force: true })
+      await new Promise((r) => setTimeout(r, 1050))
+      await assert.rejects(
+        tabsTool.execute({ action: 'close' }, { sessionId: 's-recover' }),
+        /找不到|not found/i,
+      )
+      assert.equal(tabsB1.length, 1, 'B 的 label 与 A 的 id 同名时，A 退出后绝不能误关 B')
+
+      // 现在用户在 s-recover 上跑 list（此时只剩 B 在线 -> 列出 B 的 tab 12），随后 A 重新恢复注册且 focusedAt 更高；用户接着关列表里的裸号 "12" 必须关 B 而不是误关 A！
+      await tabsTool.execute({ action: 'list' }, { sessionId: 's-recover' })
+      writeHostEntry(edgeDir, '4001.json', { id: 'hostA003', pid: process.pid, socket: liveSockA3, token: 'a3'.repeat(24), focusedAt: now3 + 199_000, lastSeenAt: Date.now(), extConnected: true })
+      await new Promise((r) => setTimeout(r, 1050))
+      await tabsTool.execute({ action: 'close', tab: '12' }, { sessionId: 's-recover' })
+      assert.equal(tabsA3.length, 1, 'A 恢复后关闭 B 列表里的裸号 12 绝不能误关 A')
+      assert.equal(tabsB1.length, 0, '关闭操作应准确落在刚刚 list 出来的 B 上')
+    } finally {
+      await closeAll()
+      fs.rmSync(edgeDir, { recursive: true, force: true })
+    }
+  })
+
+  await check('跨 Profile 终审防线：慢读晚归不覆盖并发 list、已知宿主 ID 不匹配同名 label、无 ID legacy 遗留标签不跨入多宿主 B', async () => {
+    const dSlow = makeDir()
+    const dLabel = makeDir()
+    const dLegacy = makeDir()
+    const closers = []
+    const addCloser = (fn) => {
+      let done = false
+      const close = async () => {
+        if (done) return
+        done = true
+        await fn()
+      }
+      closers.push(close)
+      return close
+    }
+    const closeAll = async () => {
+      while (closers.length) {
+        const close = closers.pop()
+        try { await close() } catch {}
+      }
+    }
+    try {
+      const userTab = (list) => list.find((tb) => tb.active && tb.focused) || list.find((tb) => tb.active)
+      const tabsTool = buildTabs({ resolveTab: (tab) => resolveTab(tab, userTab), userTab })
+
+      // (1) A 慢读裸号 12 在途时焦点切到 B 并 list 绑定 B，随后 A 慢读成功晚归：不得覆盖 B 的会话绑定
+      {
+        const sockA = WIN ? `\\\\.\\pipe\\dsh-mp-t17-slow-a-${process.pid}-${Date.now()}` : path.join(dSlow, 'h-slow-a.sock')
+        const sockB = WIN ? `\\\\.\\pipe\\dsh-mp-t17-slow-b-${process.pid}-${Date.now()}` : path.join(dSlow, 'h-slow-b.sock')
+        const tokA = 'a7'.repeat(24)
+        const tokB = 'b7'.repeat(24)
+        const tabsA = [{ id: 12, active: true, focused: true, agentWindow: false, title: 'T17 Slow A Tab 12', url: 'https://t17-slow-a.test' }]
+        const tabsB = [{ id: 12, active: true, focused: true, agentWindow: false, title: 'T17 Slow B Tab 12', url: 'https://t17-slow-b.test' }]
+        const seenA = []
+        const conns = new Set()
+        let holdA = null
+        const srvA = net.createServer((sock) => {
+          conns.add(sock)
+          sock.on('close', () => conns.delete(sock))
+          let buf = ''
+          sock.setEncoding('utf8')
+          sock.on('data', (d) => {
+            buf += d
+            const idx = buf.indexOf('\n')
+            if (idx < 0) return
+            const req = JSON.parse(buf.slice(0, idx))
+            seenA.push(req)
+            const reply = (body) => { try { sock.end(JSON.stringify({ id: req.id, ...body }) + '\n') } catch {} }
+            if (req.op === 'text') {
+              holdA = () => reply({ ok: true, result: { text: `host=hostA701 tab=${req.args.tabId}` } })
+              return
+            }
+            if (req.op === 'close') {
+              const i = tabsA.findIndex((tb) => tb.id === req.args.tabId)
+              if (i >= 0) tabsA.splice(i, 1)
+              return reply({ ok: true, result: { closed: req.args.tabId } })
+            }
+            if (req.op === 'tabs') return reply({ ok: true, result: tabsA })
+            reply({ ok: true, result: { pid: process.pid, extConnected: true, socket: sockA, instanceId: 'hostA701' } })
+          })
+        })
+        await new Promise((r, rej) => { srvA.once('error', rej); srvA.listen(sockA, r) })
+        addCloser(async () => {
+          for (const sock of conns) { try { sock.destroy() } catch {} }
+          await new Promise((r) => srvA.close(r))
+        })
+        const mockB = await startMockHost({ socket: sockB, token: tokB, name: 'hostB702', tabs: tabsB })
+        addCloser(mockB.close)
+
+        const tNow = Date.now()
+        writeHostEntry(dSlow, '7001.json', {
+          id: 'hostA701', pid: process.pid, socket: sockA, token: tokA, browser: 'Chrome', label: 'SlowA',
+          focusedAt: tNow + 5000, lastSeenAt: tNow, extConnected: true,
+        })
+        writeHostEntry(dSlow, '7002.json', {
+          id: 'hostB702', pid: process.pid, socket: sockB, token: tokB, browser: 'Edge', label: 'SlowB',
+          focusedAt: tNow, lastSeenAt: tNow, extConnected: true,
+        })
+
+        process.env.DSH_BRIDGE_DIR = dSlow
+        delete process.env.DSH_BRIDGE_SOCK
+        delete process.env.DSH_BRIDGE_TOKEN
+        currentTab.clear()
+        currentHost.clear()
+
+        const slowRead = callInfo.run({ kind: 'dsh', pid: process.pid, session: 't17-slow' }, async () => {
+          const tid = await resolveTab('12', userTab)
+          return call('text', { tabId: tid }, 8000, true)
+        })
+        for (let i = 0; i < 50 && !holdA; i++) await new Promise((r) => setTimeout(r, 20))
+        assert.ok(holdA, 'A 的慢读请求应在途等待返回')
+
+        // 焦点切到 B 并完成 list -> 会话绑定到 B
+        writeHostEntry(dSlow, '7002.json', {
+          id: 'hostB702', pid: process.pid, socket: sockB, token: tokB, browser: 'Edge', label: 'SlowB',
+          focusedAt: tNow + 99_000, lastSeenAt: tNow, extConnected: true,
+        })
+        await new Promise((r) => setTimeout(r, 1050))
+        const listB = await tabsTool.execute({ action: 'list' }, { sessionId: 't17-slow' })
+        assert.match(listB.text, /hostB702:12/)
+
+        // A 慢读成功晚归：代次已变，不得覆盖 B 的会话绑定
+        holdA()
+        const lateRead = await slowRead
+        assert.equal(lateRead.text, 'host=hostA701 tab=12')
+
+        await tabsTool.execute({ action: 'close', tab: '12' }, { sessionId: 't17-slow' })
+        assert.equal(tabsB.length, 0, 'close({ tab: "12" }) 必须关闭 B 的 12')
+        assert.equal(tabsA.length, 1, 'A 的 12 绝不能被误关')
+        assert.equal(seenA.filter((r) => r.op === 'close').length, 0, 'A 绝不应收到 close 请求')
+      }
+
+      // (2) A（id hostA901）被扫描列出后退出删除注册文件，B 的 label 恰好为 hostA901：hostA901:12 必须报找不到宿主
+      {
+        const sockA = WIN ? `\\\\.\\pipe\\dsh-mp-t17-lab-a-${process.pid}-${Date.now()}` : path.join(dLabel, 'h-lab-a.sock')
+        const sockB = WIN ? `\\\\.\\pipe\\dsh-mp-t17-lab-b-${process.pid}-${Date.now()}` : path.join(dLabel, 'h-lab-b.sock')
+        const tokA = 'a8'.repeat(24)
+        const tokB = 'b8'.repeat(24)
+        const tabsA = [{ id: 12, active: true, focused: true, agentWindow: false, title: 'T17 Label A Tab 12', url: 'https://t17-label-a.test' }]
+        const tabsB = [{ id: 12, active: true, focused: true, agentWindow: false, title: 'T17 Label B Tab 12', url: 'https://t17-label-b.test' }]
+        const mockA = await startMockHost({ socket: sockA, token: tokA, name: 'hostA901', tabs: tabsA })
+        const closeA = addCloser(mockA.close)
+        const mockB = await startMockHost({ socket: sockB, token: tokB, name: 'hostB902', tabs: tabsB })
+        addCloser(mockB.close)
+
+        const tNow = Date.now()
+        writeHostEntry(dLabel, '7101.json', {
+          id: 'hostA901', pid: process.pid, socket: sockA, token: tokA, browser: 'Chrome', label: 'WorkA',
+          focusedAt: tNow + 5000, lastSeenAt: tNow, extConnected: true,
+        })
+        writeHostEntry(dLabel, '7102.json', {
+          id: 'hostB902', pid: process.pid, socket: sockB, token: tokB, browser: 'Edge', label: 'Other',
+          focusedAt: tNow, lastSeenAt: tNow, extConnected: true,
+        })
+
+        process.env.DSH_BRIDGE_DIR = dLabel
+        delete process.env.DSH_BRIDGE_SOCK
+        delete process.env.DSH_BRIDGE_TOKEN
+        currentTab.clear()
+        currentHost.clear()
+
+        // A 曾被扫描/列出
+        const seed = await tabsTool.execute({ action: 'list' }, { sessionId: 't17-label-seed' })
+        assert.match(seed.text, /hostA901:12/)
+
+        // A 退出并删掉注册文件；B 的 label 恰好撞成 A 的 id
+        await closeA()
+        fs.rmSync(path.join(dLabel, 'hosts', '7101.json'), { force: true })
+        writeHostEntry(dLabel, '7102.json', {
+          id: 'hostB902', pid: process.pid, socket: sockB, token: tokB, browser: 'Edge', label: 'hostA901',
+          focusedAt: tNow + 99_000, lastSeenAt: tNow, extConnected: true,
+        })
+        await new Promise((r) => setTimeout(r, 1050))
+
+        const seenBefore = mockB.seen.length
+        await assert.rejects(
+          tabsTool.execute({ action: 'close', tab: 'hostA901:12' }, { sessionId: 't17-label' }),
+          /找不到|not found/i,
+        )
+        assert.equal(tabsB.length, 1, 'B 的 12 绝不能被误关')
+        assert.equal(mockB.seen.slice(seenBefore).filter((r) => r.op === 'close').length, 0, 'B 不应收到 close 请求')
+      }
+
+      // (3) 无 ID legacy 宿主记住标签 77，切到同目录多宿主 B（也有 77）后旧遗留标签不得跨入 B
+      {
+        const legSock = WIN ? `\\\\.\\pipe\\dsh-mp-t17-legacy-${process.pid}-${Date.now()}` : path.join(dLegacy, 'dsh-bridge.sock')
+        const legTok = 'c7'.repeat(24)
+        fs.writeFileSync(path.join(dLegacy, 'dsh-bridge.token'), WIN ? `${legTok}\n${legSock}\n` : `${legTok}\n`, { mode: 0o600 })
+        const legTabs = [{ id: 77, active: true, focused: true, agentWindow: false, title: 'T17 Legacy Tab 77', url: 'https://t17-legacy.test' }]
+        const legMock = await startMockHost({ socket: legSock, token: legTok, name: 'legacy77', tabs: legTabs })
+        const closeLegacy = addCloser(legMock.close)
+
+        process.env.DSH_BRIDGE_DIR = dLegacy
+        delete process.env.DSH_BRIDGE_SOCK
+        delete process.env.DSH_BRIDGE_TOKEN
+        currentTab.clear()
+        currentHost.clear()
+
+        const legRead = await callInfo.run({ kind: 'dsh', pid: process.pid, session: 't17-legacy' }, async () => {
+          const tid = await resolveTab('77', userTab)
+          assert.equal(tid, 77)
+          return call('text', { tabId: tid }, 5000, true)
+        })
+        assert.equal(legRead.text, 'host=legacy77 tab=77')
+        const legBound = callInfo.run({ kind: 'dsh', pid: process.pid, session: 't17-legacy' }, () => getSessionTab())
+        assert.deepEqual(legBound, { id: 77, host: null, legacyOnly: true, legacyToken: legTok })
+
+        // 关闭 legacy 宿主，并在同目录 hosts/ 下启动带 ID 的宿主 B（也有标签 77）
+        await closeLegacy()
+        if (!WIN) fs.rmSync(legSock, { force: true })
+        const sockB = WIN ? `\\\\.\\pipe\\dsh-mp-t17-leg-b-${process.pid}-${Date.now()}` : path.join(dLegacy, 'h-leg-b.sock')
+        const tokB = 'd7'.repeat(24)
+        const tabsB = [{ id: 77, active: true, focused: true, agentWindow: false, title: 'T17 B Tab 77', url: 'https://t17-b.test' }]
+        const mockB = await startMockHost({ socket: sockB, token: tokB, name: 'hostB703', tabs: tabsB })
+        addCloser(mockB.close)
+        const tNow = Date.now()
+        writeHostEntry(dLegacy, '7201.json', {
+          id: 'hostB703', pid: process.pid, socket: sockB, token: tokB, browser: 'Chrome', label: 'Bee',
+          focusedAt: tNow, lastSeenAt: tNow, extConnected: true,
+        })
+
+        // ① 直接省略 tab close：只按 legacy 旧入口尝试并连接失败拒绝，绝不跨入 B
+        await assert.rejects(
+          tabsTool.execute({ action: 'close' }, { sessionId: 't17-legacy' }),
+          /没在跑|找不到|连不上|not found|refused/i,
+        )
+        assert.equal(tabsB.length, 1, '① B 的 77 必须还在')
+        assert.equal(mockB.seen.filter((r) => r.op === 'close').length, 0, '① B 不应收到 close 请求')
+
+        // ② list 切到 B 后旧 77 已被 syncDiscoveryHost 清除，再省略 tab close 报未指定标签
+        const listB = await tabsTool.execute({ action: 'list' }, { sessionId: 't17-legacy' })
+        assert.match(listB.text, /T17 B Tab 77/)
+        assert.equal(callInfo.run({ kind: 'dsh', pid: process.pid, session: 't17-legacy' }, () => getSessionTab()), null)
+        await assert.rejects(
+          tabsTool.execute({ action: 'close' }, { sessionId: 't17-legacy' }),
+          /没指定|没有|no tab/i,
+        )
+        assert.equal(tabsB.length, 1, '② B 的 77 必须还在')
+        assert.equal(mockB.seen.filter((r) => r.op === 'close').length, 0, '② B 不应收到 close 请求')
+      }
+    } finally {
+      await closeAll()
+      fs.rmSync(dSlow, { recursive: true, force: true })
+      fs.rmSync(dLabel, { recursive: true, force: true })
+      fs.rmSync(dLegacy, { recursive: true, force: true })
+    }
+  })
+
+  await check('第18项：active/list/find 慢归宿代次、legacy 接管校验、profile 越界拒绝与 cb 八位宿主 ID 严格匹配', async () => {
+    const dirs18 = []
+    const closers = []
+    const track = (fn) => {
+      let done = false
+      const close = async () => {
+        if (done) return
+        done = true
+        await fn()
+      }
+      closers.push(close)
+      return close
+    }
+    const closeAll = async () => {
+      while (closers.length) {
+        const close = closers.pop()
+        try { await close() } catch {}
+      }
+    }
+    const make18Dir = () => {
+      const d = makeDir()
+      dirs18.push(d)
+      return d
+    }
+    const setBridgeDir = (d) => {
+      process.env.DSH_BRIDGE_DIR = d
+      delete process.env.DSH_BRIDGE_SOCK
+      delete process.env.DSH_BRIDGE_TOKEN
+      currentTab.clear()
+      currentHost.clear()
+    }
+    const userTab = (list) => list.find((tb) => tb.active && tb.focused) || list.find((tb) => tb.active)
+    const tabsTool = buildTabs({ resolveTab: (tab) => resolveTab(tab, userTab), userTab })
+    const writeLegacyToken = (d, tok, sock) => {
+      const file = path.join(d, 'dsh-bridge.token')
+      fs.writeFileSync(file, WIN ? `${tok}\n${sock}\n` : `${tok}\n`, { mode: 0o600 })
+      if (!WIN) fs.chmodSync(file, 0o600)
+    }
+    const startLegacyOpen77 = async ({ socket, token, name }) => {
+      const tabs = []
+      const mock = await startMockHost({
+        socket, token, name, tabs,
+        onRequest: (req) => {
+          if (req.op !== 'open') return undefined
+          tabs.push({ id: 77, active: true, focused: true, agentWindow: true, title: `${name} Tab 77`, url: req.args.url })
+          return { tabId: 77, url: req.args.url, window: 'agent' }
+        },
+      })
+      return { mock, tabs, close: track(mock.close) }
+    }
+
+    try {
+      // (1) A 的 resolveTab('active') 慢查 tabs 在途时，焦点切到 B 并 list 绑定 B；A 晚归不得覆盖 B 绑定
+      {
+        const dActive = make18Dir()
+        const sockA = WIN ? `\\\\.\\pipe\\dsh-mp-t18-act-a-${process.pid}-${Date.now()}` : path.join(dActive, 'h-act-a.sock')
+        const sockB = WIN ? `\\\\.\\pipe\\dsh-mp-t18-act-b-${process.pid}-${Date.now()}` : path.join(dActive, 'h-act-b.sock')
+        const tokA = 'a9'.repeat(24)
+        const tokB = 'b9'.repeat(24)
+        const tabsA = [{ id: 12, active: true, focused: true, agentWindow: false, title: 'T18 Active A Tab 12', url: 'https://t18-active-a.test' }]
+        const tabsB = [{ id: 12, active: true, focused: true, agentWindow: false, title: 'T18 Active B Tab 12', url: 'https://t18-active-b.test' }]
+        const seenA = []
+        const conns = new Set()
+        let holdTabsA = null
+        const srvA = net.createServer((sock) => {
+          conns.add(sock)
+          sock.on('close', () => conns.delete(sock))
+          let buf = ''
+          sock.setEncoding('utf8')
+          sock.on('data', (d) => {
+            buf += d
+            const idx = buf.indexOf('\n')
+            if (idx < 0) return
+            const req = JSON.parse(buf.slice(0, idx))
+            seenA.push(req)
+            const reply = (body) => { try { sock.end(JSON.stringify({ id: req.id, ...body }) + '\n') } catch {} }
+            if (req.op === 'tabs') {
+              holdTabsA = () => reply({ ok: true, result: tabsA })
+              return
+            }
+            if (req.op === 'close') {
+              const i = tabsA.findIndex((tb) => tb.id === req.args.tabId)
+              if (i >= 0) tabsA.splice(i, 1)
+              return reply({ ok: true, result: { closed: req.args.tabId } })
+            }
+            if (req.op === 'text') return reply({ ok: true, result: { text: `host=hostA810 tab=${req.args.tabId}` } })
+            reply({ ok: true, result: { pid: process.pid, extConnected: true, socket: sockA, instanceId: 'hostA810' } })
+          })
+        })
+        await new Promise((r, rej) => { srvA.once('error', rej); srvA.listen(sockA, r) })
+        track(async () => {
+          for (const sock of conns) { try { sock.destroy() } catch {} }
+          await new Promise((r) => srvA.close(r))
+        })
+        const mockB = await startMockHost({ socket: sockB, token: tokB, name: 'hostB820', tabs: tabsB })
+        track(mockB.close)
+
+        const tNow = Date.now()
+        writeHostEntry(dActive, '8101.json', {
+          id: 'hostA810', pid: process.pid, socket: sockA, token: tokA, browser: 'Chrome', label: 'ActA',
+          focusedAt: tNow + 5000, lastSeenAt: tNow, extConnected: true,
+        })
+        writeHostEntry(dActive, '8102.json', {
+          id: 'hostB820', pid: process.pid, socket: sockB, token: tokB, browser: 'Edge', label: 'ActB',
+          focusedAt: tNow, lastSeenAt: tNow, extConnected: true,
+        })
+        setBridgeDir(dActive)
+
+        const slowActive = callInfo.run({ kind: 'dsh', pid: process.pid, session: 't18-active' }, async () => resolveTab('active', userTab))
+        for (let i = 0; i < 50 && !holdTabsA; i++) await new Promise((r) => setTimeout(r, 20))
+        assert.ok(holdTabsA, 'A 的 active 慢查 tabs 应在途等待返回')
+
+        writeHostEntry(dActive, '8102.json', {
+          id: 'hostB820', pid: process.pid, socket: sockB, token: tokB, browser: 'Edge', label: 'ActB',
+          focusedAt: tNow + 99_000, lastSeenAt: tNow, extConnected: true,
+        })
+        await new Promise((r) => setTimeout(r, 1050))
+        const listB = await tabsTool.execute({ action: 'list' }, { sessionId: 't18-active' })
+        assert.match(listB.text, /hostB820:12/)
+
+        holdTabsA()
+        const lateActiveId = await slowActive
+        assert.equal(lateActiveId, 12)
+        const hostAfterActive = callInfo.run({ kind: 'dsh', pid: process.pid, session: 't18-active' }, () => getSessionHost())
+        assert.equal(hostAfterActive, 'hostB820', 'A 的 active 慢读晚归绝不能覆盖 B 的会话宿主绑定')
+        const tabAfterActive = callInfo.run({ kind: 'dsh', pid: process.pid, session: 't18-active' }, () => getSessionTab())
+        assert.equal(tabAfterActive, null, 'A 的 active 慢读晚归绝不能替会话记住 A 的标签')
+
+        await tabsTool.execute({ action: 'close', tab: '12' }, { sessionId: 't18-active' })
+        assert.equal(tabsB.length, 0, 'close({ tab: "12" }) 必须关闭 B 的 12')
+        assert.equal(tabsA.length, 1, 'A 的 12 绝不能被误关')
+        assert.equal(seenA.filter((r) => r.op === 'close').length, 0, 'A 不应收到 close 请求')
+      }
+
+      // (2) B 接管旧 dsh-bridge.sock / dsh-bridge.token 后，拒绝复用旧 legacy 标签 77
+      {
+        const dTake = make18Dir()
+        const legSock = WIN ? `\\\\.\\pipe\\dsh-mp-t18-take-leg-${process.pid}-${Date.now()}` : path.join(dTake, 'dsh-bridge.sock')
+        const sockB = WIN ? `\\\\.\\pipe\\dsh-mp-t18-take-b-${process.pid}-${Date.now()}` : path.join(dTake, 'h-take-b.sock')
+        const tokOld = 'c9'.repeat(24)
+        const tokB = 'd9'.repeat(24)
+        writeLegacyToken(dTake, tokOld, legSock)
+        const legacy = await startLegacyOpen77({ socket: legSock, token: tokOld, name: 'legacyTake' })
+        setBridgeDir(dTake)
+
+        const opened = await tabsTool.execute({ action: 'open', url: 'https://t18-take.test', observe: 'none' }, { sessionId: 't18-take' })
+        assert.match(opened.text, /77/)
+        const takeBound = callInfo.run({ kind: 'dsh', pid: process.pid, session: 't18-take' }, () => getSessionTab())
+        assert.deepEqual(takeBound, { id: 77, host: null, legacyOnly: true, legacyToken: tokOld })
+
+        await legacy.close()
+        if (!WIN) fs.rmSync(legSock, { force: true })
+
+        const tabsB = [{ id: 77, active: true, focused: true, agentWindow: false, title: 'T18 Take B Tab 77', url: 'https://t18-take-b.test' }]
+        const mockB = await startMockHost({ socket: sockB, token: tokB, name: 'hostB830', tabs: tabsB })
+        track(mockB.close)
+        const mockBTake = await startMockHost({ socket: legSock, token: tokB, name: 'hostB830', tabs: tabsB })
+        track(mockBTake.close)
+        writeLegacyToken(dTake, tokB, legSock)
+        const tNow = Date.now()
+        writeHostEntry(dTake, 'b.json', {
+          id: 'hostB830', pid: process.pid, socket: sockB, token: tokB, extId: STORE_EXT_IDS[0], extVersion: '2.0.0',
+          browser: 'Chrome', label: 'Bee', startedAt: tNow - 1000, lastSeenAt: tNow, focusedAt: tNow, extConnected: true,
+        })
+
+        await assert.rejects(
+          tabsTool.execute({ action: 'close' }, { sessionId: 't18-take' }),
+          /找不到|not found|No matching/i,
+        )
+        assert.equal(tabsB.length, 1, 'B 接管旧 socket/token 后，旧 legacy 标签 77 绝不能误关 B 的 77')
+        assert.equal(mockB.seen.filter((r) => r.op === 'close').length, 0, 'B 不应收到 close 请求')
+        assert.equal(mockBTake.seen.filter((r) => r.op === 'close').length, 0, '接管 dsh-bridge.sock 的 B 不应收到 close 请求')
+      }
+
+      // (3) legacy 遗留标签遇 close({ profile: 'Edge' }) 或 list({ profile: 'Edge' }) 后 close({}) 均拒绝误关 B
+      {
+        const dProf = make18Dir()
+        const legSock = WIN ? `\\\\.\\pipe\\dsh-mp-t18-prof-leg-${process.pid}-${Date.now()}` : path.join(dProf, 'dsh-bridge.sock')
+        const sockB = WIN ? `\\\\.\\pipe\\dsh-mp-t18-prof-b-${process.pid}-${Date.now()}` : path.join(dProf, 'h-prof-b.sock')
+        const tokOld = 'e9'.repeat(24)
+        const tokB = 'f9'.repeat(24)
+        writeLegacyToken(dProf, tokOld, legSock)
+        const legacy = await startLegacyOpen77({ socket: legSock, token: tokOld, name: 'legacyProf' })
+        setBridgeDir(dProf)
+
+        const opened = await tabsTool.execute({ action: 'open', url: 'https://t18-prof.test', observe: 'none' }, { sessionId: 't18-prof' })
+        assert.match(opened.text, /77/)
+        const profBound = callInfo.run({ kind: 'dsh', pid: process.pid, session: 't18-prof' }, () => getSessionTab())
+        assert.deepEqual(profBound, { id: 77, host: null, legacyOnly: true, legacyToken: tokOld })
+
+        const tabsB = [{ id: 77, active: true, focused: true, agentWindow: false, title: 'T18 Prof B Tab 77', url: 'https://t18-prof-b.test' }]
+        const mockB = await startMockHost({ socket: sockB, token: tokB, name: 'hostB840', tabs: tabsB })
+        track(mockB.close)
+        const tNow = Date.now()
+        writeHostEntry(dProf, 'b.json', {
+          id: 'hostB840', pid: process.pid, socket: sockB, token: tokB, extId: STORE_EXT_IDS[0], extVersion: '2.0.0',
+          browser: 'Edge', label: 'Edge', startedAt: tNow - 1000, lastSeenAt: tNow, focusedAt: tNow, extConnected: true,
+        })
+
+        await assert.rejects(
+          tabsTool.execute({ action: 'close', profile: 'Edge' }, { sessionId: 't18-prof' }),
+          /请明确传入 tab 参数/,
+        )
+        assert.equal(tabsB.length, 1, '① close({ profile: "Edge" }) 拒绝后 B 的 77 必须仍在')
+        assert.equal(mockB.seen.filter((r) => r.op === 'close').length, 0, '① B 不应收到 close 请求')
+
+        const listB = await tabsTool.execute({ action: 'list', profile: 'Edge' }, { sessionId: 't18-prof' })
+        assert.match(listB.text, /T18 Prof B Tab 77/)
+        assert.equal(callInfo.run({ kind: 'dsh', pid: process.pid, session: 't18-prof' }, () => getSessionTab()), null, 'list({ profile: "Edge" }) 应清除旧 legacy 标签')
+        await assert.rejects(
+          tabsTool.execute({ action: 'close' }, { sessionId: 't18-prof' }),
+          /没指定|没有|no tab/i,
+        )
+        assert.equal(tabsB.length, 1, '② list({ profile: "Edge" }) 后 close({}) 拒绝，B 的 77 必须仍在')
+        assert.equal(mockB.seen.filter((r) => r.op === 'close').length, 0, '② B 不应收到 close 请求')
+        await legacy.close()
+      }
+
+      // (4) cb CLI 八位已退出宿主 ID 不匹配同名 label
+      {
+        const dCb = make18Dir()
+        const sockB = WIN ? `\\\\.\\pipe\\dsh-mp-t18-cb-b-${process.pid}-${Date.now()}` : path.join(dCb, 'h-cb-b.sock')
+        const tokB = 'ab'.repeat(24)
+        const tabsCb = [{ id: 12, active: true, focused: true, agentWindow: false, title: 'T18 CB B Tab 12', url: 'https://t18-cb-b.test' }]
+        const mockB = await startMockHost({ socket: sockB, token: tokB, name: 'e5f60708', tabs: tabsCb })
+        track(mockB.close)
+        const tNow = Date.now()
+        writeHostEntry(dCb, 'cb.json', {
+          id: 'e5f60708', pid: process.pid, socket: sockB, token: tokB, extId: STORE_EXT_IDS[0], extVersion: '2.0.0',
+          browser: 'Chrome', label: 'a1b2c3d4', startedAt: tNow - 1000, lastSeenAt: tNow, focusedAt: tNow, extConnected: true,
+        })
+        const cbEnv = { ...process.env, DSH_BRIDGE_DIR: dCb }
+        delete cbEnv.DSH_BRIDGE_SOCK
+        delete cbEnv.DSH_BRIDGE_TOKEN
+        for (const args of [['close', 'a1b2c3d4:12'], ['--host', 'a1b2c3d4', 'close', '12']]) {
+          let failed = null
+          try {
+            await exec(process.execPath, [CB, ...args], { env: cbEnv, timeout: 15000 })
+          } catch (e) {
+            failed = e
+          }
+          assert.ok(failed, `cb ${args.join(' ')} 必须非 0 退出`)
+          assert.notEqual(failed.code, 0)
+          assert.match(String(failed.stderr || failed.message), /找不到匹配的宿主/)
+        }
+        assert.equal(tabsCb.length, 1, 'cb 八位已退出宿主 ID 绝不能按 label 误匹配 B、误关 B 的 12')
+        assert.equal(mockB.seen.filter((r) => r.op === 'close').length, 0, 'B 不应收到 close 请求')
+      }
+    } finally {
+      await closeAll()
+      for (const d of dirs18) fs.rmSync(d, { recursive: true, force: true })
+    }
   })
 } finally {
   restoreEnv()

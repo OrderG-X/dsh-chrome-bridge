@@ -357,6 +357,7 @@ export default {
   'setup.nmKindFile': ' (файл)',
   'setup.regTail': 'перезапустите DSH — он попробует ещё раз; если не поможет, создайте issue на GitHub.',
   'setup.launchFailed': 'Chrome не смог запустить хост: %err\nПосле перезапуска DSH полностью закройте Chrome и откройте его заново.',
+  'setup.cmdAutoRun': 'Примечание: в реестре Windows cmd настроен AutoRun. Браузер запускает .bat-хост без /d, поэтому любой вывод AutoRun в stdout сразу обрывает соединение с хостом.',
   'setup.storeHead': 'расширение установлено из Chrome Web Store (DSH Bridge %version), но хост не подключился:',
   'setup.storeStep1': '1. убедитесь, что Chrome запущен',
   'setup.storeStep2': '2. DSH Bridge включён на chrome://extensions',

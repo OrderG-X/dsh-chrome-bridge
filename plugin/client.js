@@ -86,6 +86,8 @@ window.__ModuleLoader__.load({
       guide: '使用说明',
       failed: '没成功：%e',
       unreachable: '读不到插件状态，重启 DSH 后再试',
+      launchErr: '本机宿主启动报错：%e',
+      cmdAutoRunWarn: '检测到 Windows cmd 配了 AutoRun：若它会往终端输出文字，会冲断浏览器原生消息管道。',
       protectedSites: 'Chrome 里有 %n 个受保护网站，DSH 动它们前会先弹窗问你。增删请点 Chrome 工具栏的 DSH Bridge 图标。',
     }
     const en = {
@@ -137,6 +139,8 @@ window.__ModuleLoader__.load({
       guide: 'Guide',
       failed: 'That did not work: %e',
       unreachable: 'Could not read the plugin status; restart DSH and try again',
+      launchErr: 'Local host failed to start: %e',
+      cmdAutoRunWarn: 'Windows cmd AutoRun is configured: if it prints anything to stdout, it breaks the browser native messaging pipe.',
       protectedSites: 'Protected sites in Chrome: %n. DSH asks you before touching them; add or remove them from the DSH Bridge icon in Chrome\'s toolbar.',
     }
 
@@ -189,6 +193,8 @@ window.__ModuleLoader__.load({
       guide: 'Инструкция',
       failed: 'Не получилось: %e',
       unreachable: 'Не удалось прочитать состояние плагина; перезапустите DSH и попробуйте снова',
+      launchErr: 'Не удалось запустить локальный хост: %e',
+      cmdAutoRunWarn: 'В Windows cmd настроен AutoRun: любой вывод в stdout обрывает канал native messaging браузера.',
       protectedSites: 'Защищённых сайтов в Chrome: %n. Прежде чем их трогать, DSH спросит вас; добавить или убрать их можно через значок DSH Bridge на панели инструментов Chrome.',
     }
 
@@ -439,6 +445,8 @@ window.__ModuleLoader__.load({
 
       const notes = [
         error && !state ? { tone: 'err', text: t('unreachable') } : null,
+        p === 'off' && state && state.launchError ? { tone: 'err', text: fmt(t('launchErr'), { e: state.launchError }) } : null,
+        p === 'off' && state && !state.launchError && state.autoRun ? { tone: 'warn', text: t('cmdAutoRunWarn') } : null,
         state && state.outdated ? { tone: 'warn', text: t('outdated') } : null,
         note,
       ].filter(Boolean)

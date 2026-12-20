@@ -1,7 +1,12 @@
 import { ACTIVITY_MAX, QUIET_CDP, QUIET_OPS, S } from './state.js'
 
+function localTime(d = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
 function log(...args) {
-  const line = new Date().toISOString().slice(11, 19) + ' ' + args.map(a =>
+  const line = localTime() + ' ' + args.map(a =>
     typeof a === 'string' ? a : (() => { try { return JSON.stringify(a) } catch { return String(a) } })()
   ).join(' ')
   S.LOG.push(line)

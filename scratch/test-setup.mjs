@@ -39,6 +39,24 @@ try {
 
   check('扩展已复制', fs.existsSync(path.join(p.extDir, 'manifest.json')))
   check('宿主已复制', fs.existsSync(path.join(p.hostDir, 'host.js')))
+  check('宿主 package.json 声明 ESM（防上级目录 commonjs 报错）', JSON.parse(fs.readFileSync(path.join(p.hostDir, 'package.json'), 'utf8')).type === 'module')
+  fs.writeFileSync(path.join(home, 'package.json'), '{"type":"commonjs"}\n')
+  const cjsEnv = { ...process.env, DSH_BRIDGE_DIR: path.join(home, 'run-cjs-check') }
+  for (const k of ['DSH_BRIDGE_SOCK', 'DSH_BRIDGE_TOKEN', 'DSH_BRIDGE_LOG']) delete cjsEnv[k]
+  const cjsRun = (() => {
+    try {
+      execFileSync(process.execPath, [path.join(p.hostDir, 'host.js')], {
+        env: cjsEnv,
+        input: '',
+        timeout: 10000,
+      })
+      return true
+    } catch (e) { return String(e.stderr || e.message) } finally {
+      fs.rmSync(path.join(home, 'package.json'), { force: true })
+      fs.rmSync(path.join(home, 'run-cjs-check'), { recursive: true, force: true })
+    }
+  })()
+  check('上级目录有 commonjs package.json 时 host.js 仍正常按 ESM 启动', cjsRun === true, String(cjsRun))
   // Windows 上 Chrome 拉起的是装的时候现写的 run.bat，没有可执行位这回事
   if (process.platform !== 'win32') check('run.sh 可执行', (fs.statSync(p.launcher).mode & 0o111) !== 0)
   check('扩展 ID 推导一致', extensionId(path.join(p.extDir, 'manifest.json')) === FIXED_EXT_ID)

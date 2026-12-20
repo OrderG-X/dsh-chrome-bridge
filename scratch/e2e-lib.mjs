@@ -134,7 +134,7 @@ export function cb(cbFile, ...args) {
 
 /** 宿主和插件的日志目录（和宿主同一个约定） */
 export function bridgeDir() {
-  return process.env.DSH_BRIDGE_DIR || (WIN ? path.join(os.tmpdir(), 'dsh-bridge') : `/tmp/dsh-bridge-${process.getuid()}`)
+  return process.env.DSH_BRIDGE_DIR || (WIN ? path.join(os.homedir(), '.dsh', 'chrome-bridge', 'run') : `/tmp/dsh-bridge-${process.getuid()}`)
 }
 
 export function tail(file, n = 30) {

@@ -1,20 +1,25 @@
 import { t } from '../core/locale.js'
-import { call } from '../core/transport.js'
+import { call, callInfo, lastConnectedEndpoint } from '../core/transport.js'
 import { formatTabId, isMultiHost, resolveHost, scanHosts } from '../core/hosts.js'
 import { defineTool, present, textOutput } from '../core/tooldef.js'
 import { hasCap } from '../core/ext.js'
 import { finishAction, navWaitParam, observeParam, validateNavWait, originOf } from '../core/receipt.js'
-import { bindCallHost, forgetTab, getSessionHost, getSessionTab, rememberHost, rememberTab } from '../core/session.js'
+import { bindCallHost, epochUnchanged, forgetTab, getSessionHost, getSessionTab, rememberTab, startEpochGuard, syncDiscoveryHost } from '../core/session.js'
 
 function pickTargetHost(profile) {
-  const target = profile
-    ? resolveHost({ profile })
-    : resolveHost({ sessionHost: getSessionHost() })
-  if (target.id) {
-    bindCallHost(target.id)
-    if (profile) rememberHost(target.id)
+  if (profile !== undefined && profile !== null && String(profile).trim() !== '') {
+    const target = resolveHost({ profile })
+    if (target.id) {
+      bindCallHost(target.id, true)
+      syncDiscoveryHost(target.id)
+    }
+    return { explicit: true, id: target.id || null }
   }
-  return target
+  return { explicit: false, id: null }
+}
+
+function resolvedCallHostId(target) {
+  return (target && target.id) || callInfo.getStore()?.host || lastConnectedEndpoint()?.id || getSessionHost() || null
 }
 
 function formatTabCol(tabId, hostId, multi) {
@@ -64,10 +69,13 @@ export function buildTabs({ resolveTab, userTab }) {
         case 'list': {
           const target = pickTargetHost(args.profile)
           const multi = isMultiHost()
-          const tabs = await call('tabs', {}, 60000, false, target.id ? { host: target.id } : {})
+          const ep0 = startEpochGuard()
+          const tabs = await call('tabs', {}, 60000, false, target.explicit && target.id ? { host: target.id } : {})
+          const hostId = resolvedCallHostId(target)
+          if (!target.explicit && hostId && epochUnchanged(ep0)) syncDiscoveryHost(hostId)
           const mine = userTab(tabs)
           const lines = tabs.map((tb) =>
-            `${tb === mine ? '*' : ' '} ${formatTabCol(tb.id, target.id, multi)} ${(tb.title || '').slice(0, 50)} — ${tb.url.slice(0, 80)}${tb.agentWindow ? t('res.tabs.agentWindow') : ''}`)
+            `${tb === mine ? '*' : ' '} ${formatTabCol(tb.id, hostId, multi)} ${(tb.title || '').slice(0, 50)} — ${tb.url.slice(0, 80)}${tb.agentWindow ? t('res.tabs.agentWindow') : ''}`)
           const text = lines.join('\n') || t('res.tabs.empty')
           return { text: lines.length ? `${text}\n${t('res.tabs.footnote')}` : text }
         }
@@ -75,24 +83,31 @@ export function buildTabs({ resolveTab, userTab }) {
           const target = pickTargetHost(args.profile)
           const multi = isMultiHost()
           const q = String(args.query || '').toLowerCase()
-          const tabs = (await call('tabs', {}, 60000, false, target.id ? { host: target.id } : {})).filter((tb) =>
+          const ep0 = startEpochGuard()
+          const tabs = (await call('tabs', {}, 60000, false, target.explicit && target.id ? { host: target.id } : {})).filter((tb) =>
             (tb.title || '').toLowerCase().includes(q) || (tb.url || '').toLowerCase().includes(q))
+          const hostId = resolvedCallHostId(target)
+          if (!target.explicit && hostId && epochUnchanged(ep0)) syncDiscoveryHost(hostId)
           return {
             text:
-              tabs.map((tb) => `${formatTabCol(tb.id, target.id, multi)} ${tb.title} — ${tb.url}`).join('\n') ||
+              tabs.map((tb) => `${formatTabCol(tb.id, hostId, multi)} ${tb.title} — ${tb.url}`).join('\n') ||
               t('res.tabs.noMatch'),
           }
         }
         case 'open': {
           if (!args.url) throw new Error(t('err.openNeedsUrl'))
           const target = pickTargetHost(args.profile)
+          const ep0 = startEpochGuard()
           const wait = validateNavWait(args.wait)
           const modern = await hasCap('navLifecycle')
           const r = await call('open', { url: args.url, ...(modern ? { wait, receipt: true } : {}) },
-            modern ? 95_000 : 65_000, false, target.id ? { host: target.id } : {})
-          rememberTab(r.tabId, target.id)
+            modern ? 95_000 : 65_000, false, target.explicit && target.id ? { host: target.id } : {})
+          const hostId = resolvedCallHostId(target)
+          if (epochUnchanged(ep0)) {
+            rememberTab(r.tabId, hostId, hostId ? null : (lastConnectedEndpoint()?.token || null))
+          }
           const where = r.window === 'agent' ? t('res.tabs.agentHint') : t('res.tabs.background')
-          const displayId = formatTabId(r.tabId, target.id, isMultiHost())
+          const displayId = formatTabId(r.tabId, hostId, isMultiHost())
           const url = r.receipt?.url || r.url || args.url
           const privateDestination = r.receipt?.protectedSite || r.protectedSite ||
             (r.receipt?.originChanged ?? originOf(url) !== originOf(args.url))
@@ -109,32 +124,34 @@ export function buildTabs({ resolveTab, userTab }) {
           if (args.profile && !args.tab) {
             const target = resolveHost({ profile: args.profile })
             const cur = getSessionTab()
-            if (cur && cur.host && target.id && cur.host !== target.id) {
-              throw new Error(t('err.tabWrongProfile', { current: cur.host, target: target.id }))
+            if (cur && target.id && (cur.legacyOnly || !cur.host || cur.host !== target.id)) {
+              throw new Error(t('err.tabWrongProfile', { current: cur.host || 'legacy', target: target.id }))
             }
             pickTargetHost(args.profile)
           }
           const tabId = await resolveTab(tabSpec)
-          const hostId = getSessionHost()
           await call('close', { tabId })
+          const hostId = resolvedCallHostId(null)
           forgetTab(tabId, hostId)
           return { text: t('res.tabs.closed', { id: formatTabId(tabId, hostId, isMultiHost()) }) }
         }
         case 'activate': {
+          const ep0 = startEpochGuard()
           const tabSpec = args.profile && args.tab && !String(args.tab).includes(':')
             ? `${args.profile}:${args.tab}`
             : args.tab
           if (args.profile && !args.tab) {
             const target = resolveHost({ profile: args.profile })
             const cur = getSessionTab()
-            if (cur && cur.host && target.id && cur.host !== target.id) {
-              throw new Error(t('err.tabWrongProfile', { current: cur.host, target: target.id }))
+            if (cur && target.id && (cur.legacyOnly || !cur.host || cur.host !== target.id)) {
+              throw new Error(t('err.tabWrongProfile', { current: cur.host || 'legacy', target: target.id }))
             }
             pickTargetHost(args.profile)
           }
           const tabId = await resolveTab(tabSpec)
-          const hostId = getSessionHost()
           await call('activate', { tabId })
+          const hostId = resolvedCallHostId(null)
+          if (epochUnchanged(ep0)) rememberTab(tabId, hostId)
           return { text: t('res.tabs.activated', { id: formatTabId(tabId, hostId, isMultiHost()) }) }
         }
         default:

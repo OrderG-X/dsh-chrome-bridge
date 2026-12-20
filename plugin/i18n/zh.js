@@ -357,6 +357,7 @@ export default {
   'setup.nmKindFile': '文件',
   'setup.regTail': '重启一次 DSH 会再试一遍；还不行就在 GitHub 提 issue。',
   'setup.launchFailed': 'Chrome 拉起宿主失败：%err\n重启 DSH 之后，完全退出 Chrome 再打开一次。',
+  'setup.cmdAutoRun': '注意：检测到 Windows cmd 注册表配置了 AutoRun。浏览器拉起 .bat 宿主时不带 /d，若 AutoRun 往 stdout 输出任何字符都会导致宿主秒断。',
   'setup.storeHead': '扩展已经从 Chrome 应用商店装好了（DSH Bridge %version），但宿主没连上：',
   'setup.storeStep1': '1. 确认 Chrome 开着',
   'setup.storeStep2': '2. chrome://extensions 里 DSH Bridge 是启用状态',
