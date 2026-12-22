@@ -30,7 +30,7 @@ export function apply(ctx) {
         const { text } = await read.execute({ what: 'text', selector: '#proof' }, exec)
         result = { phase, proof: text.match(/BRIDGE-[a-f0-9]{32}/)?.[0] }
       } catch (error) {
-        result = { phase, error: error.name }
+        result = { phase, error: `${error.name}: ${String(error.message).slice(0, 500)}` }
       }
       fs.writeFileSync(path.join(dir, 'proof.tmp'), JSON.stringify(result))
       fs.renameSync(path.join(dir, 'proof.tmp'), path.join(dir, 'proof.json'))
