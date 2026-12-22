@@ -21,6 +21,31 @@ function rememberSeenHostId(id) {
   }
 }
 
+/**
+ * 宿主刚被 Chrome 拉起来时先用临时编号 pid-<进程号>，扩展报上正式编号才换掉；慢机器上要一两秒，
+ * 正好是用户「刚打开 Chrome 就重试」的时候。这中间开始的调用、记住的标签页，拿的都是临时编号。
+ * 每个宿主进程的 token 全程不变、互不相同，靠它认出是同一个（进程号会被别的进程再用，不能靠它）。
+ */
+const tempIdByToken = new Map()
+const renamedIds = new Map()
+
+function trackHostId(id, token) {
+  if (/^pid-\d+$/.test(id)) {
+    tempIdByToken.set(token, id)
+    renamedIds.delete(id)
+    if (tempIdByToken.size > 512) tempIdByToken.delete(tempIdByToken.keys().next().value)
+  } else if (tempIdByToken.has(token)) {
+    renamedIds.set(tempIdByToken.get(token), id)
+    tempIdByToken.delete(token)
+    if (renamedIds.size > 512) renamedIds.delete(renamedIds.keys().next().value)
+  }
+}
+
+/** 临时编号换成正式编号了就翻译过来，别的原样返回 */
+export function currentHostId(id) {
+  return id ? renamedIds.get(String(id)) || String(id) : null
+}
+
 export function bridgeDir() {
   return process.env.DSH_BRIDGE_DIR || (WIN ? defaultWinBridgeDirs()[0] : `/tmp/dsh-bridge-${UID ?? 'user'}`)
 }
@@ -115,6 +140,7 @@ export function scanHosts({ dir } = {}) {
       registryFile: item.registryFile,
     }
     if (normalized.id) rememberSeenHostId(normalized.id)
+    trackHostId(normalized.id, normalized.token)
 
     let dupIdx = -1
     let dupReason = null
@@ -193,7 +219,8 @@ export function matchHost(hosts, query) {
   const q = String(query || '').trim().toLowerCase()
   if (!q) return null
   if (seenHostIds.has(q) || /^[0-9a-f]{8}$/.test(q)) {
-    return hosts.find((h) => String(h.id || '').toLowerCase() === q) || null
+    const id = currentHostId(q).toLowerCase()
+    return hosts.find((h) => String(h.id || '').toLowerCase() === id) || null
   }
   const fields = (h) => [
     String(h.id || '').toLowerCase(),
@@ -327,7 +354,7 @@ export function resolveHost({ profile, host, exactHost, legacyOnly, legacyToken,
   const hostDirOf = (h) => (h.registryFile ? path.dirname(path.dirname(h.registryFile)) : d)
   const toHostEndpoint = (h) => ({ ...h, dir: hostDirOf(h), legacy: false })
   if (hasExact) {
-    const exactId = String(exactHost).trim()
+    const exactId = currentHostId(String(exactHost).trim())
     const found = hosts.find((h) => h.id === exactId)
     if (found) return toHostEndpoint(found)
     throw new Error(t('err.hostNotFound', { profile: exactId }))
@@ -350,7 +377,7 @@ export function resolveHost({ profile, host, exactHost, legacyOnly, legacyToken,
   }
 
   if (sessionHost) {
-    const found = hosts.find((h) => h.id === sessionHost)
+    const found = hosts.find((h) => h.id === currentHostId(sessionHost))
     if (found) {
       const rest = hosts.filter((h) => h !== found).map(toHostEndpoint)
       return attachFallbacks([toHostEndpoint(found), ...rest, legacyEndpoint(dir)])

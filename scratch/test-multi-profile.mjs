@@ -1464,6 +1464,70 @@ try {
       for (const d of dirs18) fs.rmSync(d, { recursive: true, force: true })
     }
   })
+  await check('第19项：Chrome 刚打开就用，宿主从临时编号 pid-N 换成正式编号，调用和会话标签页都不丢；换了宿主不认亲', async () => {
+    const dirs = []
+    const closers = []
+    const savedDir = process.env.DSH_BRIDGE_DIR
+    const tabsTool = buildTabs({ resolveTab, userTab: (tabs) => tabs.find((tb) => tb.active) })
+    const tempId = `pid-${process.pid}`
+    const setup = async (name, realId, token, { renameOn } = {}) => {
+      const d = makeDir()
+      dirs.push(d)
+      const socket = WIN ? `\\\\.\\pipe\\dsh-mp-t19-${name}-${process.pid}-${Date.now()}` : path.join(d, 'h.sock')
+      const entry = (id) => {
+        const now = Date.now()
+        writeHostEntry(d, 'h.json', {
+          id, pid: process.pid, socket, token, extId: '', extVersion: '', browser: 'Chrome', label: '',
+          startedAt: now - 1000, lastSeenAt: now, focusedAt: 0, extConnected: true,
+        })
+      }
+      const tabs = [{ id: 100, active: true, focused: true, title: 'User', url: 'https://user.test' }]
+      entry(tempId)
+      const mock = await startMockHost({
+        socket, token, name, tabs,
+        onRequest: (req) => { if (req.op === renameOn) entry(realId); return undefined },
+      })
+      closers.push(mock.close)
+      process.env.DSH_BRIDGE_DIR = d
+      return { tabs, mock, rename: () => entry(realId) }
+    }
+    const run = (session, args) => tabsTool.execute({ observe: 'none', ...args }, { sessionId: session })
+    try {
+      // (1) 一次 open 里先问版本、再开页：中间换了编号（CI 上 Mac 实测撞到的就是这个）
+      const a = await setup('t19a', 'aa19aa19', '1a'.repeat(24), { renameOn: 'version' })
+      await run('t19-a', { action: 'open', url: 'https://t19-a.test' })
+      assert.ok(a.mock.seen.some((r) => r.op === 'version') && a.tabs.some((tb) => tb.id === 101), '换编号后 open 要照样开出来')
+      await run('t19-a', { action: 'close' })
+      assert.ok(!a.tabs.some((tb) => tb.id === 101), '省略 tab 关的是自己刚开的页')
+
+      // (2) 开页时还是临时编号，之后才换：会话记着的标签页还认得，列一次标签页也不丢
+      const b = await setup('t19b', 'bb19bb19', '1b'.repeat(24))
+      await run('t19-b', { action: 'open', url: 'https://t19-b.test' })
+      b.rename()
+      await new Promise((r) => setTimeout(r, 1100))   // 等端点缓存过期
+      const bound = callInfo.run({ kind: 'dsh', pid: process.pid, session: 't19-b' }, () => { scanHosts(); return getSessionTab() })
+      assert.equal(bound.host, 'bb19bb19', '会话绑定翻译成正式编号')
+      await run('t19-b', { action: 'list' })
+      await run('t19-b', { action: 'close', profile: 'bb19bb19' })
+      assert.ok(!b.tabs.some((tb) => tb.id === 101) && b.tabs.some((tb) => tb.id === 100))
+      assert.equal(resolveHost({ host: tempId }).id, 'bb19bb19', '模型带着旧的 pid-N:标签页 回来也认得')
+
+      // (3) 原来那个宿主没了，换上来的是另一个（token 不同）：临时编号不能认到它头上
+      const c = await setup('t19c', 'cc19cc19', '1c'.repeat(24))
+      await run('t19-c', { action: 'open', url: 'https://t19-c.test' })
+      const other = await setup('t19d', 'dd19dd19', '1d'.repeat(24))
+      other.tabs.push({ id: 101, active: false, title: 'Other', url: 'https://other.test' })
+      other.rename()   // 插件从没见过它的临时编号，一露面就是正式编号
+      await new Promise((r) => setTimeout(r, 1100))
+      await assert.rejects(run('t19-c', { action: 'close' }), /找不到/)
+      assert.ok(other.tabs.some((tb) => tb.id === 101) && c.tabs.some((tb) => tb.id === 101), '另一个浏览器的同号标签页不能被误关')
+    } finally {
+      if (savedDir === undefined) delete process.env.DSH_BRIDGE_DIR
+      else process.env.DSH_BRIDGE_DIR = savedDir
+      for (const close of closers) await close()
+      for (const d of dirs) fs.rmSync(d, { recursive: true, force: true })
+    }
+  })
 } finally {
   restoreEnv()
   if (hostA) await hostA.close()

@@ -1,6 +1,6 @@
 import path from 'node:path'
 import { call, callInfo, lastConnectedEndpoint, resolveEndpoint, setClosedTabHandler, setConnectedHostHandler, setSessionHostGetter } from './transport.js'
-import { parseTabRef } from './hosts.js'
+import { currentHostId, parseTabRef } from './hosts.js'
 import { t } from './locale.js'
 
 /**
@@ -30,6 +30,8 @@ export const currentTab = new Map()
 export const currentHost = new Map()
 export const sessionEpoch = new Map()
 export const sessionKey = () => (callInfo.getStore() || {}).session || 'default'
+/** 是不是同一个宿主：临时编号和它后来的正式编号算同一个 */
+const sameHost = (a, b) => currentHostId(a) === currentHostId(b)
 
 export function currentEpoch(key = sessionKey()) {
   return sessionEpoch.get(key) || 0
@@ -75,13 +77,13 @@ export function rememberHost(hostId) {
 export function getSessionHost() {
   pruneEntries(currentHost, SESSION_TTL)
   const entry = currentHost.get(sessionKey())
-  return entry ? entry.value : null
+  return entry ? currentHostId(entry.value) : null
 }
 
 export function getSessionTab() {
   pruneEntries(currentTab, SESSION_TTL)
   const entry = currentTab.get(sessionKey())
-  return entry ? { id: entry.value, host: entry.host || null, legacyOnly: Boolean(entry.legacyOnly), legacyToken: entry.legacyToken || null } : null
+  return entry ? { id: entry.value, host: currentHostId(entry.host), legacyOnly: Boolean(entry.legacyOnly), legacyToken: entry.legacyToken || null } : null
 }
 
 export function bindCallHost(hostId, exact = false) {
@@ -96,7 +98,7 @@ export function syncDiscoveryHost(hostId) {
   if (!hostId) return
   const key = sessionKey()
   const tabEntry = currentTab.get(key)
-  if (tabEntry && tabEntry.host !== String(hostId)) {
+  if (tabEntry && !sameHost(tabEntry.host, hostId)) {
     currentTab.delete(key)
   }
   bumpEpoch()
@@ -119,10 +121,10 @@ setConnectedHostHandler((ep, initialEp, curStore, op, wasExplicit) => {
   if (ep !== initialEp) {
     const key = sessionKey()
     const cur = getSessionHost()
-    if (!cur || !initialEp?.id || cur === initialEp.id) {
+    if (!cur || !initialEp?.id || sameHost(cur, initialEp.id)) {
       if (curStore && curStore.epochGuard !== undefined && !epochUnchanged(curStore.epochGuard)) return
       const tabEntry = currentTab.get(key)
-      if (tabEntry && tabEntry.host !== liveId) {
+      if (tabEntry && !sameHost(tabEntry.host, liveId)) {
         currentTab.delete(key)
       }
       rememberHost(liveId)
@@ -146,7 +148,7 @@ export function rememberTab(id, hostId = null, legacyToken = null) {
 export function forgetTab(id, hostId = null, exactHost = false) {
   const targetHost = hostId || (!exactHost && callInfo.getStore()?.host) || null
   for (const [key, entry] of currentTab) {
-    if (entry.value === Number(id) && (exactHost ? entry.host === targetHost : !targetHost || !entry.host || entry.host === targetHost)) {
+    if (entry.value === Number(id) && (exactHost ? sameHost(entry.host, targetHost) : !targetHost || !entry.host || sameHost(entry.host, targetHost))) {
       currentTab.delete(key)
     }
   }
@@ -219,7 +221,7 @@ export async function resolveTab(tab, userTab) {
   if (entry) {
     const id = entry.value
     const legacyOnly = Boolean(entry.legacyOnly)
-    const hostId = legacyOnly ? null : (entry.host || getSessionHost() || null)
+    const hostId = legacyOnly ? null : (currentHostId(entry.host) || getSessionHost() || null)
     if (hostId) bindCallHost(hostId, true)
     if (legacyOnly) {
       const store = callInfo.getStore()

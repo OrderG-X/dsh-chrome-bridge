@@ -6,9 +6,10 @@
 
 - 浏览器没打开时，报错直接写「Chrome 没有打开」，不再列一串安装排查步骤（[#12](https://github.com/OrderG-X/dsh-chrome-bridge/issues/12)）。扩展装在 Edge 等浏览器里时会点名对应的浏览器；查不准时保留原来的排查步骤。
 - 报错和 `browser_tabs` 的工具说明要求模型先把原因和要做的事告诉用户，等用户做完再重试（中 / 英 / 俄）。
+- 修复刚打开 Chrome 就调用工具时，可能报「找不到匹配的浏览器 Profile「pid-…」」的问题。之前会话还可能一直记着这个临时编号，之后省略 `tab` 的操作都会失败。
 - 不会替用户启动浏览器。Chrome 扩展没有改动，不用更新扩展。
 
-When the browser is closed, the error now says so directly instead of listing setup steps ([#12](https://github.com/OrderG-X/dsh-chrome-bridge/issues/12)), and names Edge or another browser if that is where the extension is installed. When it cannot tell, the previous checklist is kept. Errors and the `browser_tabs` description now ask the model to tell the user what to do before retrying (zh / en / ru). The plugin does not start the browser for you. The Chrome extension is unchanged and needs no update.
+When the browser is closed, the error now says so directly instead of listing setup steps ([#12](https://github.com/OrderG-X/dsh-chrome-bridge/issues/12)), and names Edge or another browser if that is where the extension is installed. When it cannot tell, the previous checklist is kept. Errors and the `browser_tabs` description now ask the model to tell the user what to do before retrying (zh / en / ru). Also fixes a race right after Chrome starts, where a tool call could fail with "no matching browser profile pid-…" and the session could keep that temporary ID. The plugin does not start the browser for you. The Chrome extension is unchanged and needs no update.
 
 ## [v2.2.2](https://github.com/OrderG-X/dsh-chrome-bridge/releases/tag/v2.2.2) — 修复 Windows `%TEMP%` 权限异常导致原生宿主秒断（2026-12-20）
 
