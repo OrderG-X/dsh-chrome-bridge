@@ -161,7 +161,7 @@ try {
     let doneCalled = false
     await restartStaleHosts('H', 'K', {
       log: (m) => logs.push(m),
-      probe: async (h) => { const a = typeof answers === 'function' ? answers(h, asked.length) : answers[Math.min(asked.length, answers.length - 1)]; asked.push(a); return a },
+      probe: async (h) => { const a = typeof answers === 'function' ? answers(h, asked.length, n) : answers[Math.min(asked.length, answers.length - 1)]; asked.push(a); return a },
       list: async () => { const l = lists[Math.min(n++, lists.length - 1)]; if (l instanceof Error) throw l; return l },
       kill: async (h) => { killed.push(h.cmd ? `${h.pid}+cmd${h.cmd}` : h.pid); return true },
       done: () => { doneCalled = true },
@@ -187,10 +187,10 @@ try {
   {
     // 闲够了 → 末次复查碰上忙 → 又闲：得重新闲够一阵，不能马上结束
     const t0 = Date.now()
-    let phase = 0
-    const answers = () => {
-      if (phase === 1) { phase = 2; return 'busy' }
-      if (phase === 0 && Date.now() - t0 >= 1500) phase = 1
+    // 第二次列进程就是末次复查，紧接着的那一问答忙。别按时间猜是哪一问：和被测代码的计时起点差几毫秒，慢机器上会错拍
+    let hit = false
+    const answers = (h, i, listed) => {
+      if (listed === 2 && !hit) { hit = true; return 'busy' }
       return 'idle'
     }
     r = await run({ answers, lists: [[old]], idleMs: 1500, waitMs: 9000 })
