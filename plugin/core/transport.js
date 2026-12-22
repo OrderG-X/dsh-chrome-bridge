@@ -140,8 +140,11 @@ function firstAid() {
   }
 }
 
-/** 报错时带上「还差哪一步」——宿主和 native 注册已由 setup.js 自动装好。 */
-const HINT = () => installHint() + firstAid()
+/**
+ * 报错时带上「还差哪一步」——宿主和 native 注册已由 setup.js 自动装好。
+ * forModel：模型调工具时再补一句「先把原因告诉用户」；设置页也走 call()，那里直接给人看，不带这句。
+ */
+const HINT = (forModel) => installHint() + firstAid() + (forModel ? `\n${t('hint.tellUser')}` : '')
 
 /**
  * 一次请求一个连接，协议是换行分隔的 JSON（和 cb CLI 完全一致）。
@@ -149,8 +152,8 @@ const HINT = () => installHint() + firstAid()
  * opts：可选扩展项，支持 opts.host / opts.profile 指定目标宿主。
  */
 export function call(op, args = {}, timeoutMs = 65000, quiet = false, opts = {}) {
-  const hint = () => (quiet ? '' : HINT())
   const store = callInfo.getStore()
+  const hint = () => (quiet ? '' : HINT(Boolean(store)))
   if (store?.batch?.tabId === args.tabId && Number.isInteger(store?.batch?.controlEpoch)) {
     args = { ...args, controlEpoch: store.batch.controlEpoch }
     if (op === 'eval') args.requireControl = true
@@ -262,7 +265,7 @@ export function call(op, args = {}, timeoutMs = 65000, quiet = false, opts = {})
       const hostTimeout = /扩展 (\d+ms) 没回|CDP .+? (\d+) 秒没回应/i.exec(message)
       const error = hostTimeout
         ? t('err.timeout', { ms: hostTimeout[1] || `${Number(hostTimeout[2]) * 1000}ms` })
-        : message + (disconnected.test(message) ? hint() : '')
+        : [message, disconnected.test(message) ? hint() : ''].filter(Boolean).join('\n')
       const failure = new Error(error)
       if (hostTimeout) failure.code = 'EXTENSION_TIMEOUT'
       finish(fail, failure)
@@ -272,7 +275,7 @@ export function call(op, args = {}, timeoutMs = 65000, quiet = false, opts = {})
         if (cachedEndpoint?.endpoint === endpoint) cachedEndpoint = undefined
         return finish(resolve, attempt(ep.fallback, true))
       }
-      const message = e.code === 'ECONNREFUSED' ? t('err.staleSocket')
+      const message = e.code === 'ECONNREFUSED' ? [t('err.staleSocket'), hint()].filter(Boolean).join('\n')
         : ['ECONNRESET', 'EPIPE'].includes(e.code) ? t('err.closed')
           : t('err.connect', { message: e.message, hint: hint() })
       finish(fail, new Error(message))

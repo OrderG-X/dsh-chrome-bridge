@@ -172,15 +172,21 @@ function allPresent(src, dest) {
  */
 export function storeExtension(home = os.homedir()) {
   for (const chromeDir of browserDirs(home)) {
-    let profiles = []
-    try { profiles = fs.readdirSync(chromeDir).filter((n) => n === 'Default' || /^Profile \d+$/.test(n)) } catch {}
-    for (const profile of profiles) {
-      for (const id of STORE_EXT_IDS) {
-        try {
-          const vers = fs.readdirSync(path.join(chromeDir, profile, 'Extensions', id)).filter((v) => !v.startsWith('.'))
-          if (vers.length) return { id, profile, version: vers.sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).pop().replace(/_\d+$/, '') }
-        } catch {}
-      }
+    const found = storeExtensionIn(chromeDir)
+    if (found) return found
+  }
+  return null
+}
+
+function storeExtensionIn(chromeDir) {
+  let profiles = []
+  try { profiles = fs.readdirSync(chromeDir).filter((n) => n === 'Default' || /^Profile \d+$/.test(n)) } catch {}
+  for (const profile of profiles) {
+    for (const id of STORE_EXT_IDS) {
+      try {
+        const vers = fs.readdirSync(path.join(chromeDir, profile, 'Extensions', id)).filter((v) => !v.startsWith('.'))
+        if (vers.length) return { id, profile, version: vers.sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).pop().replace(/_\d+$/, '') }
+      } catch {}
     }
   }
   return null
@@ -788,8 +794,9 @@ export function uninstall(home = os.homedir()) {
  * 所以只剩 Chrome 那一下 —— 那一下谁都替不了（Chrome 137+ 移除了 --load-extension），
  * 那就把它铺到用户手边：路径给全、⌘⇧G 粘贴的走法写清楚。
  * 已经从商店装了扩展的，就别再让人去「加载已解压」，改成查启用 / 重启 Chrome。
+ * 查得出浏览器根本没开，就直说「没有打开」，不列一串排查步骤（issue #12）。
  */
-export function installHint(home = os.homedir()) {
+export function installHint(home = os.homedir(), { running } = {}) {
   const s = installState(home)
   if (!s.vendor) return tt('setup.noVendor')
   if (!PLATFORMS.includes(process.platform)) {
@@ -811,6 +818,8 @@ export function installHint(home = os.homedir()) {
   let launchErr = ''
   try { launchErr = fs.readFileSync(path.join(s.hostDir, 'launch-error.txt'), 'utf8').trim() } catch {}
   if (launchErr) return tt('setup.launchFailed', { err: launchErr })
+  const closed = closedBrowser(home, running)
+  if (closed && s.store) return tt('setup.closed', { browser: closed })
   const autoRun = process.platform === 'win32' && cmdAutoRun()
   const autoRunTail = autoRun ? `\n${tt('setup.cmdAutoRun')}` : ''
   if (s.store) {
@@ -823,7 +832,7 @@ export function installHint(home = os.homedir()) {
     ].join('\n') + autoRunTail
   }
   return [
-    tt('setup.manualHead'),
+    ...(closed ? [tt('setup.closed', { browser: closed }), tt('setup.closedManual')] : [tt('setup.manualHead')]),
     tt('setup.manualStore'),
     tt('setup.storeUrl', { url: STORE_URL }),
     tt('setup.manualUnpacked'),
@@ -842,16 +851,51 @@ function pasteTip() {
   return tt('setup.pasteDarwin')
 }
 
-/** Chrome 在不在跑（决定要不要顺手把设置页打开）。 */
-function chromeRunning() {
+/** 用户数据目录名 → 浏览器名字、各系统上主进程的名字（Linux 的进程名最多 15 个字符） */
+const BROWSERS = [
+  { dir: /edge/i, name: 'Edge', win32: ['msedge.exe'], darwin: ['Microsoft Edge'], linux: ['msedge'] },
+  { dir: /brave/i, name: 'Brave', win32: ['brave.exe'], darwin: ['Brave Browser'], linux: ['brave'] },
+  { dir: /^arc$/i, name: 'Arc', win32: ['arc.exe'], darwin: ['Arc'], linux: ['arc'] },
+  { dir: /vivaldi/i, name: 'Vivaldi', win32: ['vivaldi.exe'], darwin: ['Vivaldi'], linux: ['vivaldi-bin'] },
+  { dir: /chromium/i, name: 'Chromium', win32: ['chrome.exe'], darwin: ['Chromium'], linux: ['chromium', 'chromium-browse', 'chrome'] },
+  { dir: /chrome/i, name: 'Chrome', win32: ['chrome.exe'], linux: ['chrome'],
+    darwin: ['Google Chrome', 'Google Chrome Beta', 'Google Chrome Dev', 'Google Chrome Canary'] },
+]
+
+/** 正在跑的进程名（只取文件名，Windows 上转小写）；查不出来回 null，别当成「一个都没在跑」 */
+function processNames() {
   try {
-    if (process.platform === 'win32') {
-      const out = execFileSync('tasklist', ['/FI', 'IMAGENAME eq chrome.exe', '/NH'], { encoding: 'utf8', windowsHide: true })
-      return /chrome\.exe/i.test(out)
-    }
-    execFileSync('/usr/bin/pgrep', ['-x', process.platform === 'linux' ? 'chrome' : 'Google Chrome'], { stdio: 'ignore' })
-    return true
-  } catch { return false }
+    const win = process.platform === 'win32'
+    const out = win
+      ? execFileSync('tasklist', ['/FO', 'CSV', '/NH'], { encoding: 'utf8', windowsHide: true, timeout: 3000 })
+      : execFileSync('/bin/ps', ['-Axo', 'comm='], { encoding: 'utf8', timeout: 3000 })
+    const names = String(out).split(/\r?\n/)
+      .map((line) => (win ? (/^"([^"]+)"/.exec(line)?.[1] || '').toLowerCase() : path.basename(line.trim())))
+      .filter(Boolean)
+    return names.length ? new Set(names) : null
+  } catch { return null }
+}
+
+/** 正式版 Chrome 在不在跑（决定要不要顺手把设置页打开）。只开着 Beta / Canary 不算：open -a 会把正式版拉起来 */
+function chromeRunning() {
+  return Boolean(processNames()?.has(BROWSERS.at(-1)[process.platform]?.[0]))
+}
+
+/**
+ * 装着扩展的浏览器是不是没打开：确定没开回它的名字，开着或查不出来回 null。
+ * 商店版扩展装在哪几个浏览器里就只看那几个 —— Windows 的 Edge 开机就在后台留着进程，
+ * 不能因为它在，就当成 Chrome 也开着。查不到商店版（没装，或者是「加载已解压」）就看全部。
+ */
+export function closedBrowser(home = os.homedir(), running = processNames()) {
+  if (!running) return null
+  const dirs = browserDirs(home)
+  const withExt = dirs.filter(storeExtensionIn)
+  const kinds = (withExt.length ? withExt : dirs).map((dir) => {
+    const base = path.basename(dir) === 'User Data' ? path.basename(path.dirname(dir)) : path.basename(dir)
+    return BROWSERS.find((b) => b.dir.test(base))
+  })
+  if (kinds.some((b) => !b?.[process.platform] || b[process.platform].some((name) => running.has(name)))) return null
+  return kinds[0].name
 }
 
 /** Windows / Linux 上 Chrome 的可执行文件（打开网址用）；找不到回 null */

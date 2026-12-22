@@ -20,7 +20,7 @@ import os from 'node:os'
 import net from 'node:net'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
-import { ensureInstalled, extensionId, installHint, installState, listHostEntries, paths, STORE_EXT_IDS, STORE_URL, unixLauncher, uninstall, vendorDir, assistInstall, REG_KEYS } from '../plugin/setup.js'
+import { ensureInstalled, extensionId, installHint, installState, listHostEntries, paths, STORE_EXT_IDS, STORE_URL, unixLauncher, uninstall, vendorDir, assistInstall, closedBrowser, REG_KEYS } from '../plugin/setup.js'
 
 const FIXED_EXT_ID = 'mhlkjkblmdleplggfengldbdmkabloce'
 let failures = 0
@@ -72,6 +72,8 @@ try {
   const second = ensureInstalled({ home })
   check('幂等：第二次 changed=false', second.ok === true && second.changed === false)
 
+  const offHint = installHint(home, { running: new Set(['别的程序']) })
+  check('没装商店版、浏览器没开：先说没打开，安装步骤照样给', offHint.startsWith('Chrome 没有打开') && offHint.includes(p.extDir) && offHint.includes(STORE_URL), offHint)
   const hint = installHint(home)
   check('报错文案含 chrome://extensions', hint.includes('chrome://extensions'))
   check('报错文案含扩展目录', hint.includes(p.extDir))
@@ -92,9 +94,12 @@ try {
   } finally { Date.now = now }
 
   check('认出商店版', storeState.store?.id === STORE_ID && storeState.store.version === '1.10.0', JSON.stringify(storeState.store))
-  const storeHint = installHint(home)
+  const chromeOn = new Set(process.platform === 'win32' ? ['chrome.exe'] : ['Google Chrome', 'chrome'])
+  const storeHint = installHint(home, { running: chromeOn })
   check('商店版报错不再让人加载已解压', !storeHint.includes('加载已解压的扩展程序') && !storeHint.includes(p.extDir), storeHint)
   check('商店版报错给出启用/重启引导', storeHint.includes('启用') && storeHint.includes('商店'), storeHint)
+  const closedHint = installHint(home, { running: new Set(['别的程序']) })
+  check('商店版、Chrome 没开：只说要打开 Chrome，不列排查步骤', closedHint.startsWith('Chrome 没有打开') && !closedHint.includes('\n'), closedHint)
 } finally {
   fs.rmSync(home, { recursive: true, force: true })
 }
@@ -257,6 +262,101 @@ if (process.platform !== 'win32') {
     if (prevLocal === undefined) delete process.env.LOCALAPPDATA
     else process.env.LOCALAPPDATA = prevLocal
     fs.rmSync(fake, { recursive: true, force: true })
+  }
+}
+
+// ⑤b 浏览器开没开（issue #12）：扩展装在哪个浏览器里就看哪个；查不出来不下结论
+{
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')
+  const prevLocal = process.env.LOCALAPPDATA
+  const originalExec = childProcess.execFileSync
+  const fake = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bridge-closed-'))
+  const cases = {
+    darwin: { root: 'Library/Application Support', chrome: 'Google/Chrome', edge: 'Microsoft Edge', chromeProc: 'Google Chrome', edgeProc: 'Microsoft Edge' },
+    linux: { root: '.config', chrome: 'google-chrome', edge: 'microsoft-edge', chromeProc: 'chrome', edgeProc: 'msedge' },
+    win32: { root: 'AppData/Local', chrome: 'Google/Chrome/User Data', edge: 'Microsoft/Edge/User Data', chromeProc: 'chrome.exe', edgeProc: 'msedge.exe' },
+  }
+  try {
+    for (const [osName, c] of Object.entries(cases)) {
+      Object.defineProperty(process, 'platform', { value: osName })
+      const make = (name, dirs, ext) => {
+        const home = path.join(fake, osName, name)
+        process.env.LOCALAPPDATA = path.join(home, 'AppData/Local')
+        for (const d of dirs) fs.mkdirSync(path.join(home, c.root, d, 'Default'), { recursive: true })
+        for (const d of ext) fs.mkdirSync(path.join(home, c.root, d, 'Default/Extensions', STORE_EXT_IDS[0], '2.2.0_0'), { recursive: true })
+        return (...procs) => closedBrowser(home, new Set(['node', ...procs]))
+      }
+      const inChrome = make('chrome', [c.chrome, c.edge], [c.chrome])
+      check(`${osName}：扩展在 Chrome，Chrome 没开`, inChrome() === 'Chrome')
+      check(`${osName}：扩展在 Chrome，只有 Edge 的后台进程也算 Chrome 没开`, inChrome(c.edgeProc) === 'Chrome')
+      check(`${osName}：Chrome 开着就不说没打开`, inChrome(c.chromeProc) === null)
+      const inEdge = make('edge', [c.edge], [c.edge])
+      check(`${osName}：扩展在 Edge，Edge 开着不误报`, inEdge(c.edgeProc) === null)
+      check(`${osName}：扩展在 Edge，Edge 没开就点名 Edge`, inEdge(c.chromeProc) === 'Edge')
+      const none = make('none', [c.chrome, c.edge], [])
+      check(`${osName}：不知道扩展在哪，有一个浏览器开着就不下结论`, none(c.edgeProc) === null && none() === 'Chrome')
+
+      // 真走一遍「列进程 → 认名字」
+      const listing = (...rows) => {
+        childProcess.execFileSync = (cmd) => {
+          assert.equal(cmd, osName === 'win32' ? 'tasklist' : '/bin/ps')
+          if (!rows.length) throw new Error('查不出来')
+          return rows.map((r) => (osName === 'win32' ? `"${r}","4321","Console","1","12,345 K"\r\n` : `${osName === 'darwin' ? '/Applications/X.app/Contents/MacOS/' : ''}${r}\n`)).join('')
+        }
+        syncBuiltinESMExports()
+      }
+      make('chrome', [], [])   // 把 LOCALAPPDATA 换回这个假 HOME
+      const home = path.join(fake, osName, 'chrome')
+      listing('node', osName === 'win32' ? 'Chrome.exe' : c.chromeProc)
+      const on = closedBrowser(home)
+      listing('node', osName === 'win32' ? 'chrome_proxy.exe' : `${c.chromeProc} Helper`)
+      const off = closedBrowser(home)
+      listing()
+      const unknown = closedBrowser(home)
+      check(`${osName}：读进程列表，开着 / 没开 / 查不出来都对`, on === null && off === 'Chrome' && unknown === null, JSON.stringify({ on, off, unknown }))
+    }
+    Object.defineProperty(process, 'platform', { value: 'darwin' })
+    const opens = (proc) => {
+      let opened = 0
+      childProcess.execFileSync = (cmd) => {
+        if (cmd === '/bin/ps') return `/Applications/${proc}.app/Contents/MacOS/${proc}\n`
+        if (cmd === '/usr/bin/open') opened++
+      }
+      syncBuiltinESMExports()
+      assistInstall(path.join(fake, 'darwin', 'chrome'))
+      return opened
+    }
+    check('macOS：正式版 Chrome 开着才顺手开设置页，只开着 Canary 不会把正式版拉起来', opens('Google Chrome') === 1 && opens('Google Chrome Canary') === 0)
+  } finally {
+    Object.defineProperty(process, 'platform', platform)
+    childProcess.execFileSync = originalExec
+    syncBuiltinESMExports()
+    if (prevLocal === undefined) delete process.env.LOCALAPPDATA
+    else process.env.LOCALAPPDATA = prevLocal
+    fs.rmSync(fake, { recursive: true, force: true })
+  }
+}
+
+// ⑤c 模型调工具时报错带「先告诉用户」；设置页的报错直接给人看，后台静默请求什么都不带
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bridge-down-'))
+  const saved = Object.fromEntries(['DSH_BRIDGE_DIR', 'DSH_BRIDGE_SOCK', 'DSH_BRIDGE_TOKEN'].map((k) => [k, process.env[k]]))
+  try {
+    process.env.DSH_BRIDGE_DIR = dir
+    delete process.env.DSH_BRIDGE_SOCK
+    delete process.env.DSH_BRIDGE_TOKEN
+    const { call, callInfo } = await import('../plugin/core/transport.js')
+    const fail = (fn) => fn().then(() => '', (e) => e.message)
+    const tell = '明确告诉用户'
+    const model = await fail(() => callInfo.run({ tool: 'browser_tabs' }, () => call('tabs')))
+    const panel = await fail(() => call('panel', { action: 'pause' }))
+    const quiet = await fail(() => callInfo.run({ tool: 'browser_tabs' }, () => call('status', {}, 1000, true)))
+    check('模型调工具：桥没在跑的报错要求先告诉用户', model.includes('没在跑') && model.includes(tell), model)
+    check('设置页的报错不带给模型的话', panel.includes('没在跑') && !panel.includes(tell), panel)
+    check('后台静默请求不带提示', quiet.includes('没在跑') && !quiet.includes(tell), quiet)
+  } finally {
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v }
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 }
 

@@ -70,7 +70,7 @@ export default {
   'param.ref': 'Element ref: the [N] numbers listed by browser_read(what=snapshot). Most reliable — when you have a ref, do not guess a selector',
 
   // ── browser_tabs ───────────────────────────────────────────────────────
-  'tool.tabs.desc': 'List / find / open / close / switch Chrome tabs. Every other browser_* tool takes a tab argument, so call this first to get an id. It drives the user\'s real Chrome (logins intact) and never spins up a clean browser. Pages opened with open go by default into a separate "DSH work window" in the background without stealing focus, so the page the user is looking at is left alone. Use page changes in the action receipt. Use browser_batch for a known sequence.',
+  'tool.tabs.desc': 'List / find / open / close / switch Chrome tabs. Every other browser_* tool takes a tab argument, so call this first to get an id. It drives the user\'s real Chrome (logins intact) and never spins up a clean browser. Pages opened with open go by default into a separate "DSH work window" in the background without stealing focus, so the page the user is looking at is left alone. Use page changes in the action receipt. Use browser_batch for a known sequence. If an error says the browser is not open or not connected, first tell the user plainly to open Chrome (with the DSH Bridge extension enabled), and retry only after they have.',
   'tool.tabs.action': 'list all; find filters by title/URL; open opens a new tab (background work window by default); close closes it; activate brings it to the front (that pulls the window in front of the user — do not use it unless asked); profiles lists all connected Chrome profiles/browsers',
   'tool.tabs.query': 'Keyword for action=find (matches title or URL)',
   'tool.tabs.url': 'URL to open when action=open',
@@ -167,7 +167,7 @@ export default {
 
   // ── errors ─────────────────────────────────────────────────────────────
   'err.dirNotOwned': '%dir is not a directory that belongs only to the current user; refusing to use it',
-  'err.bridgeDown': 'The browser bridge is not running (cannot find %sock): Chrome is not open, or the extension is not loaded.\n%hint',
+  'err.bridgeDown': 'The browser bridge is not running (cannot find %sock): the extension has not connected.\n%hint',
   'err.badJson': 'The host returned bad JSON',
   'err.unknownHostError': 'Unknown error',
   'err.connect': 'Cannot reach the browser bridge: %message\n%hint',
@@ -224,6 +224,7 @@ export default {
   'hint.copiedWin': 'paste it into the file picker\'s address bar and press Enter',
   'hint.notes': '\n(%notes)',
   'hint.notesSep': '; ',
+  'hint.tellUser': 'First tell the user plainly what is wrong and what they need to do (see above), and retry only after they have done it. Do not just say the browser is unavailable, and do not keep retrying.',
   'err.navFirstPage': 'This is already the first page; cannot go back',
   'err.navLastPage': 'This is already the last page; cannot go forward',
   'res.wait.whatText': 'text "%text"',
@@ -362,6 +363,8 @@ export default {
   'setup.storeStep2': '2. DSH Bridge is enabled on chrome://extensions',
   'setup.storeStep3': '3. if that does not help, quit Chrome completely and open it again',
   'setup.storeTail': 'no need to "Load unpacked" — the host and the native registration are already installed automatically.',
+  'setup.closed': '%browser is not open. Open %browser first (and make sure the DSH Bridge extension is enabled), then retry.',
+  'setup.closedManual': 'if it still does not connect once it is open, the extension is probably not installed; pick one of two ways:',
   'setup.manualHead': 'one last step for the browser bridge (once), pick one of two ways:',
   'setup.manualStore': '· simplest: install DSH Bridge from the Chrome Web Store (no developer mode):',
   'setup.storeUrl': '  %url',

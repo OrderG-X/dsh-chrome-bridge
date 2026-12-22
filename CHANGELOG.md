@@ -2,6 +2,14 @@
 
 本文件汇总 `dsh-chrome-bridge` 历次正式发布记录，完整安装包与附件见 [GitHub Releases](https://github.com/OrderG-X/dsh-chrome-bridge/releases)。
 
+## [v2.2.3](https://github.com/OrderG-X/dsh-chrome-bridge/releases/tag/v2.2.3) — 浏览器没打开时，直接说要打开浏览器（2026-12-22）
+
+- 浏览器没打开时，报错直接写「Chrome 没有打开」，不再列一串安装排查步骤（[#12](https://github.com/OrderG-X/dsh-chrome-bridge/issues/12)）。扩展装在 Edge 等浏览器里时会点名对应的浏览器；查不准时保留原来的排查步骤。
+- 报错和 `browser_tabs` 的工具说明要求模型先把原因和要做的事告诉用户，等用户做完再重试（中 / 英 / 俄）。
+- 不会替用户启动浏览器。Chrome 扩展没有改动，不用更新扩展。
+
+When the browser is closed, the error now says so directly instead of listing setup steps ([#12](https://github.com/OrderG-X/dsh-chrome-bridge/issues/12)), and names Edge or another browser if that is where the extension is installed. When it cannot tell, the previous checklist is kept. Errors and the `browser_tabs` description now ask the model to tell the user what to do before retrying (zh / en / ru). The plugin does not start the browser for you. The Chrome extension is unchanged and needs no update.
+
 ## [v2.2.2](https://github.com/OrderG-X/dsh-chrome-bridge/releases/tag/v2.2.2) — 修复 Windows `%TEMP%` 权限异常导致原生宿主秒断（2026-12-20）
 
 - Windows `%TEMP%` 父目录权限异常时，即使子目录已存在，`mkdirSync` 也会抛 `EPERM` 撞崩宿主（[#11](https://github.com/OrderG-X/dsh-chrome-bridge/issues/11)）。现改为先 `lstatSync` 检查目录，并将 Windows 默认运行目录迁至 `~/.dsh/chrome-bridge/run`（避开 `%TEMP%` 权限问题与存储感知自动清理，升级未重启浏览器期间平滑兼容旧目录）。

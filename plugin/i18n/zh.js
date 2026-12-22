@@ -71,7 +71,7 @@ export default {
   'param.ref': '元素编号：browser_read(what=snapshot) 列出的 [N]。最稳，有编号就别再猜选择器',
 
   // ── browser_tabs ───────────────────────────────────────────────────────
-  'tool.tabs.desc': '列出 / 查找 / 打开 / 关闭 / 切换 Chrome 标签页。其它 browser_* 工具都要 tab 参数，先用它拿 id。用的是用户真实的 Chrome（登录状态都在），不会新开一个干净的浏览器。open 新开的页默认放进一个单独的「DSH 干活窗口」，在后台、不抢用户焦点，用户正在看的页面不受影响。 可直接利用动作回执里的页面变化，无需重复拍快照。已知多步操作用 browser_batch。',
+  'tool.tabs.desc': '列出 / 查找 / 打开 / 关闭 / 切换 Chrome 标签页。其它 browser_* 工具都要 tab 参数，先用它拿 id。用的是用户真实的 Chrome（登录状态都在），不会新开一个干净的浏览器。open 新开的页默认放进一个单独的「DSH 干活窗口」，在后台、不抢用户焦点，用户正在看的页面不受影响。 可直接利用动作回执里的页面变化，无需重复拍快照。已知多步操作用 browser_batch。报错说浏览器没打开或没连上时，先明确告诉用户要打开 Chrome（并确认 DSH Bridge 扩展已启用），等用户打开后再重试。',
   'tool.tabs.action': 'list 全部；find 按关键词过滤标题/URL；open 新开（默认进单独的干活窗口）；close 关掉；activate 切到前台（会把那个窗口带到用户眼前，没被要求就别用）；profiles 列出所有已连接的 Chrome Profile/浏览器',
   'tool.tabs.query': 'action=find 时的关键词（匹配标题或 URL）',
   'tool.tabs.url': 'action=open 时要打开的网址',
@@ -168,7 +168,7 @@ export default {
 
   // ── 报错文案 ───────────────────────────────────────────────────────────
   'err.dirNotOwned': '%dir 不是只属于当前用户的目录，拒绝使用',
-  'err.bridgeDown': '浏览器桥没在跑（找不到 %sock）：Chrome 没开，或扩展还没加载。\n%hint',
+  'err.bridgeDown': '浏览器桥没在跑（找不到 %sock）：扩展没连上来。\n%hint',
   'err.badJson': '宿主回了坏 JSON',
   'err.unknownHostError': '未知错误',
   'err.connect': '连不上浏览器桥：%message\n%hint',
@@ -225,6 +225,7 @@ export default {
   'hint.copiedWin': '粘进文件框顶上的地址栏、回车',
   'hint.notes': '\n（%notes）',
   'hint.notesSep': '；',
+  'hint.tellUser': '请先把上面的原因和要做的事明确告诉用户，等用户做完再重试；不要只说「浏览器功能不可用」，也不要反复重试。',
   'err.navFirstPage': '已经是第一页了，没法后退',
   'err.navLastPage': '已经是最后一页了，没法前进',
   'res.wait.whatText': '文字「%text」',
@@ -363,6 +364,8 @@ export default {
   'setup.storeStep2': '2. chrome://extensions 里 DSH Bridge 是启用状态',
   'setup.storeStep3': '3. 还不行就完全退出 Chrome 再打开一次',
   'setup.storeTail': '不用再「加载已解压」；宿主和 native 注册已经自动装好了。',
+  'setup.closed': '%browser 没有打开。需要先打开 %browser（并确认 DSH Bridge 扩展已启用），打开后再重试。',
+  'setup.closedManual': '打开后还是连不上，多半是扩展还没装，两种装法选一个：',
   'setup.manualHead': '浏览器桥还差最后一步（一次性），两种装法选一个：',
   'setup.manualStore': '· 最省事：从 Chrome 应用商店装 DSH Bridge（不用开发者模式）：',
   'setup.storeUrl': '  %url',
