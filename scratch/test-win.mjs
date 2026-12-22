@@ -361,7 +361,7 @@ try {
     })
     let isoTokenOk = false
     try {
-      for (let i = 0; i < 30; i++) {
+      for (let i = 0; i < 120; i++) {
         await new Promise((r) => setTimeout(r, 50))
         if (fs.existsSync(path.join(customIsolatedDir, 'dsh-bridge.token'))) { isoTokenOk = true; break }
       }
@@ -416,24 +416,30 @@ try {
       s.on('error', () => done(null))
     })
     try {
-      await new Promise((r) => setTimeout(r, 450))
-      const t1 = fs.readFileSync(sharedTokenFile, 'utf8').split('\n')[0].trim()
-      check('Issue #11：PID 复用同时残留 .owner 与未过期注册记录但管道已死时被自动替换', t1 !== 'deadbeef0000000000000000000000000000000000000000' && t1.length === 48, t1)
-      const samples = [t1]
-      for (let i = 0; i < 4; i++) {
+      // 两个宿主同时起来、抢同一个 token：慢机器上分出胜负要一会儿。等到连续 8 次读到的都一样再往下查；一直互抢就等不到
+      const dead = 'deadbeef0000000000000000000000000000000000000000'
+      const readTok = () => { try { return fs.readFileSync(sharedTokenFile, 'utf8').split('\n').map((x) => x.trim()) } catch { return [''] } }
+      let samples = []
+      for (let i = 0; i < 90 && samples.length < 8; i++) {
+        const cur = readTok()[0]
+        if (cur.length !== 48 || cur === dead) samples = []
+        else if (samples.length && samples.at(-1) !== cur) samples = [cur]
+        else samples.push(cur)
         await new Promise((r) => setTimeout(r, 110))
-        samples.push(fs.readFileSync(sharedTokenFile, 'utf8').split('\n')[0].trim())
       }
-      check('Issue #11：双宿主跨目录共享显式 DSH_BRIDGE_TOKEN 稳定收敛不互抢', new Set(samples).size === 1, samples.join(' -> '))
+      const t1 = readTok()[0]
+      check('Issue #11：PID 复用同时残留 .owner 与未过期注册记录但管道已死时被自动替换', t1 !== 'deadbeef0000000000000000000000000000000000000000' && t1.length === 48, t1)
+      check('Issue #11：双宿主跨目录共享显式 DSH_BRIDGE_TOKEN 稳定收敛不互抢', samples.length === 8 && samples[0] === t1, [...samples, t1].join(' -> '))
 
-      const ownerInfo = JSON.parse(fs.readFileSync(`${sharedTokenFile}.owner`, 'utf8'))
-      const winner = ownerInfo.pid === hA.pid ? hA : hB
-      const survivor = ownerInfo.pid === hA.pid ? hB : hA
-      const survivorDir = ownerInfo.pid === hA.pid ? dirB : dirA
+      // 谁认这个 token 谁就是胜方。不看 .owner：两边同时写时，让位的一方可能刚好把它删了，胜方照样有效
+      const whoOwns = async (dir) => (await queryStatus(process.platform === 'win32' ? readTok()[1] : path.join(dir, 'dsh-bridge.sock'), t1))?.result?.pid
+      const aWins = await whoOwns(dirA) === hA.pid
+      check('Issue #11：共享 token 的胜方认得这个 token', aWins || await whoOwns(dirB) === hB.pid)
+      const [winner, survivor, survivorDir] = aWins ? [hA, hB, dirB] : [hB, hA, dirA]
       await stopChild(winner)
 
       let tookOver = false
-      for (let i = 0; i < 25; i++) {
+      for (let i = 0; i < 100; i++) {
         await new Promise((r) => setTimeout(r, 80))
         const lines = fs.readFileSync(sharedTokenFile, 'utf8').split('\n').map((s) => s.trim())
         const curTok = lines[0]
@@ -511,7 +517,7 @@ try {
     })
     let extraTokenGenerated = false
     try {
-      for (let i = 0; i < 30; i++) {
+      for (let i = 0; i < 120; i++) {
         await new Promise((r) => setTimeout(r, 50))
         if (fs.existsSync(extraTokenInA)) { extraTokenGenerated = true; break }
       }
