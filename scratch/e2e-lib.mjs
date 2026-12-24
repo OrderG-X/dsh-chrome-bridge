@@ -91,6 +91,11 @@ export async function launchBrowser({ bin, extDir, nmFile, headed = false }) {
     '--remote-debugging-pipe',
     '--enable-unsafe-extension-debugging',
     `--user-data-dir=${udd}`,
+    ...(process.env.DSH_E2E_LOOPBACK_ONLY === '1' ? [
+      '--disable-background-networking', '--disable-sync', '--disable-component-update',
+      '--proxy-server=http://127.0.0.1:9', '--proxy-bypass-list=127.0.0.1;localhost',
+      '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1',
+    ] : []),
     '--no-first-run',
     '--no-default-browser-check',
     '--disable-search-engine-choice-screen',

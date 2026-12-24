@@ -1,0 +1,28 @@
+name: DSH 0.4.x declaration · isolated Chrome Bridge
+on:
+  push:
+    branches: [compat/bridge-040-support-nonce-20261224]
+permissions:
+  contents: read
+jobs:
+  local-page:
+    name: '${{ matrix.os }} · ${{ matrix.dsh }}'
+    if: github.repository == 'OrderG-X/dsh-chrome-bridge'
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+        dsh: ['0.3.0-rc.4', '0.3.0-rc.5', '0.4.0-alpha.1']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Exact-host install, extension handshake and local random text
+        env:
+          DSH_TEST_VERSION: ${{ matrix.dsh }}
+        run: node scratch/prerelease-local-page.mjs
