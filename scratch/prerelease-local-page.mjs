@@ -6,11 +6,20 @@ import os from 'node:os'
 import path from 'node:path'
 const version = process.env.DSH_TEST_VERSION
 if (!['0.3.0-rc.4', '0.3.0-rc.5', '0.4.0-alpha.1'].includes(version)) throw Error('unexpected host version')
+// Windows native messaging uses the OS account, its registry and AppData together.
+// A forged USERPROFILE diverges from that account and can keep Chrome from starting.
+// Only use the actual runner identity on a fresh GitHub-hosted Windows VM. COM host
+// registration is disposable; e2e-dsh still creates a fresh DSH_HOME and Chrome UDD.
+const hostedWindows = process.platform === 'win32' && process.env.GITHUB_ACTIONS === 'true'
+  && process.env.RUNNER_ENVIRONMENT === 'github-hosted'
+if (process.platform === 'win32' && !hostedWindows) throw Error('GitHub-hosted Windows required')
+const tempEnv = hostedWindows && process.env.RUNNER_TEMP
+  ? { TMP: process.env.RUNNER_TEMP, TEMP: process.env.RUNNER_TEMP, TMPDIR: process.env.RUNNER_TEMP } : {}
 const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-probe-npm-'))
 try {
   const r = spawnSync(process.execPath, ['scratch/e2e-dsh.mjs', '--dsh', version], {
     encoding: 'utf8', maxBuffer: 16 << 20, timeout: 27 * 60_000,
-    env: { ...process.env, CI: '', GITHUB_STEP_SUMMARY: '', DSH_E2E_LOOPBACK_ONLY: '1', npm_config_cache: cache }
+    env: { ...process.env, ...tempEnv, CI: hostedWindows ? 'true' : '', GITHUB_STEP_SUMMARY: '', DSH_E2E_LOOPBACK_ONLY: '1', npm_config_cache: cache }
   })
   const output = String(r.stdout)
   // Only stable test labels go into public logs. The stock runner's diagnostics
@@ -23,5 +32,16 @@ try {
   console.log('Runner:', process.platform, 'Chrome:', output.match(/^  (?:Headless)?Chrome\/([0-9.]+)$/m)?.[1] || 'not reported')
   for (const label of labels) console.log((output.includes('✓ ' + label) ? 'PASS: ' : 'NOT VERIFIED: ') + label)
   const passed = r.status === 0 && output.includes('  DSH ' + version + '\n') && labels.every(label => output.includes('✓ ' + label))
-  if (!passed) process.exitCode=1
+  if (!passed) {
+    for (const [hint, pattern] of [
+      ['Browser.getVersion timeout', /Browser.getVersion.{0,6}(超时|timed out)/i],
+      ['Extensions.loadUnpacked timeout', /Extensions.loadUnpacked.{0,6}(超时|timed out)/i],
+      ['Extensions.loadUnpacked not available', /['"]Extensions.loadUnpacked['"].{1,24}(not found|not allowed|wasn.t found)/i],
+      ['Debugging pipe closed', /read ECONNRESET|write EPIPE|broken pipe/i],
+      ['Chrome process singleton unavailable', /process_singleton|singleton lock/i],
+      ['Browser version known but wrong extension identity', /✗ 扩展加载进 Chrome/],
+      ['npm install did not finish', /DSH 没装上/],
+    ]) if (pattern.test(output + String(r.stderr))) console.log('Diagnostic:', hint)
+    process.exitCode=1
+  }
 } finally { fs.rmSync(cache, {recursive:true,force:true,maxRetries:3}) }
