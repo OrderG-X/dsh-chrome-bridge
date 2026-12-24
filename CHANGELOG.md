@@ -2,7 +2,7 @@
 
 本文件汇总 `dsh-chrome-bridge` 历次正式发布记录，完整安装包与附件见 [GitHub Releases](https://github.com/OrderG-X/dsh-chrome-bridge/releases)。
 
-## Unreleased / 待发布
+## [v2.2.4](https://github.com/OrderG-X/dsh-chrome-bridge/releases/tag/v2.2.4) — DSH 0.4.x 兼容性
 
 - 兼容 DSH 0.3.x / 0.4.x 两代模型请求结束事件，恢复截图过多时的自动卸图重试。已结束的成功请求及已取消的请求不会误重试。
 - 声明 `engines.dsh: "<0.5.0-0"`，允许 0.4.x 正式版及预览版更新，不新增最低版本要求。
