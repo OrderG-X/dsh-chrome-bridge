@@ -99,6 +99,8 @@ The extension ID is fixed by the public key embedded in `plugin/vendor/extension
 
 ## 🚀 Install
 
+**DSH compatibility:** 0.3.x and 0.4.x, including their alpha, beta and RC updates. The package's DSH requirement is `<0.5.0-0` (no new minimum version), so earlier supported releases remain eligible. The verified builds are 0.3.0-rc.4, 0.3.0-rc.5 and 0.4.0-alpha.1 on macOS and Windows. Other eligible builds are not claims of completed testing; 0.5.x and later are not yet supported.
+
 **The host ships inside the plugin package.** Adding the plugin copies the native host and the MV3 extension into place and registers native messaging for you — no `git clone`, no `install.sh`, no `python3`.
 
 Use **macOS, Windows or Linux** with **Google Chrome 116+**. The plugin uses DSH’s bundled Node.js. If you run `cb` on its own outside DSH, install **Node.js 18+**.

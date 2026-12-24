@@ -7,7 +7,7 @@
 
 import assert from 'node:assert'
 import { apply } from '../plugin/index.js'
-import { imagesToOffload } from '../plugin/image-guard.js'
+import { imagesToOffload, installImageGuard } from '../plugin/image-guard.js'
 
 const image = (offloaded) => (offloaded ? { type: 'image', offloaded: true, attachment: 'x' } : { type: 'image', attachment: 'x' })
 const text = () => ({ type: 'text', text: 'hi' })
@@ -173,5 +173,29 @@ for (const message of ['Too many images', 'We support at most 20 images.', 'The 
 }
 assert.strictEqual(imagesToOffload({ message: 'Too many images in request: 72 > 64' }), 16)
 console.log('⑦ 多种上游错误格式 ✓')
+
+// 新宿主每次模型请求结束都会派发，包括成功。只处理已确认的图片超限。
+{
+  const ctx = makeCtx()
+  installImageGuard(ctx)
+  const finish = ctx.handlers.get('agent/request-finish')
+  assert.equal(typeof finish, 'function', 'alpha.1 不再派发旧 request-error')
+  for (const [kind, failure, aborted, retries] of [
+    ['error', LIMIT_FAILURE, false, true], ['aborted', LIMIT_FAILURE, false, true],
+    ['error', LIMIT_FAILURE, true, false], ['aborted', LIMIT_FAILURE, true, false],
+    ['error', { message: 'unrelated' }, false, false],
+    ['stop', LIMIT_FAILURE, false, false], ['max-tokens', LIMIT_FAILURE, false, false],
+    ['tool-calls', undefined, false, false],
+  ]) {
+    const session = makeSession([{ seq: 1, type: 'tool/result', data: {}, content: [image(false)] }])
+    let nextCalls = 0
+    const result = await finish({ agent: { session }, reason: { kind, failure }, signal: { aborted } },
+      () => { nextCalls++; return 'downstream' })
+    assert.deepEqual(result, retries ? { kind: 'retry' } : 'downstream', kind)
+    assert.equal(nextCalls, retries ? 0 : 1)
+    assert.equal(session.appended.length, retries ? 1 : 0)
+  }
+  console.log('⑧ 新宿主：仅图片超限重试，成功、截断、取消均放行 ✓')
+}
 
 console.log('\n全部通过')

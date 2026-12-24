@@ -70,12 +70,12 @@ export function offloadOldestImages(session, count) {
 // ── 挂上去 ──────────────────────────────────────────────────────────────────
 
 /**
- * 挂 request-error 监听器（投影交给内置插件，见文件头）。
+ * 0.3.x 发送 request-error；0.4 alpha 发送 request-finish。每代宿主只发其一。
  * @param ctx 插件上下文
  * @param trace 日志函数
  */
 export function installImageGuard(ctx, trace = () => {}) {
-  ctx.on('agent/request-error', ({ agent, failure }, next) => {
+  const recover = (agent, failure, next) => {
     const count = imagesToOffload(failure)
     if (count <= 0) return next()
     try {
@@ -94,5 +94,11 @@ export function installImageGuard(ctx, trace = () => {}) {
       trace(`图片守卫没干活: ${e && e.message}`)
       return next()
     }
+  }
+  ctx.on('agent/request-error', ({ agent, failure, signal }, next) =>
+    signal?.aborted ? next() : recover(agent, failure, next))
+  ctx.on('agent/request-finish', ({ agent, reason, signal }, next) => {
+    if (signal?.aborted || (reason?.kind !== 'error' && reason?.kind !== 'aborted')) return next()
+    return recover(agent, reason.failure, next)
   })
 }
