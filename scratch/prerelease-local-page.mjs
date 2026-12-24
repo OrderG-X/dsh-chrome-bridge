@@ -20,6 +20,7 @@ try {
     'DSH 里的插件 → 宿主 → 扩展 连上了', '设置页报的插件版本对', '设置页认出的是本地解压版扩展',
     'DSH 注册表 browser_tabs 打开本地页面 → browser_read 读回随机文本']
   console.log('Requested host:', version, 'Actual:', output.match(/^  DSH ([0-9.a-z-]+)$/m)?.[1] || 'not reported')
+  console.log('Runner:', process.platform, 'Chrome:', output.match(/^  (?:Headless)?Chrome\/([0-9.]+)$/m)?.[1] || 'not reported')
   for (const label of labels) console.log((output.includes('✓ ' + label) ? 'PASS: ' : 'NOT VERIFIED: ') + label)
   const passed = r.status === 0 && output.includes('  DSH ' + version + '\n') && labels.every(label => output.includes('✓ ' + label))
   if (!passed) process.exitCode=1
