@@ -31,6 +31,8 @@
 
 ## 系统要求
 
+**DSH 兼容性：** 适配 0.3.x / 0.4.x 系列（含 alpha、beta、RC 预览更新）。包声明 `<0.5.0-0`，不新增最低版本限制，既有旧版仍可安装。已在 macOS、Windows 实测 0.3.0-rc.4、0.3.0-rc.5 与 0.4.0-alpha.1；其余允许安装的构建不代表已经逐一实测。0.5.x 及以后暂不支持。
+
 macOS、Windows 或 Linux，Chrome 116 或更新。
 
 完整说明：https://github.com/OrderG-X/dsh-chrome-bridge

@@ -2,6 +2,14 @@
 
 本文件汇总 `dsh-chrome-bridge` 历次正式发布记录，完整安装包与附件见 [GitHub Releases](https://github.com/OrderG-X/dsh-chrome-bridge/releases)。
 
+## Unreleased / 待发布
+
+- 兼容 DSH 0.3.x / 0.4.x 两代模型请求结束事件，恢复截图过多时的自动卸图重试。已结束的成功请求及已取消的请求不会误重试。
+- 声明 `engines.dsh: "<0.5.0-0"`，允许 0.4.x 正式版及预览版更新，不新增最低版本要求。
+- Chrome 扩展与权限不变。
+
+Compatible with both request lifecycle events used by DSH 0.3.x and 0.4.x. Restores the image-limit recovery on 0.4.0-alpha.1 without retrying successful or cancelled requests. Declares `engines.dsh: "<0.5.0-0"` with no new minimum version; Chrome extension and permissions unchanged.
+
 ## [v2.2.3](https://github.com/OrderG-X/dsh-chrome-bridge/releases/tag/v2.2.3) — 浏览器没打开时，直接说要打开浏览器（2026-12-22）
 
 - 浏览器没打开时，报错直接写「Chrome 没有打开」，不再列一串安装排查步骤（[#12](https://github.com/OrderG-X/dsh-chrome-bridge/issues/12)）。扩展装在 Edge 等浏览器里时会点名对应的浏览器；查不准时保留原来的排查步骤。

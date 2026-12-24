@@ -99,6 +99,8 @@ DSH 的 agent（harness 自带，本仓库不提供）
 
 ## 🚀 安装
 
+**DSH 兼容性：** 适配 0.3.x / 0.4.x 系列（含 alpha、beta、RC 预览更新）。包声明 `<0.5.0-0`，不新增最低版本限制，既有旧版仍可安装。已在 macOS、Windows 实测 0.3.0-rc.4、0.3.0-rc.5 与 0.4.0-alpha.1；其余允许安装的构建不代表已经逐一实测。0.5.x 及以后暂不支持。
+
 **宿主就在插件包里。** 装插件时它会把原生宿主和 MV3 扩展复制到固定位置、并替你写好 native messaging 注册 —— 不用 `git clone`、不用跑 `install.sh`、不用 `python3`。
 
 在 **macOS、Windows 或 Linux** 上使用 **Chrome 116+**。DSH 插件使用 DSH 内置的 Node.js。独立运行 `cb` 命令行才需要另外安装 **Node.js 18+**。

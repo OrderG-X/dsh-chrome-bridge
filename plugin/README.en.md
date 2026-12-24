@@ -31,6 +31,8 @@ Open it on the Plugins page and click "Update to …". A new version can be inst
 
 ## Requirements
 
+**DSH compatibility:** 0.3.x and 0.4.x, including their alpha, beta and RC updates. The package's DSH requirement is `<0.5.0-0` (no new minimum version), so earlier supported releases remain eligible. The verified builds are 0.3.0-rc.4, 0.3.0-rc.5 and 0.4.0-alpha.1 on macOS and Windows. Other eligible builds are not claims of completed testing; 0.5.x and later are not yet supported.
+
 macOS, Windows or Linux, and Chrome 116 or newer.
 
 Full guide: https://github.com/OrderG-X/dsh-chrome-bridge
