@@ -33,6 +33,7 @@ import { refsChecks } from './test-refs.mjs'
 import { moreChecks } from './test-more.mjs'
 import { defaultTabChecks } from './test-default-tab.mjs'
 import { faviconChecks } from './test-favicon.mjs'
+import { groupChecks } from './e2e-groups.mjs'
 import { v2Checks } from './e2e-v2.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -257,6 +258,7 @@ try {
   await refsChecks({ check, tools, run: runFor('refs') })
   await moreChecks({ check, tools, run: runFor('more') })
   await defaultTabChecks({ check, tools, runFor: (session) => runFor(`default-tab-${session}`) })
+  if (BROWSER === 'chrome') await groupChecks({ check, tools, cdp: browser.cdp, extId: browser.extId })
   await faviconChecks({ check, tools, run: runFor('favicon'), raw: (op, { tabId }) => cb(p.cb, op, String(tabId)), cbFile: p.cb })
 
   // ⑦b v2.0 旗舰能力真机验收（Set-of-Mark、GIF 录屏、Fetch Mock + HAR 脱敏、多 Profile、受保护网站默认值）

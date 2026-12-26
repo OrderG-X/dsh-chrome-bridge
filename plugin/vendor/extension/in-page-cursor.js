@@ -1,4 +1,4 @@
-// 页内光标浮层（v6）—— 让用户一眼看出 DSH 在页面里干什么，人一伸手它就让路
+// 页内光标浮层（v7）—— 让用户一眼看出 DSH 在页面里干什么，人一伸手它就让路
 //
 // 不是系统光标，是注进页面的一层 DOM。扩展用 Runtime.evaluate 或
 // chrome.scripting.executeScript({ files: ['in-page-cursor.js'], world: 'MAIN' }) 注入一次，之后调：
@@ -20,14 +20,20 @@
 //   handoffStatus(id)       'done'（人点了完成）/ 'waiting'（浮条还在）/ 'gone'（浮条没了，比如页面跳走）
 //   hideHandoff()           收掉浮条并清状态
 //
+// v7 新增：
+//   rest()                  轮到人了：光标、流光、描边都让开，下次动作再出来
+//   veil(on, ms = 3000)     截图前把流光和目标描边藏起来（不带过渡），拍完放回；忘了放也会自己回来
+//
 // 设计要点：
+//   * 干活时页面四边一圈淡淡的流光，停手就淡掉；要点哪个元素，先给它描一圈边。除此以外不加别的东西
+//   * 流光是一小块画布拉大了转，外面套静态遮罩：只有合成器在动，不触发页面重排重绘
 //   * 外观学多人协作工具（Figma 那种）：箭头 + 跟着走的名牌，谁在动一眼就知道
 //   * 跟桌面光标（dsh-mac-computer-use）同一个箭头、同一个蓝、同一套动效；区分靠两样：
 //     浏览器这边半透明、淡一些，名牌带地球图标；桌面那边实心，名牌带显示器图标
-//   * 动效走克制路线，跟桌面光标同一个弹簧、同一套算法：沿轻微的弧线滑过去，先快后慢，
+//   * 动效走克制路线，弹簧和算法跟桌面光标同一套：沿轻微的弧线滑过去，先快后慢，
 //     顺着速度方向轻轻拉长、略侧倾，名牌晚半拍跟上，到了冲过头最多 3px 再落回；
 //     点击时以尖端为支点缩一下，一圈淡波纹
-//   * 距离越远走得越久（上限 0.62 秒），跟扩展里点击前的等待（≤0.7 秒）配套
+//   * 距离越远走得越久（上限 0.38 秒），跟扩展里点击前的等待（cursor.js 的 settle）配套
 //   * 动画全用 Web Animations（按时间算，不靠 requestAnimationFrame）：后台标签页 rAF 停了也不会卡在半路，
 //     截图拍到的永远是该在的位置
 //   * 进浏览器 top layer（popover）：页面开了模态框 / 全屏也盖不住它
@@ -40,7 +46,7 @@
 //   * 系统开了「减少动态效果」就不做动画
 
 (() => {
-  const VERSION = 6;
+  const VERSION = 7;
   const TAG = 'dsh-cursor';
   const BAR_TAG = 'dsh-handoff';
   const prev = window.__dshCursor;
@@ -142,6 +148,15 @@
              box-shadow: 0 2px 6px rgba(30, 50, 160, .28); }
     .wheel.low { top: 30px; }
     .wheel svg { width: 12px; height: 12px; }
+    /* 四边各一条由外往里淡掉的遮罩：最外 2px 亮一点，往里 26px 散开 */
+    .edge { --m: rgba(0, 0, 0, .8), rgba(0, 0, 0, .8) 2px, rgba(0, 0, 0, .3) 4px, rgba(0, 0, 0, .1) 14px, transparent 26px;
+            position: fixed; left: 0; top: 0; overflow: hidden; pointer-events: none; opacity: 0; transition: opacity .6s ease;
+            -webkit-mask-image: linear-gradient(to right, var(--m)), linear-gradient(to left, var(--m)), linear-gradient(to bottom, var(--m)), linear-gradient(to top, var(--m));
+            mask-image: linear-gradient(to right, var(--m)), linear-gradient(to left, var(--m)), linear-gradient(to bottom, var(--m)), linear-gradient(to top, var(--m)); }
+    .edge canvas { position: absolute; left: 50%; top: 50%; display: block; will-change: transform; }
+    .lock { position: fixed; left: 0; top: 0; box-sizing: border-box; pointer-events: none; border: 1.5px solid #5b78ff;
+            box-shadow: 0 0 0 3px rgba(91, 120, 255, .14), 0 0 0 .5px rgba(255, 255, 255, .6); }
+    .veil .edge, .veil .lock { visibility: hidden; }
   `);
 
   const cur = el('div', 'cur');
@@ -151,7 +166,7 @@
   const arrow = svgEl('svg', { class: 'arrow', viewBox: '0 0 24 24', width: '26', height: '26' });
   const defs = svgEl('defs', {});
   const grad = svgEl('linearGradient', { id: 'dshg', x1: '0', y1: '0', x2: '1', y2: '1' });
-  grad.append(svgEl('stop', { offset: '0', 'stop-color': '#9fb2ff' }), svgEl('stop', { offset: '1', 'stop-color': '#6f8bff' }));
+  grad.append(svgEl('stop', { offset: '0', 'stop-color': '#8ea4ff' }), svgEl('stop', { offset: '1', 'stop-color': '#4d6bfe' }));
   defs.append(grad);
   arrow.append(defs, svgEl('path', {
     d: 'M4 3.2v16.1c0 .8.95 1.2 1.5.62l3.86-4.02 3.07 6.3c.25.5.86.71 1.36.47l2.04-.98c.5-.24.71-.84.47-1.34l-3.05-6.25 5.5-.2c.82-.03 1.2-1.03.6-1.6L5.65 2.5C5.06 1.95 4 2.37 4 3.2z',
@@ -176,8 +191,23 @@
   wheelSvg.append(wheelPath);
   wheel.append(wheelSvg);
 
+  // 流光：256px 的锥形渐变画布，拉到盖住整页后慢慢转
+  const stage = el('div', 'stage');
+  const edgeBox = el('div', 'edge');
+  const flow = document.createElement('canvas');
+  try {
+    flow.width = flow.height = 256;
+    const g = flow.getContext('2d');
+    const c = g.createConicGradient(0, 128, 128);
+    ['#4d6bfe', '#8f7bff', '#6fd3ff', '#4d6bfe', '#a78bff', '#6fd3ff', '#4d6bfe'].forEach((v, i) => c.addColorStop(i / 6, v));
+    g.fillStyle = c;
+    g.fillRect(0, 0, 256, 256);
+  } catch {}
+  edgeBox.append(flow);
+  stage.append(edgeBox);
+
   cur.append(halo, arrow, tag, wheel);
-  sr.append(cur);
+  sr.append(stage, cur);
   (document.body || document.documentElement).appendChild(host);
 
   const raise = () => {
@@ -248,10 +278,94 @@
     cur.classList.toggle('near', on);
     if (on) nearTimer = setTimeout(() => { nearTimer = 0; cur.classList.remove('near'); }, left + 20);
   };
+  // ── 边缘流光：干活时亮，停手 6 秒变淡，15 秒收掉；人接手、交给人时马上收 ──
+  let glowOn = 0;
+  let spin = null;
+  let spinTimer = 0;
+  const fitEdge = () => {
+    const w = vw(), h = vh();
+    if (!w || !h) return;
+    const d = Math.ceil(Math.hypot(w, h));
+    edgeBox.style.width = w + 'px';
+    edgeBox.style.height = h + 'px';
+    flow.style.width = flow.style.height = d + 'px';
+    flow.style.margin = `${-d / 2}px 0 0 ${-d / 2}px`;
+  };
+  const glow = (level) => {
+    clearTimeout(spinTimer);
+    if (level && !glowOn) fitEdge();
+    glowOn = level;
+    edgeBox.style.opacity = String(level);
+    if (level && !spin && !reduce()) {
+      try { spin = flow.animate([{ transform: 'rotate(0deg)' }, { transform: 'rotate(360deg)' }], { duration: 9000, iterations: Infinity }); } catch {}
+    }
+    // 淡完就停：不亮的时候不留动画占显卡
+    if (!level && spin) spinTimer = setTimeout(() => { try { spin.cancel(); } catch {} spin = null; }, 650);
+  };
+
+  // ── 目标描边：光标出发时就告诉人「要点这个」 ──
+  let locked = null;
+  let lockTimer = 0;
+  const unlock = (ms = 220) => {
+    clearTimeout(lockTimer);
+    const l = locked;
+    locked = null;
+    if (!l) return;
+    if (!ms || reduce()) { l.remove(); return; }
+    try { l.animate([{ opacity: 1 }, { opacity: 0 }], { duration: ms, fill: 'forwards' }); } catch {}
+    setTimeout(() => l.remove(), ms);
+  };
+  const lock = (px, py) => {
+    unlock(120);
+    try {
+      let hit = document.elementFromPoint(px, py);
+      while (hit && hit.shadowRoot && hit.shadowRoot !== sr) {
+        const inner = hit.shadowRoot.elementFromPoint(px, py);
+        if (!inner || inner === hit) break;
+        hit = inner;
+      }
+      const target = hit && hit.closest('a,button,input,textarea,select,label,summary,[contenteditable],[role=button],[role=link],[role=tab],[role=menuitem],[role=option],[role=checkbox],[role=radio],[role=switch],[role=textbox],[role=combobox]');
+      if (!target) return;
+      const r = target.getBoundingClientRect();
+      // 太小看不出、太大等于框住整页：都不描
+      if (r.width < 6 || r.height < 6 || (r.width > vw() * .8 && r.height > vh() * .3) || r.height > vh() * .6) return;
+      const pad = 4;
+      const l = el('div', 'lock');
+      const radius = parseFloat(getComputedStyle(target).borderTopLeftRadius) || 4;
+      l.style.left = r.left - pad + 'px';
+      l.style.top = r.top - pad + 'px';
+      l.style.width = r.width + 2 * pad + 'px';
+      l.style.height = r.height + 2 * pad + 'px';
+      l.style.borderRadius = Math.min(radius, r.height / 2) + pad + 'px';
+      stage.append(l);
+      locked = l;
+      if (!reduce()) l.animate([{ opacity: 0, transform: 'scale(1.06)' }, { opacity: 1, transform: 'none' }], { duration: 240, easing: 'cubic-bezier(.2, 1.2, .3, 1)' });
+      lockTimer = setTimeout(unlock, 1500);
+    } catch {}
+  };
+
+  let clickTimer = 0;   // 等光标到位再出的波纹
+  const rest = () => {
+    clearTimeout(clickTimer);
+    cur.classList.add('yield');
+    unlock();
+    glow(0);
+    return true;
+  };
+
+  let veilTimer = 0;
+  const veil = (on, ms = 3000) => {
+    clearTimeout(veilTimer);
+    stage.classList.toggle('veil', !!on);
+    if (on) veilTimer = setTimeout(() => stage.classList.remove('veil'), ms);
+    return true;
+  };
+
   const cancelHide = () => {
     hiding = false;
     clearTimeout(hideTimer);
     hideTimer = 0;
+    edgeBox.style.transitionDuration = '';
     if (hideAnim) {
       try { hideAnim.cancel(); } catch {}
       hideAnim = null;
@@ -261,8 +375,9 @@
     cur.classList.remove('idle', 'dormant', 'yield');
     clearTimeout(idleTimer);
     clearTimeout(dormantTimer);
-    idleTimer = setTimeout(() => cur.classList.add('idle'), 6000);
-    dormantTimer = setTimeout(() => cur.classList.add('dormant'), 15000);
+    idleTimer = setTimeout(() => { cur.classList.add('idle'); if (glowOn) glow(.45); }, 6000);
+    dormantTimer = setTimeout(() => { cur.classList.add('dormant'); glow(0); }, 15000);
+    glow(1);
   };
   const appear = () => {
     if (shown) return;
@@ -313,7 +428,7 @@
     cancelHide();
     raise();
     wake();
-    if (x === null) { place(px, py); return 0; }
+    if (x === null) { place(px, py); if (!opts.straight) lock(px, py); return 0; }
     const from = current();
     if (glide) { glide.cancel(); glide = null; }
     x = px; y = py;
@@ -321,10 +436,11 @@
     edge(px, py);
     near();
     appear();
+    if (!opts.straight) lock(px, py);
     const dx = px - from.x, dy = py - from.y;
     const dist = Math.hypot(dx, dy);
     if (dist < 2 || opts.duration === 0 || reduce()) return 0;
-    const duration = Math.round(opts.duration != null ? opts.duration : Math.min(260, 110 + dist * 0.18));
+    const duration = Math.round(opts.duration != null ? opts.duration : Math.min(380, 150 + dist * 0.28));
     if (opts.straight) {                // 拖拽：匀速直线，跟真实的拖动步子对齐
       glide = cur.animate([{ transform: at(from.x, from.y) }, { transform: at(px, py) }], { duration, easing: 'linear' });
       return duration;
@@ -397,9 +513,19 @@
   const click = (px, py, count = 1) => {
     if (hiding || !shown) return;
     if (px == null) { px = x; py = y; }
-    press();
-    const n = Math.max(1, Math.min(3, Number(count) || 1));
-    for (let i = 0; i < n; i++) ripple(Math.round(px), Math.round(py), i * 130);
+    const show = () => {
+      if (hiding || !shown) return;
+      press();
+      if (locked && !reduce()) locked.animate([{ transform: 'none' }, { transform: 'scale(.965)', offset: .35 }, { transform: 'none' }], { duration: 320, easing: 'ease-out' });
+      const n = Math.max(1, Math.min(3, Number(count) || 1));
+      for (let i = 0; i < n; i++) ripple(Math.round(px), Math.round(py), i * 130);
+    };
+    // 极速档点击不等光标：还在路上就等它到了再出波纹，不然波纹跑在光标前面。只推迟画面，不推迟真实点击。
+    // 弹簧走到七成时肉眼已经到位
+    const left = glide && glide.playState === 'running' ? glide.effect?.getTiming().duration * .7 - glide.currentTime : 0;
+    clearTimeout(clickTimer);
+    if (left > 16) clickTimer = setTimeout(show, left);
+    else show();
   };
 
   const down = () => { if (hiding || !shown) return; wake(); cur.classList.add('down'); if (!reduce()) arrow.animate([{ transform: 'scale(1)' }, { transform: 'scale(.88)' }], { duration: 120, fill: 'forwards' }); };
@@ -437,6 +563,10 @@
     nearTimer = 0;
     cancelHide();
     hiding = true;
+    clearTimeout(clickTimer);
+    unlock(120);
+    edgeBox.style.transitionDuration = '.18s';
+    glow(0);
     const wasShown = shown;
     shown = false;
     if (reduce() || !wasShown || !host.isConnected) { host.remove(); return; }
@@ -564,7 +694,7 @@
       box.animate([{ opacity: 0, transform: 'translateY(-12px) scale(.97)' }, { opacity: 1, transform: 'none' }],
         { duration: 340, easing: 'cubic-bezier(.3, 1.35, .5, 1)' });
     }
-    cur.classList.add('yield');   // 轮到人了：光标先让开
+    rest();   // 轮到人了：光标先让开
     return true;
   };
 
@@ -592,7 +722,7 @@
     taken = { at: Date.now(), type: e.type };
     clearTimeout(labelTimer);
     tag.classList.remove('open');
-    cur.classList.add('yield');
+    rest();
   };
   const onPointerMove = (e) => {
     if (!e.isTrusted || Date.now() < agentUntil) return;
@@ -607,6 +737,12 @@
   const onFullscreen = () => { if (bar) raiseHost(bar.host); if (shown && host.isConnected) raiseHost(host); };
   document.addEventListener('fullscreenchange', onFullscreen, true);
 
+  // 页面一滚，描边就对不上了：收掉。窗口变了大小，流光跟着变
+  const onScroll = () => { if (locked) unlock(120); };
+  const onResize = () => { if (locked) unlock(0); if (glowOn) fitEdge(); };
+  window.addEventListener('scroll', onScroll, LISTEN);
+  window.addEventListener('resize', onResize, LISTEN);
+
   const __state = () => ({
     agentUntil, taken, handoffResolved,
     handoff: bar && bar.host.isConnected ? bar.args : null,
@@ -620,13 +756,20 @@
     clearTimeout(dormantTimer);
     clearTimeout(labelTimer);
     clearTimeout(nearTimer);
+    clearTimeout(lockTimer);
+    clearTimeout(spinTimer);
+    clearTimeout(veilTimer);
+    clearTimeout(clickTimer);
+    try { if (spin) spin.cancel(); } catch {}
+    window.removeEventListener('scroll', onScroll, LISTEN);
+    window.removeEventListener('resize', onResize, LISTEN);
     cancelHide();
     removeBar(false);
     host.remove();
   };
 
   window.__dshCursor = {
-    move, place, click, press, down, up, label, scroll, hide, pos,
+    move, place, click, press, down, up, label, scroll, hide, pos, veil, rest,
     beginAgent, endAgent, takeover, clearTakeover, showHandoff, handoffStatus, hideHandoff,
     __state, __teardown, version: VERSION,
   };

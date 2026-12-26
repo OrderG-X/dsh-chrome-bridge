@@ -147,12 +147,12 @@ const cursorJs = read(path.join(ROOT, CURSOR_FILES[0]))
 check('页内光标：不拼 HTML 字符串（innerHTML / outerHTML / insertAdjacentHTML / document.write）', () => {
   assert.doesNotMatch(cursorJs, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/)
 })
-check('页内光标：版本号是 6，老方法和新方法都导出了', () => {
-  assert.match(cursorJs, /const VERSION = 6;/)
+check('页内光标：版本号是 7，老方法和新方法都导出了', () => {
+  assert.match(cursorJs, /const VERSION = 7;/)
   const exported = /window\.__dshCursor = \{([\s\S]*?)\};/.exec(cursorJs)
   assert.ok(exported, '找不到 window.__dshCursor = { … }')
   const names = exported[1].split(/[\s,]+/).map((x) => x.replace(/:.*$/, '')).filter(Boolean)
-  const need = ['move', 'place', 'click', 'press', 'down', 'up', 'label', 'scroll', 'hide', 'pos',
+  const need = ['move', 'place', 'click', 'press', 'down', 'up', 'label', 'scroll', 'hide', 'pos', 'veil',
     'beginAgent', 'endAgent', 'takeover', 'clearTakeover', 'showHandoff', 'handoffStatus', 'hideHandoff', 'version']
   const miss = need.filter((k) => !names.includes(k))
   assert.deepStrictEqual(miss, [], `没导出：${miss.join(', ')}`)

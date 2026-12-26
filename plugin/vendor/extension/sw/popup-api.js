@@ -101,7 +101,7 @@ async function buildState() {
     // 两小时没动静、手上也没有标签页的会话就不显示了
     if (!tabs.some((t) => t.attached) && now - s.last > 2 * 3600e3) { S.SESSIONS.delete(k); continue }
     tabs.forEach((t) => owned.add(t.id))
-    sessions.push({ key: s.key, kind: s.kind, session: s.session, pid: s.pid,
+    sessions.push({ key: s.key, kind: s.kind, session: s.session, title: S.sessionTitles.get(s.key) || '', pid: s.pid,
       first: s.first, last: s.last, ops: s.ops, errors: s.errors, tabs })
   }
   const orphans = [...S.attached].filter((id) => !owned.has(id)).map(tabView).filter(Boolean)
@@ -169,6 +169,7 @@ async function diagnostics(state) {
 
 async function releaseAllTabs() {
   S.releaseAllEpoch += 1
+  S.freshTabs.clear()   // 还没接管过的新页也算放开了：再接手就当用户的标签页，不挪
   for (const id of S.recentSecrets.keys()) clearRecentSecrets(id)
   for (const id of [...S.unverifiedClosedDocs.keys()]) clearClosedSecretsUnverified(id)
   for (const entry of [...S.actionSecrets.values()]) entry.dispose()

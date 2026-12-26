@@ -132,7 +132,7 @@ async function cursorFx(tabId, expr, deadline) {
 }
 
 /** 等光标飞到位：人眼先看到"要点这儿"，再发真实事件 */
-const settle = (d) => sleep(Math.min(280, Math.max(60, d || 0)) + 20)
+const settle = (d) => sleep(Math.min(380, Math.max(60, d || 0)) + 20)
 
 /** 用 scripting 在 MAIN world 收掉页内光标（不依赖 CDP，调试器已断开时也能收）。 */
 async function hidePageCursor(tabId) {

@@ -1,6 +1,6 @@
 import crypto from 'node:crypto'
 import { callInfo, BASE_CLIENT, trace } from './transport.js'
-import { sessionOf } from './session.js'
+import { sessionOf, sessionTitle } from './session.js'
 import { t } from './locale.js'
 
 /**
@@ -116,6 +116,7 @@ export function defineTool(options) {
       const info = {
         ...BASE_CLIENT,
         session: sessionOf(exec),
+        title: sessionTitle(exec),
         tool: options.name,
         call: (exec && exec.callId) || crypto.randomUUID(),
         hint,

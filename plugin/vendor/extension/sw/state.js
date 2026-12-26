@@ -126,16 +126,20 @@ function freshState() {
     lastUsed: new Map(),
 
     groupedTabs: new Map(), // tabId -> groupId（只记我们自己建的组）
-    ourGroup: new Map(), // windowId -> groupId（标签组是 per-window 的）
     tabEpoch: new Map(), // tabId -> 递增序号，用来发现"mark 与 unmark 撞车"
 
     sessionColors: new Map(),
+    sessionTitles: new Map(), // 会话 key -> 会话标题（标签组名、弹窗里显示）
     groupQueues: new Map(),
-    ownedGroupIds: new Set(),
+    groupRecords: new Map(), // groupId -> { key 会话, title 上次写的组名, color, join 能不能往里加 }：只记我们自己建 / 认领的组
+    restoreUntil: 0, // 在这之前，可能还有上次的标签组被浏览器恢复出来
+    groupTraces: new Map(), // groupId -> { mark 组名指纹, urls 成员网址指纹 }：存在硬盘上，扩展重载 / 浏览器重启后认组用
+    titleQueues: new Map(),
 
     agentWindows: { normal: null, incognito: null },
     /** DSH 在干活窗口里开的标签页：用户自己拖进来的页不算，不能把它切走 */
     agentTabs: new Set(),
+    freshTabs: new Map(), // tabId -> { wid, at }：DSH 刚开、还没进过组的标签页，头一次可以归到会话的组里
 
     /** 开页排队：两个会话同时开页时，后来的等前一个开完（窗口建好了）再往里加，不另开第二个窗口 */
     agentWindowQueue: Promise.resolve(),

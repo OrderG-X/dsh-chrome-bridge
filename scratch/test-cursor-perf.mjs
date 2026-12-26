@@ -13,6 +13,7 @@ import { boot, getOps } from '../plugin/vendor/extension/sw/boot.js'
 import { handle } from '../plugin/vendor/extension/sw/dispatch.js'
 import { releaseAllTabs, releaseTab } from '../plugin/vendor/extension/sw/popup-api.js'
 import { downscaleBitmap } from '../plugin/vendor/extension/sw/imaging.js'
+import { addProtectedSite, getPendingConfirm, removeProtectedSite, resolveConfirmation } from '../plugin/vendor/extension/sw/confirm.js'
 import { locate, scrollElement } from '../plugin/refs.js'
 import { drag } from '../plugin/drag.js'
 import { buildDrag } from '../plugin/tools/drag.js'
@@ -283,6 +284,273 @@ function cursorDomHarness() {
   const cur = () => host()?.shadowRoot?.querySelector('.cur')
   return { window: windowObj, document, host, cur, advance, emitWin }
 }
+
+test('v7 edge glow, target outline and screenshot veil', () => {
+  const h = cursorDomHarness()
+  const c = h.window.__dshCursor
+  const q = sel => h.host().shadowRoot.querySelector(sel)
+  let rect = { left: 100, top: 100, width: 120, height: 40 }
+  const target = { closest: () => target, getBoundingClientRect: () => rect }
+  h.document.elementFromPoint = () => target
+  const spin = () => q('.edge').children[0].getAnimations().length
+
+  c.place(10, 10)
+  c.move(150, 120)
+  assert.equal(q('.edge').style.opacity, '1')
+  assert.equal(spin(), 1)
+  assert.equal(q('.lock').style.left, '96px')
+
+  // Fast mode clicks without waiting for the glide: the ripple waits for the cursor instead of running ahead.
+  const glide = h.cur().animations.at(-1)
+  Object.assign(glide, { currentTime: 0, effect: { getTiming: () => glide.opts } })
+  c.click()
+  assert.equal(q('.ring'), null)
+  h.advance(400)
+  assert(q('.ring'))
+
+  // Screenshots: hidden on demand, and back on their own if nobody restores them.
+  c.veil(true)
+  assert(q('.stage').classList.contains('veil'))
+  h.advance(3000)
+  assert(!q('.stage').classList.contains('veil'))
+
+  // Outline goes away on scroll and never frames something close to the whole page.
+  c.move(200, 120)
+  h.emitWin('scroll', {})
+  h.advance(300)
+  assert.equal(q('.lock'), null)
+  rect = { left: 0, top: 0, width: 1280, height: 700 }
+  c.move(300, 300)
+  assert.equal(q('.lock'), null)
+
+  // Idle dims, dormant turns off and stops the animation; a human taking over turns it off at once.
+  h.advance(6100)
+  assert.equal(q('.edge').style.opacity, '0.45')
+  h.advance(10000)
+  assert.equal(q('.edge').style.opacity, '0')
+  assert.equal(spin(), 0)
+  c.move(400, 300)
+  assert.equal(spin(), 1)
+  h.emitWin('pointerdown', { isTrusted: true, clientX: 5, clientY: 5, composedPath: () => [] })
+  assert.equal(q('.edge').style.opacity, '0')
+  h.advance(7000)
+  assert.equal(q('.edge').style.opacity, '0', 'the idle timer must not light the glow up again after a human took over')
+
+  // A ripple still waiting for the cursor dies with hide(), even if the cursor comes straight back.
+  c.move(600, 300)
+  Object.assign(h.cur().animations.at(-1), { currentTime: 0, effect: { getTiming: () => ({ duration: 380 }) } })
+  h.advance(1000)
+  c.click()
+  c.hide()
+  c.move(700, 300)
+  h.advance(400)
+  assert.equal(q('.ring'), null)
+
+  // Handing over with a ripple still pending must not light everything up again.
+  c.move(800, 300)
+  Object.assign(h.cur().animations.at(-1), { currentTime: 0, effect: { getTiming: () => ({ duration: 380 }) } })
+  c.click()
+  c.rest()
+  h.advance(400)
+  assert.equal(q('.edge').style.opacity, '0')
+  c.__teardown()
+  assert.equal(h.host(), null)
+})
+
+test('screenshots hide the glow, survive a stuck page, and re-check release and protected sites around the wait', async t => {
+  const w = await world(t)
+  const log = []
+  let onVeil = async () => {}, onShot = async () => {}
+  w.command = async (method, params) => {
+    if (method === 'Runtime.evaluate' && params.expression.includes('veil?.(')) {
+      const on = params.expression.includes('(true')
+      log.push(on ? 'hide' : 'show')
+      if (on) await onVeil()
+      return { result: {} }
+    }
+    if (method === 'Page.captureScreenshot') { log.push('shot'); await onShot(); return { data: 'iVBORw0KGgo=' } }
+    return { result: { value: {} } }
+  }
+  const attach = w.chrome.debugger.attach
+  let attaches = 0
+  w.chrome.debugger.attach = async (...a) => { attaches++; return attach(...a) }
+  const ready = async (id = 1) => { await w.ops.attach({ tabId: id }); S.cursorReady.add(id); log.length = 0; attaches = 0 }
+  const shots = {
+    shot: () => w.request('shot', { tabId: 1 }),
+    shotMarked: () => w.request('shotMarked', { tabId: 1, format: 'png', maxWidth: 0 }),
+    cdp: () => w.request('cdp', { tabId: 1, method: 'Page.captureScreenshot', params: { format: 'png' } }),
+  }
+  for (const [name, take] of Object.entries(shots)) {
+    onVeil = async () => {}
+    await ready()
+    await take()
+    assert.deepEqual(log, ['hide', 'shot', 'show'], name)
+
+    // The user lets go while we are waiting: no capture and, above all, no silent re-attach.
+    await ready()
+    onVeil = () => releaseTab(1)
+    await assert.rejects(take(), /放开/, name)
+    assert(!log.includes('shot'), name)
+    assert.equal(attaches, 0, name)
+  }
+
+  // Two at once: the glow only comes back after the last one.
+  onVeil = async () => {}
+  await ready()
+  let release
+  onShot = () => new Promise(r => { release = r })
+  const slow = w.ops.shot({ tabId: 1 })
+  while (!release) await tick()
+  onShot = async () => {}
+  await w.ops.shot({ tabId: 1 })
+  assert(!log.includes('show'))
+  release()
+  await slow
+  assert.equal(log.at(-1), 'show')
+
+  // A stuck page costs a fraction of a second, not the screenshot.
+  await ready()
+  onVeil = () => new Promise(() => {})
+  const t0 = Date.now()
+  await shots.shot()
+  assert(log.includes('shot') && Date.now() - t0 < 900)
+
+  // The page jumps to a protected site while hiding or while capturing: no picture comes back.
+  let href = 'https://example.test/1'
+  const inject = w.chrome.scripting.executeScript
+  w.chrome.scripting.executeScript = async d => (d.target.allFrames ? [{ frameId: 0, result: href }] : inject(d))
+  await addProtectedSite('bank.test')
+  const jump = async (id = 1) => { href = 'https://bank.test/'; S.tabUrl.set(id, href); S.mainNavGeneration.set(id, (S.mainNavGeneration.get(id) || 0) + 1) }
+  for (const when of ['hide', 'capture']) {
+    href = 'https://example.test/1'
+    S.tabUrl.set(1, href)
+    onVeil = when === 'hide' ? () => jump() : async () => {}
+    onShot = when === 'capture' ? () => jump() : async () => {}
+    await ready()
+    await assert.rejects(w.ops.shot({ tabId: 1 }), /USER_DENIED_SENSITIVE/, when)
+    assert.equal(log.includes('shot'), when === 'capture')
+  }
+
+  // Preparation counts too: letting go or jumping away while the element is being measured.
+  onVeil = onShot = async () => {}
+  const command = w.command
+  let onMeasure
+  w.command = async (method, params) => {
+    if (method === 'Runtime.evaluate' && params.expression.includes('scrollIntoView')) { await onMeasure(); return { result: { value: { x: 0, y: 0, width: 9, height: 9 } } } }
+    return command(method, params)
+  }
+  let id = 20   // a fresh tab each time: frame lists are cached for a second
+  for (const op of ['shot', 'shotMarked']) {
+    for (const [event, error] of [[releaseTab, /放开/], [jump, /USER_DENIED_SENSITIVE/]]) {
+      href = 'https://example.test/' + ++id
+      S.tabUrl.set(id, href)
+      await ready(id)
+      onMeasure = () => event(id)
+      await assert.rejects(w.request(op, { tabId: id, selector: '#row', format: 'png' }), error, op)
+      assert(!log.includes('shot'), op)
+      assert.equal(attaches, 0, op)
+    }
+  }
+  w.command = command
+
+  // Earlier still: letting go while the protected-site gate is checking, before the operation itself starts.
+  const gate = w.chrome.scripting.executeScript
+  for (const op of ['shot', 'shotMarked', 'cdp']) {
+    href = 'https://example.test/' + ++id
+    S.tabUrl.set(id, href)
+    await ready(id)
+    let done = false
+    w.chrome.scripting.executeScript = async d => { if (d.target.allFrames && !done) { done = true; await releaseTab(id) } return gate(d) }
+    await assert.rejects(w.request(op, { tabId: id, format: 'png', ...(op === 'cdp' && { method: 'Page.captureScreenshot', params: { format: 'png' } }) }), /放开/, op)
+    assert(done && !log.includes('shot') && attaches === 0, op)
+  }
+  w.chrome.scripting.executeScript = gate
+
+  // Another ordinary page: a measured element is no longer where we measured it, a plain viewport shot is still fine.
+  const swap = tab => S.mainDocuments.set(tab, { id: 'main', loaderId: 'next' })
+  for (const op of ['shot', 'shotMarked']) {
+    for (const located of [true, false]) {
+      href = 'https://example.test/' + ++id
+      S.tabUrl.set(id, href)
+      await ready(id)
+      S.mainDocuments.set(id, { id: 'main', loaderId: 'first' })
+      w.command = async (m, p) => (p?.expression?.includes('scrollIntoView') ? { result: { value: { x: 0, y: 0, width: 9, height: 9 } } } : command(m, p))
+      onShot = async () => swap(id)
+      const take = w.request(op, { tabId: id, format: 'png', maxWidth: 0, ...(located && { selector: '#row' }) })
+      if (located) await assert.rejects(take, /页面换了/, op)
+      else assert.ok(await take, op)
+    }
+  }
+  w.command = command
+  onShot = async () => {}
+
+  // First take-over: the page is only known once attached. A jump while re-checking frames must not pass as "the same page".
+  for (const op of ['shot', 'shotMarked']) {
+    href = 'https://example.test/' + ++id
+    const tab = id
+    S.tabUrl.set(tab, href)
+    let loader = 'first', measured = false
+    const probe = w.chrome.scripting.executeScript
+    w.command = async (m, p) => {
+      if (m === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main', loaderId: loader, url: href } } }
+      if (p?.expression?.includes('scrollIntoView')) {
+        measured = true
+        S.frameGeneration.set(tab, (S.frameGeneration.get(tab) || 0) + 1)
+        return { result: { value: { x: 0, y: 0, width: 9, height: 9 } } }
+      }
+      return command(m, p)
+    }
+    w.chrome.scripting.executeScript = async d => { if (d.target.allFrames && measured) S.mainDocuments.set(tab, { id: 'main', loaderId: 'next' }); return probe(d) }
+    log.length = 0
+    await assert.rejects(w.request(op, { tabId: tab, selector: '#row', format: 'png', maxWidth: 0 }), /页面换了/, op)
+    assert(!log.includes('shot'), op)
+    w.chrome.scripting.executeScript = probe
+  }
+  w.command = command
+
+  // Letting go after the capture, while the picture is still being scaled down, must not hand it over.
+  href = 'https://example.test/' + ++id
+  S.tabUrl.set(id, href)
+  await ready(id)
+  const { createImageBitmap: bitmap, OffscreenCanvas: canvas } = globalThis
+  globalThis.OffscreenCanvas = class { getContext() { return null } }
+  let scaling = false
+  globalThis.createImageBitmap = async () => { scaling = true; await releaseTab(id); throw new Error('no canvas here') }
+  try { await assert.rejects(w.request('shotMarked', { tabId: id, format: 'jpeg', maxWidth: 100 }), /放开/) }
+  finally { Object.assign(globalThis, { createImageBitmap: bitmap, OffscreenCanvas: canvas }) }
+  assert(scaling)
+
+  // Several shots waiting on one confirmation all go through once the user allows it.
+  href = 'https://bank.test/x'
+  const bank = ++id
+  const getTab = w.chrome.tabs.get
+  w.chrome.tabs.get = async t => (t === bank ? { ...(await getTab(t)), url: href } : getTab(t))
+  w.chrome.runtime.getURL = p => 'chrome-extension://test/' + p
+  w.chrome.windows.remove = async () => {}
+  w.chrome.windows.create = async ({ url }) => {
+    const ask = new URL(url).searchParams.get('id')
+    setTimeout(() => resolveConfirmation({ id: ask, nonce: getPendingConfirm(ask).nonce, allow: true }), 5)
+    return { id: 99 }
+  }
+  S.tabUrl.set(bank, href)
+  await ready(bank)
+  const slowGate = w.chrome.scripting.executeScript
+  w.chrome.scripting.executeScript = async d => { if (d.target.allFrames) await new Promise(r => setTimeout(r, 5)); return slowGate(d) }
+  await Promise.all([1, 2, 3].map(() => w.request('shot', { tabId: bank })))
+  w.chrome.scripting.executeScript = slowGate
+  w.chrome.tabs.get = getTab
+
+  // An ordinary frame loading during two concurrent shots is not a protected site.
+  href = 'https://example.test/' + ++id
+  S.tabUrl.set(id, href)
+  await ready(id)
+  const slowInject = w.chrome.scripting.executeScript
+  w.chrome.scripting.executeScript = async d => { if (d.target.allFrames) await new Promise(r => setTimeout(r, 5)); return slowInject(d) }
+  onVeil = async () => { S.frameGeneration.set(id, (S.frameGeneration.get(id) || 0) + 1) }
+  await Promise.all([1, 2, 3].map(() => w.ops.shot({ tabId: id })))
+
+  await removeProtectedSite('bank.test')
+})
 
 test('P1-1 & P1-2: in-page cursor ignores agent input during beginAgent, clears .near after 4s, and recovers from hide()', () => {
   const h = cursorDomHarness()
@@ -762,10 +1030,10 @@ test('Review fixes: clickText virtual list removal, scrolled shot --sel clip, hu
   assert(Date.now() - tClick < 500, 'hung favicon injection must not delay click or stall queue')
   w.chrome.scripting.executeScript = origExec
 
-  // 4. v6 in-page-cursor upgrades old v5 and press/label/scroll after hide() do not cancel removal.
+  // 4. v7 in-page-cursor upgrades old v5 and press/label/scroll after hide() do not cancel removal.
   const dom = cursorDomHarness()
   const c6 = dom.window.__dshCursor
-  assert.equal(c6.version, 6)
+  assert.equal(c6.version, 7)
   c6.move(100, 100, { duration: 0 })
   c6.hide()
   c6.press()

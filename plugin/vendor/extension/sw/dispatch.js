@@ -5,6 +5,8 @@ import { getOps } from './ops.js'
 import {
   HANDOFF_LOCKED, OPEN_TRACKED, OWN_PAGE_OK, PAUSED_MSG, PAUSE_ALLOWED, QUEUED, S, TAKEOVER_OPS,
 } from './state.js'
+import { shotGuard } from './shot-guard.js'
+import { setSessionTitle } from './tabui.js'
 import { clientKey, friendly, isExtUrl, sleep, subscribe, timeLeft, track } from './util.js'
 
 function addPreHook(fn) { return subscribe(S.preHooks, fn) }
@@ -52,6 +54,12 @@ async function handle(msg) {
   const { id, op, client } = msg
   const args = { ...msg.args }
   if (['act', 'snapshotScan', 'frameObserve'].includes(op)) args.refOwner = clientKey(client)
+  if (op === 'open') args.owner = clientKey(client)
+  // 截图从收到请求这一刻就锁定控制权和页面：排队、等确认、量元素期间放开或跳走，都不能接着拍
+  delete args.guard
+  if (op === 'shot' || op === 'shotMarked' || (op === 'cdp' && args.method === 'Page.captureScreenshot')) args.guard = shotGuard(args.tabId)
+  // 按收到的先后记标题：放到排队之后再记，旧请求会把新标题改回去
+  if (client && client.title) void setSessionTitle(clientKey(client), client.title)
   const t0 = Date.now()
   // 两笔时间分开算：整次请求（DSH 那头等多久）从收到起算；操作自己的执行预算（nav 30 秒、waitFor 15 秒……）
   // 从前置闸门（受保护网站确认）放行之后才开始算 —— 用户想一想再点放行，不该把操作本身的时间吃光
@@ -139,6 +147,7 @@ async function handle(msg) {
       return OPEN_TRACKED.has(op) ? trackOpened(tabId, () => fn(args), Boolean(args.chooser)) : fn(args)
     }
     const result = await (QUEUED.has(op) || rawInput || controlledEval ? enqueue(tabId, run) : run())
+    args.guard?.alive()   // 拍完还要缩放、画编号：这会儿放开了也不把图交出去
     post({ id, ok: true, result })
     track(client, op, args, result, null, Date.now() - t0)
   } catch (e) {

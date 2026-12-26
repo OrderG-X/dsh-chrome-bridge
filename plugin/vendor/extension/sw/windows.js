@@ -52,6 +52,7 @@ function openInAgentWindow(url) {
 
 function rememberAgentTab(t) {
   S.agentTabs.add(t.id)
+  S.freshTabs.set(t.id, { wid: t.windowId, at: Date.now() })
   saveAgentWindows()
   return t
 }

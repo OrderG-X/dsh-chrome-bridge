@@ -2,6 +2,15 @@
 
 本文件汇总 `dsh-chrome-bridge` 历次正式发布记录，完整安装包与附件见 [GitHub Releases](https://github.com/OrderG-X/dsh-chrome-bridge/releases)。
 
+## [v2.3.0](https://github.com/OrderG-X/dsh-chrome-bridge/releases/tag/v2.3.0) — 不再挪动你的标签页，标签组显示会话名，操作动画升级
+
+- 修复 DSH 操作你的标签页时，标签页会被挪到别的位置、放开后也回不去的问题。现在你的标签页原地单独成组，只有 DSH 自己开的标签页才归到一起。
+- 标签组改叫「DSH · 会话名」，会话改名后跟着变；扩展弹窗里也显示会话名。拿不到会话名时仍叫「DSH 正在操作」。
+- DSH 操作页面时四边有一圈淡淡的流光，停手后自动淡掉；要点的元素会先描一圈边，光标移动更顺。截图里不会出现流光和描边，系统开了「减少动态效果」时不转动。
+- 需要更新 Chrome 扩展到 2.3.0，权限不变。只更新 DSH 插件的话，以上改动不会生效。
+
+Your tabs no longer move when DSH works in them: each one is grouped in place, and only tabs DSH opened itself are gathered into one group. Tab groups are now titled "DSH · <conversation title>" and follow renames; the extension popup shows the title too. While DSH is working, the page edge shows a soft flowing glow, the element about to be clicked is outlined, and the cursor moves more smoothly. The glow and outline are left out of screenshots, and the glow stays still when the system asks for reduced motion. Requires Chrome extension 2.3.0 (no new permissions); updating the DSH plugin alone does not enable these changes.
+
 ## [v2.2.4](https://github.com/OrderG-X/dsh-chrome-bridge/releases/tag/v2.2.4) — DSH 0.4.x 兼容性
 
 - 兼容 DSH 0.3.x / 0.4.x 两代模型请求结束事件，恢复截图过多时的自动卸图重试。已结束的成功请求及已取消的请求不会误重试。

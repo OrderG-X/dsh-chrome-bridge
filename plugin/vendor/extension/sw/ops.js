@@ -21,9 +21,10 @@ import { clickAndDownload } from './download.js'
 import { isSensitiveField, sensitiveValue } from './frames.js'
 import { buildState, diagnostics, releaseAllTabs, setOwnWindow, setPaused, setShowCursor, setCursorPace } from './popup-api.js'
 import { CHOOSER_TTL_MS, PAUSED_MSG, S } from './state.js'
+import { guardedShot, shotGuard, tellCursor } from './shot-guard.js'
 import { labels, unmarkTab } from './tabui.js'
 import { checkPath, isExtUrl, sleep, timeLeft, updateBadge, within } from './util.js'
-import { agentWindowIds, openInAgentWindow } from './windows.js'
+import { agentWindowIds, openInAgentWindow, rememberAgentTab } from './windows.js'
 
 /**
  * console / network / networkIdle 的受保护网站过滤：
@@ -252,6 +253,7 @@ const OPS = {
     try {
       if (focus !== false) await getOps().activate({ tabId })
       if (!settled) await mountHandoff(S.activeHandoff)
+      void tellCursor(Number(tabId), 'rest?.()')   // 轮到人了：光标和流光让开
       const outcome = await result
       const t = outcome.done && await chrome.tabs.get(tabId).catch(() => null)
       return { ...outcome, waitedMs: Date.now() - at, ...(outcome.done && { title: t?.title || '', url: t?.url || '' }) }
@@ -397,7 +399,7 @@ const OPS = {
     return { tabId: Number(tabId), windowId: t.windowId }
   },
 
-  async open({ url, active = false, wait = 'none', timeoutMs = 30000, receipt = false }) {
+  async open({ url, active = false, wait = 'none', timeoutMs = 30000, receipt = false, owner }) {
     const phase = waitPhase(wait)
     const deadline = Date.now() + timeoutMs
     // 相对地址会被 tabs.create 按扩展自己的地址补全（example.com → chrome-extension://…/example.com），只收完整网址
@@ -409,7 +411,9 @@ const OPS = {
     const dest = waited ? 'about:blank' : url
     const startReleaseAll = S.releaseAllEpoch
     if (waited && S.paused) throw new Error(PAUSED_MSG)
-    const t = own ? await openInAgentWindow(dest) : await chrome.tabs.create({ url: dest, active: !!active })
+    const t = own ? await openInAgentWindow(dest) : rememberAgentTab(await chrome.tabs.create({ url: dest, active: !!active }))
+    if (S.releaseAllEpoch !== startReleaseAll) S.freshTabs.delete(t.id)   // 开页途中用户点了全部放开
+    if (owner) S.tabSessions.set(t.id, owner)   // 导航会触发接管和分组，先记下是哪个会话开的
     const startEpoch = S.controlEpoch.get(t.id) || 0
     const out = own ? { tabId: t.id, url: t.pendingUrl || t.url || url || '', window: 'agent' } : { tabId: t.id, url: t.url }
     if (waited) {
@@ -569,7 +573,7 @@ const OPS = {
     return { value, controlEpoch: startEpoch, navGeneration: S.mainNavGeneration.get(id) || 0 }
   },
 
-  async cdp({ tabId, method, params, timeoutMs, controlEpoch, noReattach = false, releaseOnlyForAttachSeq }) {
+  async cdp({ tabId, method, params, timeoutMs, controlEpoch, noReattach = false, releaseOnlyForAttachSeq, guard = shotGuard(tabId) }) {
     const id = Number(tabId)
     if (Number.isInteger(releaseOnlyForAttachSeq) && method === 'Input.dispatchMouseEvent' && params?.type === 'mouseReleased') {
       const startReleaseAll = S.releaseAllEpoch
@@ -624,7 +628,9 @@ const OPS = {
       await fg.verifyFrames()
       return { result: await send(tabId, method, params || {}, timeoutMs, fg.pGuard, meta), attachSeq: meta.attachSeq || 0, controlEpoch: S.controlEpoch.get(id) || 0 }
     }
-    return { result: await send(tabId, method, params || {}, timeoutMs, check, meta), attachSeq: meta.attachSeq || 0, controlEpoch: S.controlEpoch.get(id) || 0 }
+    const run = (check2 = check) => send(tabId, method, params || {}, timeoutMs, check2, meta)
+    const shoot = () => guardedShot(guard, () => run(() => { check?.(); guard.alive() }))
+    return { result: await (method === 'Page.captureScreenshot' ? shoot() : run()), attachSeq: meta.attachSeq || 0, controlEpoch: S.controlEpoch.get(id) || 0 }
   },
 
   async historyNav({ tabId, action, controlEpoch, noReattach = false, timeoutMs = 20000 }) {
@@ -1588,12 +1594,14 @@ const OPS = {
     })
   },
 
-  async shot({ tabId, format = 'png', quality, full = false, selector, timeoutMs }) {
+  async shot({ tabId, format = 'png', quality, full = false, selector, timeoutMs, guard = shotGuard(tabId) }) {
+    guard.alive()
     const deadline = timeoutMs && Date.now() + timeoutMs
     const params = { format, captureBeyondViewport: !!full }
     if (format === 'jpeg' && quality) params.quality = quality
     let clip = null
     if (selector) {
+      await guard.lockPage(deadline && timeLeft(deadline))
       const rect = await evaluate(tabId, `(() => {
         const el = document.querySelector(${JSON.stringify(selector)});
         if (!el) return null;
@@ -1614,13 +1622,13 @@ const OPS = {
           requestAnimationFrame(() => requestAnimationFrame(finish));
           setTimeout(finish, 120);
         });
-      })()`, false, timeoutMs)
+      })()`, false, deadline && timeLeft(deadline), guard.alive)
       if (!rect) throw new Error(`没找到元素: ${selector}`)
       clip = { x: rect.x, y: rect.y, width: rect.width, height: rect.height, scale: 1 }
       params.clip = clip
       params.captureBeyondViewport = false
     }
-    const r = await send(tabId, 'Page.captureScreenshot', params, deadline && timeLeft(deadline))
+    const r = await guardedShot(guard, () => send(tabId, 'Page.captureScreenshot', params, deadline && timeLeft(deadline), guard.alive), !!clip)
     const t = await chrome.tabs.get(Number(tabId)).catch(() => null)
     return { data: r.data, format, url: t && t.url, title: t && t.title, full: !!full, clip }
   },

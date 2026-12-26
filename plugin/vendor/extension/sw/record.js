@@ -2,6 +2,7 @@ import { ensure, evaluate, onCdpEvent, onTabDetached, send, shouldKeepAlive } fr
 import { areAllFramesAllowed, hasProtectedSites, isUrlAllowed } from './confirm.js'
 import { buildContactSheet, decodeFramesToRgb, downscaleBitmap, drawMarks, imageDimensions, base64ToBytes } from './imaging.js'
 import { registerOps } from './ops.js'
+import { guardedShot, shotGuard } from './shot-guard.js'
 import { sleep, timeLeft } from './util.js'
 
 const MAX_FRAMES = 120
@@ -59,12 +60,14 @@ function normalizeFormat(format) {
   throw new Error('SHOT_FORMAT')
 }
 
-async function shotMarked({ tabId, format = 'jpeg', quality = 75, full = false, selector, maxWidth = 1280, marks = null, viewportWidth = null, timeoutMs }) {
+async function shotMarked({ tabId, format = 'jpeg', quality = 75, full = false, selector, maxWidth = 1280, marks = null, viewportWidth = null, timeoutMs, guard = shotGuard(tabId) }) {
+  guard.alive()
   const deadline = timeoutMs && Date.now() + timeoutMs
   const type = normalizeFormat(format)
   const params = { format: type, captureBeyondViewport: !!full }
   if (type === 'jpeg') params.quality = Math.max(1, Math.min(100, Math.round(Number(quality) || 75)))
   let clip = null
+  if (selector || (Array.isArray(marks) && marks.length)) await guard.lockPage(deadline && timeLeft(deadline))
   if (selector) {
     const rect = await evaluate(tabId, `(() => {
       const el = document.querySelector(${JSON.stringify(selector)});
@@ -85,7 +88,7 @@ async function shotMarked({ tabId, format = 'jpeg', quality = 75, full = false, 
         requestAnimationFrame(() => requestAnimationFrame(finish));
         setTimeout(finish, 120);
       });
-    })()`, false, deadline && timeLeft(deadline))
+    })()`, false, deadline && timeLeft(deadline), guard.alive)
     if (!rect) throw new Error('SHOT_SELECTOR_NOT_FOUND')
     clip = { x: rect.x, y: rect.y, width: rect.width, height: rect.height, scale: 1 }
     params.clip = clip
@@ -99,7 +102,7 @@ async function shotMarked({ tabId, format = 'jpeg', quality = 75, full = false, 
       scrollX: window.scrollX || window.pageXOffset || 0,
       scrollY: window.scrollY || window.pageYOffset || 0,
       pageWidth: Math.max(window.innerWidth, document.documentElement ? document.documentElement.scrollWidth : 0),
-    }))()`, false, deadline && timeLeft(deadline)).catch(() => null)
+    }))()`, false, deadline && timeLeft(deadline), guard.alive).catch(() => null)
     if (view && full) {
       shiftedMarks = shiftedMarks.map(mark => ({ ...mark, x: Number(mark.x) + (Number(view.scrollX) || 0), y: Number(mark.y) + (Number(view.scrollY) || 0) }))
       if (!(vw > 0)) vw = Number(view.pageWidth) || Number(view.innerWidth) || null
@@ -107,7 +110,7 @@ async function shotMarked({ tabId, format = 'jpeg', quality = 75, full = false, 
       vw = Number(view.innerWidth) || null
     }
   }
-  const r = await send(tabId, 'Page.captureScreenshot', params, deadline && timeLeft(deadline))
+  const r = await guardedShot(guard, () => send(tabId, 'Page.captureScreenshot', params, deadline && timeLeft(deadline), guard.alive), !!(clip || shiftedMarks))
   const mime = type === 'png' ? 'image/png' : 'image/jpeg'
   const original = { data: r.data, width: 0, height: 0, mime, format: type }
   let rawBytes = null

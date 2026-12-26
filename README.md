@@ -36,7 +36,7 @@
 
 ![the in-page cursor driving a real page](assets/cursor-demo.gif)
 
-<sub>Every click flies a cursor to the target and labels what it is doing. It renders *inside the page*, so it lands in screenshots too — you and the model look at the same picture.</sub>
+<sub>Every click flies a cursor to the target and labels what it is doing. While it works, the page edge shows a soft glow and the element about to be clicked is outlined. The cursor *does* appear in screenshots; the glow and outline don't, so they never get in the model's way.</sub>
 
 ## v2.2.0
 
@@ -76,7 +76,7 @@ Three things make the difference:
 
 - 🔌 **Native messaging, not a port.** The extension talks to a local Node host over Chrome's native messaging pipe; the CLI reaches the host through a `0600` Unix socket guarded by a token. No TCP port to scan, no origin to spoof.
 - 🎯 **`chrome.debugger`, not injected scripts.** Clicks and keystrokes are dispatched as real CDP `Input.*` events, so they carry a user gesture — popups open, focus works, and sites that reject synthetic events behave normally. Screenshots, network, console and raw CDP come for free.
-- 👀 **A cursor the human can see.** A translucent light-blue arrow with a "🌐 DSH" name tag glides along a gentle arc to the target; the tag says what it is doing (click / type / drag / scroll) and each click leaves a soft ripple. It shares one style with the desktop cursor of [dsh-mac-computer-use](https://github.com/OrderG-X/dsh-mac-computer-use) (solid there, with a monitor icon), so you can tell at a glance whether the work is in the browser or on the desktop. It sits above modals and fullscreen, and picks up where it was after a navigation. Because it is rendered inside the page, **it appears in screenshots**.
+- 👀 **A cursor the human can see.** A translucent blue arrow with a "🌐 DSH" name tag glides along a gentle arc to the target; the tag says what it is doing (click / type / drag / scroll) and each click leaves a soft ripple. It shares one style with the desktop cursor of [dsh-mac-computer-use](https://github.com/OrderG-X/dsh-mac-computer-use) (solid there, with a monitor icon), so you can tell at a glance whether the work is in the browser or on the desktop. It sits above modals and fullscreen, and picks up where it was after a navigation. Because it is rendered inside the page, **it appears in screenshots**.
 
 ## 🏗 Architecture
 
@@ -189,9 +189,9 @@ Restart DSH after changing it — the descriptions are part of the context a ses
 - **Every action reports what changed and auto-observes compact diffs.** `click`, `input`, `fill`, `nav`, `drag` and `batch` default to `observe="diff"`, returning a compact change summary plus incremental page diff on same-origin non-protected pages without dialogs — eliminating follow-up `browser_read` turns.
 - **New pages open in their own Chrome window.** Pages the agent opens go into a separate "work" window of the same Chrome profile, so your logins are all there, but your own window gets no new tabs and keeps focus; the window opens in the background and later pages join it. Close it whenever you like — the next page opens a new one. Prefer background tabs in your current window? Turn off *Open new pages in a separate window* in the panel or the DSH settings card (`cb window off`).
 - **The agent never falls back to the tab you are looking at.** A `browser_*` call without `tab` keeps using the tab that session opened or last named; if there is none it fails and says so. Acting on your current tab takes an explicit `tab="active"`.
-- Every tab the agent touches **joins a blue tab group titled "DSH at work"** ("DSH 正在操作" / "DSH работает" in a Chinese / Russian Chrome; pinned tabs and tabs already in one of your groups are left where they are), and the group is taken apart the moment it lets go — after 5 minutes idle, on `cb detach`, if the tab is closed, or if you press *Cancel* on Chrome's debugging banner (which pauses the bridge).
+- Every tab the agent touches **gets a tab group titled "DSH · <conversation title>"** ("DSH at work" when there is no title). Your own tabs are grouped in place and never move; only tabs the agent opened are gathered together, and pinned tabs or tabs already in one of your groups are left alone. The group is taken apart the moment it lets go — after 5 minutes idle, on `cb detach`, if the tab is closed, or if you press *Cancel* on Chrome's debugging banner (which pauses the bridge).
 - The little mouse (favicon + toolbar icon) means **there is actually a cursor in that page**: it lights up when the agent draws its on-page cursor (clicking, typing), and goes away when that cursor is hidden, the page navigates, or the agent lets go. Reading a page never lights it up.
-- Inside the page, the on-page cursor draws every click, keystroke, drag and scroll — and it appears in screenshots, so you and the model see the same picture. Choose **Fast (default, visible cursor without delaying clicks) / Smooth (waits for glide) / Off** in the panel. Password fields only ever show dots.
+- Inside the page, the on-page cursor draws every click, keystroke, drag and scroll — and it appears in screenshots (the edge glow and target outline don't). Choose **Fast (default, visible cursor without delaying clicks) / Smooth (waits for glide) / Off** in the panel. Password fields only ever show dots.
 
 ### 🛠 From source (development)
 

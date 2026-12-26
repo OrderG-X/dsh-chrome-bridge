@@ -760,7 +760,7 @@ function who(s) {
   if (s.kind === 'other') return { tile: '<span class="tile orange">' + ICON.question + '</span>', name: esc(T('unknown')) }
   return {
     tile: '<span class="tile blue">' + ICON.bubble + '</span>',
-    name: s.session ? `<span title="${esc(s.session)}">${esc(T('conv', { i: shortId(s.session) }))}</span>` : esc(T('dshApp')),
+    name: s.session ? `<span title="${esc(s.session)}">${esc(s.title || T('conv', { i: shortId(s.session) }))}</span>` : esc(T('dshApp')),
   }
 }
 

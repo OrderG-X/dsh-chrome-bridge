@@ -250,6 +250,15 @@ export function setProjections(value) {
   projections = value
 }
 
+/** 会话在 DSH 里显示的标题（title 投影）；还没起名、宿主没这个投影就是空串。扩展拿它给标签组起名 */
+export function sessionTitle(exec) {
+  const session = exec && exec.agent && exec.agent.session
+  try {
+    const title = projections && session && projections.stateOf(session, 'title')
+    return typeof title === 'string' ? title.trim().slice(0, 120) : ''
+  } catch { return '' }
+}
+
 /**
  * 会话现在的工作目录：先看 DSH 的 workingDirectory 投影（会话里切过目录就是新的），没有再用会话头里
  * 建会话时的目录。都拿不到返回空串。写法同 dsh-video-preview 的 sessionCwd。

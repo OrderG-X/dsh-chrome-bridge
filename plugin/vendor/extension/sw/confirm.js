@@ -397,10 +397,13 @@ async function frameUrls(tabId, fresh = false, attempt = 0) {
   // Detached tabs have no CDP invalidation stream. Never reuse their observations.
   if (!S.attached.has(tabId)) return probeFrameUrls(tabId)
   const prior = C.frameCache.get(tabId)
-  if (!fresh && prior && prior.expires > Date.now()) return prior.promise
-  const entry = { expires: Date.now() + 1000 }
+  // fresh 也可以搭正在进行的那次：查的途中框架一变，这一条就被删掉重查，不会拿到旧的。
+  // 各查各的反而会互相顶掉，几个请求一起来时把正常页面误判成「无法核实」
+  if (prior && (prior.running || (!fresh && prior.expires > Date.now()))) return prior.promise
+  const entry = { expires: Date.now() + 1000, running: true }
   C.frameCache.set(tabId, entry)
   entry.promise = probeFrameUrls(tabId).then(result => {
+    entry.running = false
     if (C.frameCache.get(tabId) !== entry) {
       return attempt < 1 ? frameUrls(tabId, true, attempt + 1) : { ok: false, urls: [] }
     }

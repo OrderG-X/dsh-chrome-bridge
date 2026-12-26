@@ -9,7 +9,7 @@ import { handleRuntimeMessage, releaseAllTabs, restorePrefs, setPaused } from '.
 import { initProfile } from './profile.js'
 import { initRecord } from './record.js'
 import { S } from './state.js'
-import { reconcileGroups, restoreGroups } from './tabui.js'
+import { reconcileGroups, restoreGroups, forgetGroup, traceTab } from './tabui.js'
 import { log, notify, updateBadge } from './util.js'
 import { maybeOpenWelcome } from './welcome.js'
 import { forgetAgentWindow, restoreWindows, saveAgentWindows } from './windows.js'
@@ -72,6 +72,7 @@ export function boot() {
   chrome.tabs.onUpdated.addListener((id, change, tab) => {
     const url = tab?.url || tab?.pendingUrl || change?.url
     if (url) S.tabUrl.set(id, url)
+    if (change?.url) traceTab(id, change.url)
     if (change.status === 'complete') refreshControls(id)
     rememberTab(tab, false)
     notify(S.tabUpdated, id, change, tab)
@@ -104,11 +105,11 @@ export function boot() {
     S.choosers.delete(tabId)
     S.chooserSkip.delete(tabId)
     failLoadWaiter(tabId, '标签页在加载中被关掉了')
+    S.freshTabs.delete(tabId)
     if (S.agentTabs.delete(tabId)) saveAgentWindows()
   })
-  chrome.tabGroups.onRemoved?.addListener(({ id }) => {
-    if (S.ownedGroupIds.delete(id)) chrome.storage?.session?.set({ ownedGroupIds: [...S.ownedGroupIds] }).catch(e => log(String(e)))
-    for (const [key, gid] of S.ourGroup) if (gid === id) S.ourGroup.delete(key)
+  chrome.tabGroups.onRemoved?.addListener((g) => {
+    void forgetGroup(g)
   })
   chrome.windows.onRemoved.addListener((windowId) => {
     forgetAgentWindow(windowId)   // 干活窗口被关了：下次新开页再开一个

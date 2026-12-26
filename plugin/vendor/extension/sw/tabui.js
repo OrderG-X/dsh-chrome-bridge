@@ -23,6 +23,126 @@ const labels = {
   ru: { click: 'Нажатие', type: 'Ввод', hover: 'Наведение', up: 'Прокрутка вверх', down: 'Прокрутка вниз', handoff: 'Управление передано вам', done: 'Готово' },
 }
 const OUR_GROUP_TITLES = new Set([...Object.values(GROUP_TITLES), 'DSH agent 正在操作'])
+const NAMED_PREFIX = 'DSH · '
+const TITLE_MAX = 24
+const RESTORE_MS = 60_000 // 浏览器打开后多久之内，还可能有上次的标签组被恢复出来
+const FRESH_MS = 60_000   // 刚开的标签页多久之内还能归到会话的组里：再久，用户可能已经在用它了
+
+/** 指纹：组名和网址存盘只为日后认出自己的组，不留明文 */
+function markOf(text) {
+  let a = 0xdeadbeef, b = 0x41c6ce57
+  for (const ch of String(text)) {
+    const c = ch.codePointAt(0)
+    a = Math.imul(a ^ c, 2654435761)
+    b = Math.imul(b ^ c, 1597334677)
+  }
+  return (a >>> 0).toString(36) + '-' + (b >>> 0).toString(36)
+}
+
+/**
+ * 是不是我们建的组。名字不能当凭据（用户也会起「DSH · xx」，甚至跟会话同名），要对得上记录：
+ *   · 这次运行里建的：groupRecords
+ *   · 扩展重载过（组编号不变）：编号和组名都对得上
+ *   · 浏览器重启过（组编号全换了）：组名对得上，而且里面每一页都是当时那个组里的。
+ *     只在浏览器刚打开、旧标签页正在恢复的那一分钟里这么认，过后旧编号的痕迹全部作废（见 clearLeftovers）
+ * 对不上就当用户的，不碰。
+ */
+function isOurGroup(g, tabs = []) {
+  if (S.groupRecords.has(g.id) || OUR_GROUP_TITLES.has(g.title)) return true
+  const mark = markOf(g.title)
+  if (S.groupTraces.get(g.id)?.mark === mark) return true
+  if (!tabs.length || Date.now() >= S.restoreUntil) return false
+  // 几条都对得上时挑网址最少的：最贴近这个组，别占了别的组那条
+  const [restored] = [...S.groupTraces].filter(([, t]) => t.mark === mark &&
+    tabs.every(tab => t.urls.includes(markOf(tab.url || tab.pendingUrl || '')))).sort((a, b) => a[1].urls.length - b[1].urls.length)
+  if (!restored) return false
+  // 恢复出来的组换了编号：痕迹跟着搬过去，组拆掉时才清得掉，不会再拿它去认用户后来建的同名组
+  const [oldId, trace] = restored
+  S.groupTraces.delete(oldId)
+  void saveTrace(g.id, trace)
+  return true
+}
+
+function saveTrace(gid, trace) {
+  S.groupTraces.delete(gid)
+  S.groupTraces.set(gid, trace)
+  if (S.groupTraces.size > 32) S.groupTraces.delete(S.groupTraces.keys().next().value)
+  return saveTraces()
+}
+
+/**
+ * 组没了：记录和痕迹一起忘掉，用户以后自己建个同名的才不会被认错。
+ * 窗口也跟着没了的不算（多半是在退浏览器，下次打开这个组会被恢复出来，得靠痕迹认）。
+ */
+async function forgetGroup({ id, windowId }) {
+  await S.groupsReady   // 等恢复完再删：不然刚删掉又被读回来
+  if (S.groupRecords.delete(id)) saveGroupRecords()
+  if (!S.groupTraces.has(id) || !await chrome.windows.get(windowId).then(() => true, () => false)) return
+  S.groupTraces.delete(id)
+  await saveTraces()
+}
+
+const saveTraces = () => Promise.resolve(chrome.storage?.local?.set({ groupTraces: [...S.groupTraces] })).catch(e => log(String(e)))
+
+/** 组里的标签页换了网址：记进它那个组的痕迹 */
+function traceTab(tabId, url) {
+  const gid = S.groupedTabs.get(Number(tabId))
+  const trace = S.groupTraces.get(gid)
+  const mark = markOf(url || '')
+  if (!trace || !url || trace.urls.at(-1) === mark) return
+  void saveTrace(gid, { ...trace, urls: [...trace.urls.filter(u => u !== mark), mark].slice(-20) })
+}
+
+function saveGroupRecords() {
+  chrome.storage?.session?.set({ groupRecords: [...S.groupRecords] }).catch(e => log(String(e)))
+}
+
+/** 会话标题收拾成标签组放得下的一行；没有就回空串 */
+function cleanSessionTitle(raw) {
+  const s = typeof raw === 'string' ? raw.replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').trim() : ''
+  const chars = [...s]
+  return chars.length > TITLE_MAX ? chars.slice(0, TITLE_MAX - 1).join('').trimEnd() + '…' : s
+}
+
+/**
+ * 给我们的组写上名字。用户手改过（现在的名字不是我们上次写的）就听用户的，以后都不动。
+ * 同一个组排队写：两次改名撞在一起时，才不会把自己刚写的当成用户改的。
+ */
+function nameGroup(gid, color) {
+  const write = async () => {
+    const rec = S.groupRecords.get(gid)
+    if (!rec) return
+    // 每次动手前都看一眼现在的名字：不是我们上次写的（新建的组上次是空名），就是用户改过
+    const untouched = async () => ((await chrome.tabGroups.get(gid)).title || '') === rec.title
+    if (!await untouched()) return
+    const name = S.sessionTitles.get(rec.key)
+    const title = name ? NAMED_PREFIX + name : rec.title || GROUP_TITLES[S.UI_LANG]
+    if (title === rec.title && !color) return
+    const mark = markOf(title)
+    const trace = S.groupTraces.get(gid)
+    if (name && trace?.mark !== mark) {
+      await saveTrace(gid, { mark, urls: trace?.urls || [] })
+      if (!await untouched()) return   // 存盘那一下用户正好改了名
+    }
+    await chrome.tabGroups.update(gid, { title, ...(color && { color }) })
+    rec.title = title
+    saveGroupRecords()
+  }
+  const next = (S.titleQueues.get(gid) || Promise.resolve()).then(write).catch(() => {})
+  S.titleQueues.set(gid, next)
+  return next.finally(() => { if (S.titleQueues.get(gid) === next) S.titleQueues.delete(gid) })
+}
+
+/** 记下会话标题；变了（刚起好名、用户改了名）就把这个会话已有的组一起改名 */
+async function setSessionTitle(sessionKey, raw) {
+  const name = cleanSessionTitle(raw)
+  if (!name || S.sessionTitles.get(sessionKey) === name) return
+  S.sessionTitles.delete(sessionKey)
+  S.sessionTitles.set(sessionKey, name)
+  if (S.sessionTitles.size > 256) S.sessionTitles.delete(S.sessionTitles.keys().next().value)
+  await S.groupsReady
+  await Promise.all([...S.groupRecords].filter(([, r]) => r.key === sessionKey).map(([gid]) => nameGroup(gid)))
+}
 const CURSOR_TAB_TITLE = {
   zh: 'DSH 正在操作这个标签页（页面里有它的光标）',
   en: 'DSH is working in this tab (its cursor is on the page)',
@@ -85,21 +205,37 @@ async function markTab(tabId) {
 }
 
 /**
- * 同一个窗口里的受控标签页共用**同一个组**（不然同时操作 3 个标签页会出现 3 个同名蓝组）。
- * 优先复用：内存里记的组 id → 按标题找本窗口现成的组 → 都没有才新建。
+ * Chrome 的组必须连在一起：把标签页加进现成的组，它就会被挪到那个组旁边，松手也回不到原位。所以分两种：
+ *   · DSH 刚开的、或在 DSH 干活窗口里的它自己的标签页：同一个窗口、同一个会话共用一个组
+ *   · 其余的（用户的标签页，也包括 DSH 开过、后来用户自己在用的）：原地单独成组，绝不加进别的组，位置一格都不动
  * 用户自己固定的、已经在用户自己分组里的标签页不动：分组会取消固定、把它挪出原来的组，松手时也还原不回去。
  */
 const groupColors = ['blue', 'cyan', 'purple', 'green', 'orange', 'pink']
 
 function restoreGroups() {
   S.UI_LANG = readLanguage()
-  S.groupsReady = chrome.storage?.session?.get('ownedGroupIds').then(v => {
-    for (const id of v.ownedGroupIds || []) S.ownedGroupIds.add(id)
-  }).catch(() => {})
+  const read = (area, key) => Promise.resolve(area?.get(key)).then(v => (Array.isArray(v?.[key]) ? v[key] : [])).catch(() => [])
+  S.groupsReady = Promise.all([
+    read(chrome.storage?.session, 'groupRecords').then(list => {
+      for (const [gid, rec] of list) {
+        S.groupRecords.set(gid, rec)
+        if (rec.color) S.sessionColors.set(rec.key, rec.color)
+      }
+    }),
+    Promise.resolve(chrome.storage?.session?.get('restoreUntil')).then(async v => {
+      S.restoreUntil = v?.restoreUntil || Date.now() + RESTORE_MS
+      if (v?.restoreUntil) return
+      await chrome.storage?.session?.set({ restoreUntil: S.restoreUntil })
+      // 旧标签页可能比我们晚恢复：过一会儿再收一次，时间到了作废旧痕迹
+      for (const ms of [15_000, RESTORE_MS + 100]) setTimeout(() => clearLeftovers().catch(e => log(String(e))), ms)?.unref?.()
+    }).catch(() => {}),
+    read(chrome.storage?.local, 'groupTraces').then(list => { for (const [gid, t] of list) if (Array.isArray(t?.urls)) S.groupTraces.set(gid, t) }),
+  ])
 }
 
 async function ensureGroup(tabId, sessionKey = 'cli') {
   await S.groupsReady
+  await S.agentWindowReady
   if (!S.sessionColors.has(sessionKey)) S.sessionColors.set(sessionKey, sessionKey === 'cli' ? 'blue' : groupColors[S.sessionColors.size % groupColors.length])
   const color = S.sessionColors.get(sessionKey)
   const id = Number(tabId)
@@ -118,41 +254,42 @@ async function ensureGroup(tabId, sessionKey = 'cli') {
 async function groupInWindow(id, wid, sessionKey, color) {
   const tab = typeof chrome.tabs?.get === 'function' ? await chrome.tabs.get(id).catch(() => null) : null
   if (!tab || tab.pinned || tab.windowId !== wid) return
-  const key = wid + '/' + sessionKey
+  const fresh = S.freshTabs.get(id)
+  S.freshTabs.delete(id)
   if (tab.groupId >= 0) {
     let g = null
     try { g = await chrome.tabGroups.get(tab.groupId) } catch {}
-    if (!g || (!OUR_GROUP_TITLES.has(g.title) && !S.ownedGroupIds.has(g.id))) return   // 用户自己的组
-    S.groupedTabs.set(id, tab.groupId)            // 本来就在我们的组里（worker 重启过之类）
-    S.ourGroup.set(key, tab.groupId)
+    if (!g || !isOurGroup(g)) return              // 用户自己的组
+    S.groupedTabs.set(id, g.id)                   // 本来就在我们的组里（worker 重启过之类）
+    if (!S.groupRecords.has(g.id)) S.groupRecords.set(g.id, { key: sessionKey, title: g.title || '', color: g.color, join: false })
+    await nameGroup(g.id)
+    traceTab(id, tab.url)
     return
   }
-  const candidates = []
-  if (S.ourGroup.has(key)) candidates.push(S.ourGroup.get(key))
-  try {
-    // 只找本窗口的：按标题跨窗口复用，会把标签页拽到别的窗口去
-    for (const g of await chrome.tabGroups.query({ windowId: wid })) {
-      if ((S.ownedGroupIds.has(g.id) || OUR_GROUP_TITLES.has(g.title)) && (g.color || 'blue') === color && !candidates.includes(g.id)) candidates.push(g.id)
+  const join = S.agentTabs.has(id) &&
+    (Object.values(S.agentWindows).includes(wid) || (!!fresh && fresh.wid === wid && Date.now() - fresh.at < FRESH_MS))
+  if (join) {
+    // 只认记录里这个会话的组，不按组名找：两个会话可能重名，用户也可能起一样的名字
+    for (const [gid, rec] of S.groupRecords) {
+      if (rec.key !== sessionKey || !rec.join) continue
+      try {
+        if ((await chrome.tabGroups.get(gid)).windowId !== wid) continue   // 组被拖去了别的窗口
+        await chrome.tabs.group({ tabIds: [id], groupId: gid })
+        S.groupedTabs.set(id, gid)
+        await nameGroup(gid)
+        traceTab(id, tab.url)
+        return
+      } catch {}
     }
-  } catch {}
-  for (const gid of candidates) {
-    try {
-      if ((await chrome.tabGroups.get(gid)).windowId !== wid) continue   // 记着的组被拖去了别的窗口
-      await chrome.tabs.group({ tabIds: [id], groupId: gid })
-      S.groupedTabs.set(id, gid)
-      S.ourGroup.set(key, gid)
-      await chrome.tabGroups.update(gid, { title: GROUP_TITLES[S.UI_LANG], color })
-      return
-    } catch {}
   }
   try {
     // 新建的组一定要指明在它自己的窗口：不写的话 Chrome 建在「当前窗口」，会把别的窗口里的标签页（比如干活窗口里的）拽过来
     const gid = await chrome.tabs.group({ tabIds: [id], createProperties: { windowId: wid } })
-    S.ownedGroupIds.add(gid)
-    await chrome.storage?.session?.set({ ownedGroupIds: [...S.ownedGroupIds] }).catch(e => log(String(e)))
+    S.groupRecords.set(gid, { key: sessionKey, title: '', color, join })
+    saveGroupRecords()
     S.groupedTabs.set(id, gid)
-    S.ourGroup.set(key, gid)
-    await chrome.tabGroups.update(gid, { title: GROUP_TITLES[S.UI_LANG], color })
+    await nameGroup(gid, color)
+    traceTab(id, tab.url)
   } catch (e) {
     console.log('[dsh-bridge] 分组失败（不影响干活）:', String(e && e.message || e))
   }
@@ -162,6 +299,7 @@ async function unmarkTab(tabId) {
   const id = Number(tabId)
   const epoch = S.tabEpoch.get(id) || 0      // 竞态守卫：await 期间如果有新的 mark，就放弃这次 unmark
   updateBadge()
+  S.freshTabs.delete(id)        // 放开过就当用户的标签页，再接手也不挪
   S.cursorReady.delete(id)      // 必修：不清的话，松手后小鼠标灭了就再也不亮（页面里的光标其实还在）
   S.cursorPos.delete(id)        // 松手后再接手，光标从新目标处冒出来，不从老地方飞
   S.pageAgentUntil.delete(id)
@@ -175,6 +313,29 @@ async function unmarkTab(tabId) {
     // 用户中途把它拖进了自己的组：那是用户的组，别拆
     if ((await chrome.tabs.get(id)).groupId === gid) await chrome.tabs.ungroup([id])
   } catch {}
+}
+
+/** 我们的组里已经没在控制的标签页：拆出来，不留孤儿组 */
+async function clearLeftovers(attachedIds = new Set()) {
+  const groups = await chrome.tabGroups.query({})
+  if (Date.now() >= S.restoreUntil) {
+    const live = new Set(groups.map(g => g.id))
+    const stale = [...S.groupTraces.keys()].filter(gid => !live.has(gid))
+    for (const gid of stale) S.groupTraces.delete(gid)
+    if (stale.length) await saveTraces()
+  }
+  for (const g of groups) {
+    const tabs = await chrome.tabs.query({ groupId: g.id })
+    if (!isOurGroup(g, tabs)) continue
+    for (const t of tabs) {
+      if (attachedIds.has(t.id)) {
+        S.groupedTabs.set(t.id, g.id)
+      } else if (!S.attached.has(t.id)) {   // 重新确认一次：启动瞬间并发进来的 op 别被误拆
+        S.groupedTabs.set(t.id, g.id)       // 先认领，unmarkTab 才会真的去拆
+        await unmarkTab(t.id)
+      }
+    }
+  }
 }
 
 /**
@@ -203,18 +364,7 @@ async function reconcileGroups() {
       await installInputListener(id)
     }
     updateBadge()
-    const groups = (await chrome.tabGroups.query({})).filter(g => S.ownedGroupIds.has(g.id) || OUR_GROUP_TITLES.has(g.title))
-    for (const g of groups) {
-      const tabs = await chrome.tabs.query({ groupId: g.id })
-      for (const t of tabs) {
-        if (attachedIds.has(t.id)) {
-          S.groupedTabs.set(t.id, g.id)
-        } else if (!S.attached.has(t.id)) {   // 重新确认一次：启动瞬间并发进来的 op 别被误拆
-          S.groupedTabs.set(t.id, g.id)       // 先认领，unmarkTab 才会真的去拆
-          await unmarkTab(t.id)
-        }
-      }
-    }
+    await clearLeftovers(attachedIds)
   } catch (e) {
     console.log('[dsh-bridge] 分组对账失败（不影响干活）:', String(e && e.message || e))
   }
@@ -223,5 +373,5 @@ async function reconcileGroups() {
 export {
   GROUP_TITLES, labels, OUR_GROUP_TITLES, CURSOR_TAB_TITLE, CURSOR_ICON, CURSOR_FAVICON,
   IDLE_ICON, setTabFavicon, markTab, groupColors, restoreGroups, ensureGroup, groupInWindow,
-  unmarkTab, reconcileGroups,
+  unmarkTab, reconcileGroups, setSessionTitle, forgetGroup, traceTab,
 }
