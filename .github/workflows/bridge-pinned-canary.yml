@@ -29,9 +29,8 @@ jobs:
           set -eu
           node scratch/check-ext-version.mjs
           mkdir -p "$RUNNER_TEMP/bridge-pkg-audit"
-          dir="$(node -e "console.log(require('os').tmpdir().replace(/\\\\/g,'/'))")"
           npm pack dsh-chrome-bridge@2.3.0 --registry=https://registry.npmjs.org --pack-destination "$RUNNER_TEMP/bridge-pkg-audit" --silent
-          tar -xzf "$RUNNER_TEMP/bridge-pkg-audit/dsh-chrome-bridge-2.3.0.tgz" -C "$RUNNER_TEMP/bridge-pkg-audit"
+          (cd "$RUNNER_TEMP/bridge-pkg-audit" && tar -xzf dsh-chrome-bridge-2.3.0.tgz)
           node --input-type=commonjs -e "const fs=require('fs'),p=require('path'),assert=require('assert'),base=p.join(process.env.RUNNER_TEMP,'bridge-pkg-audit','package');let n=0;function walk(rel){for(const d of fs.readdirSync(p.join(base,rel),{withFileTypes:true})){const r=p.join(rel,d.name);if(d.isDirectory())walk(r);else {const a=fs.readFileSync(p.join(base,r)),b=fs.readFileSync(p.join('plugin',r));if(!a.equals(b)){const norm=x=>x.toString('utf8').replace(/\\r\\n/g,'\\n');assert(!a.includes(0)&&norm(a)===norm(b),'npm/source mismatch: '+r);}n++;}}} walk('');console.log('Published package files verified: '+n);"
       - name: Pinned DSH user installation, browser extension handshake and loopback page readback
         shell: bash
