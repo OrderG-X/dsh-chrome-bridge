@@ -1,0 +1,45 @@
+name: Chrome Bridge 2.3.0 pinned host compatibility
+on:
+  push:
+    branches: [compat/bridge-alpha2-20261226]
+    paths: ['.github/workflows/bridge-pinned-canary.yml']
+permissions:
+  contents: read
+jobs:
+  canary:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+        host: [0.4.0-alpha.2, 0.3.0-rc.5]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    name: ${{ matrix.os }} / DSH ${{ matrix.host }} / Chrome Bridge 2.3.0
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: b3b129619d80086f968d0158ba7db15906d3f32c
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Verify bundled extension and npm package match the 2.3.0 release
+        shell: bash
+        run: |
+          set -eu
+          node scratch/check-ext-version.mjs
+          mkdir -p "$RUNNER_TEMP/bridge-pkg-audit"
+          dir="$(node -e "console.log(require('os').tmpdir().replace(/\\\\/g,'/'))")"
+          npm pack dsh-chrome-bridge@2.3.0 --registry=https://registry.npmjs.org --pack-destination "$RUNNER_TEMP/bridge-pkg-audit" --silent
+          tar -xzf "$RUNNER_TEMP/bridge-pkg-audit/dsh-chrome-bridge-2.3.0.tgz" -C "$RUNNER_TEMP/bridge-pkg-audit"
+          node --input-type=commonjs -e "const fs=require('fs'),p=require('path'),assert=require('assert'),base=p.join(process.env.RUNNER_TEMP,'bridge-pkg-audit','package');let n=0;function walk(rel){for(const d of fs.readdirSync(p.join(base,rel),{withFileTypes:true})){const r=p.join(rel,d.name);if(d.isDirectory())walk(r);else {const a=fs.readFileSync(p.join(base,r)),b=fs.readFileSync(p.join('plugin',r));if(!a.equals(b)){const norm=x=>x.toString('utf8').replace(/\\r\\n/g,'\\n');assert(!a.includes(0)&&norm(a)===norm(b),'npm/source mismatch: '+r);}n++;}}} walk('');console.log('Published package files verified: '+n);"
+      - name: Pinned DSH user installation, browser extension handshake and loopback page readback
+        shell: bash
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          npm_config_fund: 'false'
+          npm_config_audit: 'false'
+        run: |
+          set -eo pipefail
+          node scratch/e2e-dsh.mjs --dsh ${{ matrix.host }} 2>&1 | sed -E 's/([?&]token=)[^ &[:space:]]+/\1[redacted]/g'
