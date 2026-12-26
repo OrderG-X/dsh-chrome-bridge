@@ -1,0 +1,33 @@
+name: Bridge 2.3.0 / real session title and PNG
+on:
+  push:
+    branches: [compat/bridge-alpha2-20261226]
+    paths: ['.github/workflows/bridge-surface-canary.yml', '.github/bridge-surface-check.patch']
+permissions:
+  contents: read
+jobs:
+  fixture:
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [0.4.0-alpha.2, 0.3.0-rc.5]
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    name: Session name and PNG / ${{ matrix.host }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Keep product code identical to the v2.3.0 release
+        run: |
+          git diff --exit-code b3b129619d80086f968d0158ba7db15906d3f32c HEAD -- plugin scratch
+          git apply .github/bridge-surface-check.patch
+          git diff --exit-code -- plugin
+      - name: Create and rename an isolated DSH conversation, read local fixture and verify 160x80 PNG
+        run: |
+          set -eo pipefail
+          node scratch/e2e-dsh.mjs --dsh ${{ matrix.host }} 2>&1 | sed -E 's/([?&]token=)[^ &[:space:]]+/\1[redacted]/g'
