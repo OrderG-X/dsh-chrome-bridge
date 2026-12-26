@@ -1,0 +1,68 @@
+--- a/scratch/e2e-dsh.mjs
++++ b/scratch/e2e-dsh.mjs
+@@ -127,7 +127,7 @@
+   fixture = createServer((req, res) => {
+     if (req.url !== '/fixture') return res.writeHead(404).end()
+     res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' })
+-    res.end(`<!doctype html><p id="proof">${proof}</p>`)
++    res.end(`<!doctype html><div id="color" style="width:160px;height:80px;background:#245586"></div><p id="proof">${proof}</p>`)
+   })
+   await new Promise((resolve, reject) => {
+     fixture.once('error', reject)
+@@ -140,6 +140,12 @@
+   if (!fs.existsSync(receipt)) throw new Error('DSH 工具调用未返回')
+   const result = JSON.parse(fs.readFileSync(receipt, 'utf8'))
+   check('DSH 注册表 browser_tabs 打开本地页面 → browser_read 读回随机文本', result.proof === proof, result.phase + ': ' + (result.error || '文本不符'))
++  if(!result.proof) throw Error(result.phase+': '+result.error)
++  check('真实 DSH 截图附件 PNG 160×80',result.png==='89504e470d0a1a0a' && result.width===160 && result.height===80,JSON.stringify(result))
++  const wk=(await browser.cdp('Target.getTargets')).targetInfos.find(t=>t.type==='service_worker' && t.url.includes(FIXED_EXT_ID))
++  const {sessionId: sid}=await browser.cdp('Target.attachToTarget',{targetId:wk.targetId,flatten:true})
++  const groupNames=(await browser.cdp('Runtime.evaluate',{awaitPromise:true,returnByValue:true,expression:'chrome.tabGroups.query({}).then(gs=>gs.map(g=>g.title))'},sid)).result.value
++  check('Chrome 标签组使用真实 DSH 新会话标题，改名已同步',groupNames.includes('DSH · Bridge Fixture Renamed'),JSON.stringify(groupNames))
+ } catch (e) {
+   check('没有异常', false, e && e.stack || e)
+ } finally {
+--- a/scratch/dsh-probe/index.js
++++ b/scratch/dsh-probe/index.js
+@@ -4,7 +4,7 @@
+ import path from 'node:path'
+ 
+ export const name = 'chrome-bridge-ci-probe'
+-export const inject = ['tools']
++export const inject = ['tools','sessionController','sessions','attachments']
+ 
+ export function apply(ctx) {
+   const dir = process.env.BRIDGE_CI_PROBE_DIR
+@@ -19,7 +19,12 @@
+       try {
+         const port = Number(fs.readFileSync(start, 'utf8'))
+         if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid fixture port')
+-        const exec = { sessionId: 'dsh-bridge-ci' }
++        phase='create synthetic session'
++        const { sessionId } = await ctx.sessionController.create({ cwd: dir })
++        const session = ctx.sessions.get(sessionId)
++        if (!session) throw Error('Synthetic session not live')
++        await ctx.sessionController.rename({sessionId,title:'Bridge Fixture'})
++        const exec = { sessionId, agent:{session} }
+         phase = 'registry'
+         const tabs = ctx.tools.get('browser_tabs')
+         const read = ctx.tools.get('browser_read')
+@@ -28,7 +33,17 @@
+         await tabs.execute({ action: 'open', url: `http://127.0.0.1:${port}/fixture`, wait: 'load', observe: 'none' }, exec)
+         phase = 'browser_read'
+         const { text } = await read.execute({ what: 'text', selector: '#proof' }, exec)
+-        result = { phase, proof: text.match(/BRIDGE-[a-f0-9]{32}/)?.[0] }
++        phase='screenshot'
++        const st=ctx.tools.get('browser_screenshot'), args={mode:'element',selector:'#color',format:'png'}
++        const saved=await st.execute(args,exec)
++        let bytes
++        if(saved.token) {const ref=st.output.render(args,saved).find(b=>b.type==='image')?.attachment; if(!ref) throw Error('No screenshot attachment');const item=await ctx.attachments.readImage(ref);bytes=Buffer.from(item.data)}
++        else {throw Error('Screenshot missing attachment')}
++        fs.writeFileSync(path.join(dir,'swatch.png'),bytes)
++        phase='rename'
++        await ctx.sessionController.rename({sessionId,title:'Bridge Fixture Renamed'})
++        await read.execute({what:'info'},exec)
++        result = { phase, bytes:bytes.length, png:bytes.subarray(0,8).toString('hex'), width:bytes.readUInt32BE(16),height:bytes.readUInt32BE(20), proof: text.match(/BRIDGE-[a-f0-9]{32}/)?.[0] }
+       } catch (error) {
+         result = { phase, error: `${error.name}: ${String(error.message).slice(0, 500)}` }
+       }
