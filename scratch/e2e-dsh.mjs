@@ -52,7 +52,10 @@ let dshVersion = DSH_SPEC
 try {
   // ① 打包、装 DSH、装插件、起网页版
   fs.mkdirSync(path.join(tmp, 'cli'), { recursive: true })
-  const pack = run(npm, ['pack', '--pack-destination', tmp, '--silent'], { cwd: path.join(ROOT, 'plugin') })
+  const supplied = process.env.BRIDGE_RELEASE_TGZ
+  if (!supplied) throw new Error('Published npm archive required for this test branch')
+  fs.copyFileSync(supplied, path.join(tmp, 'published-bridge.tgz'))
+  const pack = { code: 0, out: 'Use exact published npm bytes' }
   const tgz = fs.readdirSync(tmp).find((f) => f.endsWith('.tgz'))
   if (!check('打包插件', pack.code === 0 && tgz, pack.out.slice(-500))) throw new Error('打包失败')
 
@@ -120,6 +123,7 @@ try {
   check('DSH 里的插件 → 宿主 → 扩展 连上了（设置页显示已连接）', state && state.connected, lastErr)
   if (state) {
     check('设置页报的插件版本对', state.plugin === JSON.parse(fs.readFileSync(path.join(ROOT, 'plugin/package.json'), 'utf8')).version, state.plugin)
+    check('实际连接的扩展版本仍为 2.3.0', state.ext && state.ext.version === '2.3.0', JSON.stringify(state.ext))
     check('设置页认出的是本地解压版扩展', state.ext && state.ext.id === FIXED_EXT_ID, JSON.stringify(state.ext))
   }
   if (!state?.connected) throw new Error('未连接，不发起工具调用')

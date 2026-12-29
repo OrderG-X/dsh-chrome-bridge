@@ -1,0 +1,27 @@
+name: Verify published bridge 2.3.1 with extension 2.3.0
+on:
+  push:
+    branches: [test/verify-published-bridge-231]
+permissions: { contents: read }
+jobs:
+  install-and-exercise:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+        dsh: [0.4.0-rc.2, 0.4.1-alpha.1]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: 24 }
+      - name: Download the exact npm package (no source repack)
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          npm pack dsh-chrome-bridge@2.3.1 --registry=https://registry.npmjs.org/ --silent
+          echo "BRIDGE_RELEASE_TGZ=$RUNNER_TEMP/dsh-chrome-bridge-2.3.1.tgz" >> "$GITHUB_ENV"
+      - name: Install actual published package in DSH and exercise cancellation, recovery and extension version
+        shell: bash
+        run: node scratch/e2e-dsh.mjs --dsh ${{ matrix.dsh }}
