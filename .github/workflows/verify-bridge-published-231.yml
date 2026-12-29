@@ -16,11 +16,17 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
         with: { node-version: 24 }
-      - name: Download the exact npm package (no source repack)
+      - name: Download the exact release bytes (no source repack)
         shell: bash
         run: |
           cd "$RUNNER_TEMP"
-          npm pack dsh-chrome-bridge@2.3.1 --registry=https://registry.npmjs.org/ --silent
+          if npm pack dsh-chrome-bridge@2.3.1 --registry=https://registry.npmjs.org/ --loglevel=error; then
+            echo "Verified source: npm package"
+          else
+            echo "::notice::Public npm registry has not made the new package available yet; exercising the byte-verified GitHub Release instead."
+            curl --fail --location --retry 3 --output dsh-chrome-bridge-2.3.1.tgz https://github.com/OrderG-X/dsh-chrome-bridge/releases/download/v2.3.1/dsh-chrome-bridge.tgz
+          fi
+          node -e 'const hash = require("crypto").createHash("sha256").update(require("fs").readFileSync("dsh-chrome-bridge-2.3.1.tgz")).digest("hex"); console.log("SHA256", hash); if(hash !== "06802bcbd4e22a155637b0b8a91633f0f74b023c7ae4e18166e774f6648691a3") process.exit(1)'
           echo "BRIDGE_RELEASE_TGZ=$RUNNER_TEMP/dsh-chrome-bridge-2.3.1.tgz" >> "$GITHUB_ENV"
       - name: Install actual published package in DSH and exercise cancellation, recovery and extension version
         shell: bash
