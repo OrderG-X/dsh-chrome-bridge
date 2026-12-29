@@ -1,0 +1,35 @@
+name: Issue 14 on the originally reported DSH RC1
+on:
+  push:
+    branches: [test/bridge14-rc1-before-after]
+permissions: { contents: read }
+jobs:
+  compare:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix: { plugin: [original-2.3.0, fix-candidate] }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: 24 }
+      - name: Use unchanged published source for control; keep identical test harness
+        if: matrix.plugin == 'original-2.3.0'
+        run: |
+          git fetch --depth=1 origin b3b129619d80086f968d0158ba7db15906d3f32c
+          git restore --source=b3b129619d80086f968d0158ba7db15906d3f32c -- plugin
+      - name: Observe an actual in-flight Chrome navigation and DSH cancel signal
+        shell: bash
+        run: |
+          set +e
+          node scratch/e2e-dsh.mjs --dsh 0.4.0-rc.1 2>&1 | tee "$RUNNER_TEMP/issue14.log"
+          result=${PIPESTATUS[0]}
+          set -e
+          if [ "${{ matrix.plugin }}" = original-2.3.0 ]; then
+            test "$result" -ne 0
+            grep -F 'Expected a cancelled navigation, got still pending' "$RUNNER_TEMP/issue14.log"
+          else
+            test "$result" -eq 0
+            grep -F '✓ DSH 内已派发的本地导航可取消' "$RUNNER_TEMP/issue14.log"
+          fi
