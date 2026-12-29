@@ -2,6 +2,14 @@
 
 本文件汇总 `dsh-chrome-bridge` 历次正式发布记录，完整安装包与附件见 [GitHub Releases](https://github.com/OrderG-X/dsh-chrome-bridge/releases)。
 
+## [v2.3.1](https://github.com/OrderG-X/dsh-chrome-bridge/releases/tag/v2.3.1) — 标签页工具取消和超时修复
+
+- 修复 `browser_tabs` 在等待浏览器桥时不响应 DSH 停止信号的问题（[#14](https://github.com/OrderG-X/dsh-chrome-bridge/issues/14)）。取消时结束本次等待、关闭当前连接并停止后续桥接请求，不自动重发已经发送的操作；页面操作可能已经执行，请先核对再重试。
+- 为 `browser_tabs` 整次调用设置 150 秒上限，保留原有单次请求时限。标签页连接失败时直接引导至设置页诊断，不在工具等待期间同步打开浏览器或修改剪贴板。
+- DSH 支持声明不变，Chrome 扩展仍为 2.3.0，权限和扩展代码均未改动。
+
+Fixes `browser_tabs` not responding to the DSH stop signal while waiting for the bridge. Cancelling closes the current connection and stops subsequent bridge requests without automatically replaying a request already sent. An action may already have taken effect; check before retrying. The whole tool call has a 150-second limit in addition to the existing per-request limits. Connection failures direct users to settings rather than synchronously opening Chrome or changing the clipboard. The DSH compatibility range, Chrome extension 2.3.0 code and permissions are unchanged.
+
 ## [v2.3.0](https://github.com/OrderG-X/dsh-chrome-bridge/releases/tag/v2.3.0) — 不再挪动你的标签页，标签组显示会话名，操作动画升级
 
 - 修复 DSH 操作你的标签页时，标签页会被挪到别的位置、放开后也回不去的问题。现在你的标签页原地单独成组，只有 DSH 自己开的标签页才归到一起。

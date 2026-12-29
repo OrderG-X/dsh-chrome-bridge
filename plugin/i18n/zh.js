@@ -173,6 +173,8 @@ export default {
   'err.unknownHostError': '未知错误',
   'err.connect': '连不上浏览器桥：%message\n%hint',
   'err.closed': '浏览器桥连接被关掉了。这次操作可能已经生效。请先用 browser_read what=info 查看页面现状，再决定是否重试，切勿盲目重复提交。',
+  'err.cancelledCall': '浏览器请求已取消。已发出的操作可能已生效，请先核对再重试。',
+  'hint.bridgeSettings': '请确认扩展已启用，并打开浏览器桥设置查看连接诊断。',
   'err.timeout': '等浏览器桥超时（%ms）。这次操作可能已经生效。请先用 browser_read what=info 查看页面现状，再决定是否重试，切勿盲目重复提交。',
   'err.noActiveTab': '没有活动标签页',
   'err.badTab': 'tab 要是标签页 id（数字）或 "active"，收到的是「%tab」',

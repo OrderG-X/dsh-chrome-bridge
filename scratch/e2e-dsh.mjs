@@ -125,6 +125,13 @@ try {
   if (!state?.connected) throw new Error('未连接，不发起工具调用')
   const proof = 'BRIDGE-' + randomBytes(16).toString('hex')
   fixture = createServer((req, res) => {
+    if (req.url === '/cancel-fixture') {
+      // Keep this one local page loading. Tell the probe only once Chrome has actually requested it.
+      fs.writeFileSync(path.join(tmp, 'pending-navigation'), '')
+      const timer = setTimeout(() => res.writeHead(200).end('fixture done'), 8_000)
+      res.once('close', () => clearTimeout(timer))
+      return
+    }
     if (req.url !== '/fixture') return res.writeHead(404).end()
     res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' })
     res.end(`<!doctype html><p id="proof">${proof}</p>`)
@@ -139,6 +146,7 @@ try {
   for (let i = 0; i < 600 && !fs.existsSync(receipt) && web.exitCode === null; i++) await sleep(250)
   if (!fs.existsSync(receipt)) throw new Error('DSH 工具调用未返回')
   const result = JSON.parse(fs.readFileSync(receipt, 'utf8'))
+  check('DSH 内已派发的本地导航可取消；取消后仍可继续', result.cancelled === true, result.phase + ': ' + (result.error || '未确认'))
   check('DSH 注册表 browser_tabs 打开本地页面 → browser_read 读回随机文本', result.proof === proof, result.phase + ': ' + (result.error || '文本不符'))
 } catch (e) {
   check('没有异常', false, e && e.stack || e)

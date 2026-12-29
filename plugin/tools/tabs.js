@@ -30,6 +30,7 @@ function formatTabCol(tabId, hostId, multi) {
 export function buildTabs({ resolveTab, userTab }) {
   return defineTool({
     name: 'browser_tabs',
+    timeoutMs: 150_000, // whole invocation, including discovery, navigation and observation
     description: t('tool.tabs.desc'),
     parameters: {
       action: {

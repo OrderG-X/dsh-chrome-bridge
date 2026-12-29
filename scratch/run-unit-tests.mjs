@@ -26,6 +26,7 @@ const TESTS = [
   ['scratch/test-image-guard.mjs', '截图图片守卫'],
   ['scratch/test-win.mjs', 'Windows 命名管道 / 注册表路径'],
   ['scratch/test-download.mjs', '下载落盘与命名'],
+  ['scratch/test-tabs-cancel.mjs', '标签页停止、整次超时与恢复'],
   ['scratch/test-host-protocol.mjs', '宿主协议、日志轮转与升级排空'],
   ['scratch/test-security-tools.mjs', '工具参数校验与越权拦截'],
   ['scratch/test-panel-auth.mjs', '设置页 HTTP 路由双代宿主鉴权与跨站围栏'],
