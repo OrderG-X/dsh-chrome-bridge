@@ -1,0 +1,26 @@
+name: Bridge cancellability and pinned host compatibility
+on:
+  push:
+    branches: [test/bridge14-dsh-dec29]
+permissions: { contents: read }
+jobs:
+  bridge:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+        dsh: [0.4.0-rc.2, 0.4.1-alpha.1]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: 24 }
+      - name: Actual IPC cancellation and recovery
+        run: node scratch/test-tabs-cancel.mjs
+      - name: Unit regression suite
+        if: matrix.dsh == '0.4.0-rc.2'
+        run: node scratch/run-unit-tests.mjs
+      - name: Run in genuine DSH against isolated Chrome
+        if: always() && !cancelled()
+        run: node scratch/e2e-dsh.mjs --dsh ${{ matrix.dsh }}
