@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { paths, extensionId } from '../setup.js'
-import { call, hostUp, nudgeLegacyHost, resolveEndpoint, trace } from './transport.js'
+import { call, hostUp, nudgeLegacyHost, operationSignal, resolveEndpoint, trace } from './transport.js'
 
 /**
  * 后台标签页（或者 Chrome 窗口被别的窗口挡住）时页面是 hidden，CDP 发的鼠标/键盘事件
@@ -59,7 +59,9 @@ function checkExtensionVersion() {
   const entry = hostEntry(key)
   if (entry.probe) return entry.probe
   entry.lastProbe = Date.now()
-  entry.probe = call('version', {}, 1200, true).then((r) => {
+  // Shared read-only probe has its own 1.2 s limit. Stopping one tab request
+  // must not cancel another session's probe; subsequent actions still use their own signal.
+  entry.probe = operationSignal.exit(() => call('version', {}, 1200, true)).then((r) => {
     entry.version = r?.version
     entry.caps = r?.caps
     const actualKey = currentHostKey()

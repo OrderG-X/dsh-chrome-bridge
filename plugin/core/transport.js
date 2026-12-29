@@ -116,6 +116,8 @@ export function trace(line) {
  * 用 AsyncLocalStorage 传，工具代码里一层层的 call() 不用改签名。
  */
 export const callInfo = new AsyncLocalStorage()
+// Deliberately separate from callInfo: an AbortSignal must never go on the wire.
+export const operationSignal = new AsyncLocalStorage()
 export const BASE_CLIENT = { kind: 'dsh', pid: process.pid }
 
 /**
@@ -153,7 +155,11 @@ const HINT = (forModel) => installHint() + firstAid() + (forModel ? `\n${t('hint
  */
 export function call(op, args = {}, timeoutMs = 65000, quiet = false, opts = {}) {
   const store = callInfo.getStore()
-  const hint = () => (quiet ? '' : HINT(Boolean(store)))
+  const signal = operationSignal.getStore()
+  if (signal?.aborted) return Promise.reject(signal.reason)
+  // Connection errors must not synchronously run OS setup helpers (open,
+  // clipboard or process discovery) on a cancellable foreground request.
+  const hint = () => quiet ? '' : signal ? t('hint.bridgeSettings') : HINT(Boolean(store))
   if (store?.batch?.tabId === args.tabId && Number.isInteger(store?.batch?.controlEpoch)) {
     args = { ...args, controlEpoch: store.batch.controlEpoch }
     if (op === 'eval') args.requireControl = true
@@ -176,6 +182,7 @@ export function call(op, args = {}, timeoutMs = 65000, quiet = false, opts = {})
       if (cachedEndpoint?.endpoint === ep) cachedEndpoint = undefined
       reject(error)
     }
+    if (signal?.aborted) return reject(signal.reason)
     const { socket, tokenFile, dir } = ep
     if (!singleEndpointUp(ep)) {
       if (allowFallback && ep.fallback) {
@@ -203,9 +210,12 @@ export function call(op, args = {}, timeoutMs = 65000, quiet = false, opts = {})
       if (done) return
       done = true
       clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
       try { sock.destroy() } catch {}
       fn(v)
     }
+    const onAbort = () => finish(fail, signal.reason)
+    signal?.addEventListener('abort', onAbort, { once: true })
     sock.setEncoding('utf8')
     let client = BASE_CLIENT
     if (store) {
@@ -213,8 +223,9 @@ export function call(op, args = {}, timeoutMs = 65000, quiet = false, opts = {})
       client = rest
     }
     // timeoutMs 也带给宿主：它按这个等扩展，不再一律 45 秒（等元素、截图这类慢操作以前必定被它掐掉）
-    sock.on('connect', () => sock.write(JSON.stringify({ token, id, op, args, client, timeoutMs }) + '\n'))
+    sock.on('connect', () => !done && sock.write(JSON.stringify({ token, id, op, args, client, timeoutMs }) + '\n'))
     sock.on('data', (d) => {
+      if (done) return
       acc += d
       const i = acc.indexOf('\n')
       if (i < 0) return
@@ -271,6 +282,7 @@ export function call(op, args = {}, timeoutMs = 65000, quiet = false, opts = {})
       finish(fail, failure)
     })
     sock.on('error', (e) => {
+      if (done) return
       if (allowFallback && ep.fallback && ['ENOENT', 'ECONNREFUSED'].includes(e.code)) {
         if (cachedEndpoint?.endpoint === endpoint) cachedEndpoint = undefined
         return finish(resolve, attempt(ep.fallback, true))

@@ -172,6 +172,8 @@ export default {
   'err.unknownHostError': 'Unknown error',
   'err.connect': 'Cannot reach the browser bridge: %message\n%hint',
   'err.closed': 'The browser bridge connection was closed. The operation may already have taken effect. Check the page with browser_read what=info before retrying. Avoid duplicate submissions.',
+  'err.cancelledCall': 'Browser request cancelled. An action already sent may have taken effect; check before retrying.',
+  'hint.bridgeSettings': 'Check that the extension is enabled and open the Browser Bridge settings for connection diagnostics.',
   'err.timeout': 'Timed out waiting for the browser bridge (%ms). The operation may already have taken effect. Check the page with browser_read what=info before retrying. Avoid duplicate submissions.',
   'err.noActiveTab': 'No active tab',
   'err.badTab': 'tab must be a tab id (number) or "active"; got "%tab"',

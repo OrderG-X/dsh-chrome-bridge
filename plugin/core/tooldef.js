@@ -1,5 +1,5 @@
 import crypto from 'node:crypto'
-import { callInfo, BASE_CLIENT, trace } from './transport.js'
+import { callInfo, BASE_CLIENT, trace, operationSignal } from './transport.js'
 import { sessionOf, sessionTitle } from './session.js'
 import { t } from './locale.js'
 
@@ -102,10 +102,34 @@ export function executeInScope(tool, args, exec) {
   return toolImplementations.get(tool)(args, exec)
 }
 
+// The host supplies exec.signal. The local deadline also covers old hosts and a
+// tool waiting on shared helpers rather than on its own transport connection.
+async function withToolDeadline(hostSignal, timeoutMs, run) {
+  if (hostSignal?.aborted) throw new DOMException(t('err.cancelledCall'), 'AbortError')
+  const controller = new AbortController()
+  const cancel = () => controller.abort(new DOMException(t('err.cancelledCall'), 'AbortError'))
+  const deadline = setTimeout(() => controller.abort(new DOMException(
+    t('err.timeout', { ms: timeoutMs + 'ms' }), 'TimeoutError')), timeoutMs)
+  let interrupt
+  try {
+    hostSignal?.addEventListener('abort', cancel, { once: true })
+    const stopped = new Promise((_, reject) => {
+      interrupt = () => reject(controller.signal.reason)
+      controller.signal.addEventListener('abort', interrupt, { once: true })
+    })
+    return await Promise.race([stopped, operationSignal.run(controller.signal, run)])
+  } finally {
+    clearTimeout(deadline)
+    hostSignal?.removeEventListener('abort', cancel)
+    if (interrupt) controller.signal.removeEventListener('abort', interrupt)
+  }
+}
+
 export function defineTool(options) {
   const tool = {
     name: options.name,
     description: options.description,
+    ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
     parameters: specToJsonSchema(options.parameters),
     output: { schema: options.output.schema, render: options.output.render },
     ...(options.presentCall ? { presentCall: options.presentCall } : {}),
@@ -121,7 +145,9 @@ export function defineTool(options) {
         call: (exec && exec.callId) || crypto.randomUUID(),
         hint,
       }
-      return callInfo.run(info, () => options.execute(args, exec))
+      const invoke = () => callInfo.run(info, () => options.execute(args, exec))
+      if (!options.timeoutMs) return invoke()
+      return withToolDeadline(exec?.signal, options.timeoutMs, invoke)
     },
   }
   toolImplementations.set(tool, options.execute)
