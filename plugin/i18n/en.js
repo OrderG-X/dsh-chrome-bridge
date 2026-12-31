@@ -173,7 +173,7 @@ export default {
   'err.connect': 'Cannot reach the browser bridge: %message\n%hint',
   'err.closed': 'The browser bridge connection was closed. The operation may already have taken effect. Check the page with browser_read what=info before retrying. Avoid duplicate submissions.',
   'err.cancelledCall': 'Browser request cancelled. An action already sent may have taken effect; check before retrying.',
-  'hint.bridgeSettings': 'Check that the extension is enabled and open the Browser Bridge settings for connection diagnostics.',
+  'hint.bridgeSettings': 'Open the browser where DSH Bridge is installed and check that the extension is enabled. If still disconnected, open Browser Bridge settings.',
   'err.timeout': 'Timed out waiting for the browser bridge (%ms). The operation may already have taken effect. Check the page with browser_read what=info before retrying. Avoid duplicate submissions.',
   'err.noActiveTab': 'No active tab',
   'err.badTab': 'tab must be a tab id (number) or "active"; got "%tab"',
