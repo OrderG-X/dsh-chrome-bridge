@@ -1,0 +1,36 @@
+name: Issue 16 settings and availability
+on:
+  push:
+    branches: [qa/settings-panel-no-profile-scan-16]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  settings-and-cancellation:
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+        dsh: ['0.4.0-rc.2', '0.4.1-alpha.1']
+    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.os }} / DSH ${{ matrix.dsh }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Check passive panel and setup behavior
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scratch/test-panel-passive.mjs
+          node scratch/test-setup.mjs
+          node scratch/test-tabs-cancel.mjs
+          node scratch/test-ui-i18n.mjs
+          node scratch/test-i18n.mjs
+      - name: Test settings on a fresh DSH instance and temporary Chrome profile
+        shell: bash
+        run: node scratch/e2e-dsh.mjs --dsh "${{ matrix.dsh }}"
