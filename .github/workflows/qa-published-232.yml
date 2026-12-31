@@ -1,0 +1,43 @@
+name: Verify public 2.3.2 on real DSH and Chrome
+on:
+  push:
+    branches: [qa/published-2.3.2-settings]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  public-package:
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+        dsh: ['0.4.0-rc.2', '0.4.1-alpha.1']
+    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.os }} / DSH ${{ matrix.dsh }} / public artifact
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Isolated passive status, setup and cancellation tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scratch/test-panel-passive.mjs
+          node scratch/test-setup.mjs
+          node scratch/test-tabs-cancel.mjs
+      - name: Wait for public package and release asset
+        shell: bash
+        run: |
+          set -eu
+          for attempt in $(seq 1 90); do
+            if curl -fsI "https://registry.npmjs.org/dsh-chrome-bridge/-/dsh-chrome-bridge-2.3.2.tgz" >/dev/null 2>&1 && curl -fsIL "https://github.com/OrderG-X/dsh-chrome-bridge/releases/download/v2.3.2/dsh-chrome-bridge.tgz" >/dev/null 2>&1; then exit 0; fi
+            sleep 10
+          done
+          exit 1
+      - name: Install the published registry tarball into an isolated DSH and Chrome
+        shell: bash
+        run: node scratch/e2e-dsh.mjs --dsh "${{ matrix.dsh }}"
