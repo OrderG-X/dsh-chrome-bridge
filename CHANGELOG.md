@@ -2,6 +2,14 @@
 
 本文件汇总 `dsh-chrome-bridge` 历次正式发布记录，完整安装包与附件见 [GitHub Releases](https://github.com/OrderG-X/dsh-chrome-bridge/releases)。
 
+## [v2.3.2](https://github.com/OrderG-X/dsh-chrome-bridge/releases/tag/v2.3.2) — 打开设置卡不再扫描浏览器资料目录
+
+- 修复 [#16](https://github.com/OrderG-X/dsh-chrome-bridge/issues/16) 反馈的阻塞路径：设置卡轮询及工具连接失败提示不再扫描 Chrome 用户资料目录。连接后通过扩展握手确认版本及安装来源；未连接时不推测扩展的安装状态。
+- 连接失败不会自动打开浏览器或写入剪贴板。保留显式安装入口、原生宿主注册和上一版本的取消/超时处理。
+- 仅更新 DSH 插件。Chrome 扩展仍为 2.3.0，代码和权限未改动，无需重装。
+
+Settings polling and connection errors no longer scan Chrome profiles. When connected, the extension handshake identifies the version and installation source; when disconnected, installation is not assumed. Errors no longer open the browser or change the clipboard. The Chrome extension and its permissions are unchanged.
+
 ## [v2.3.1](https://github.com/OrderG-X/dsh-chrome-bridge/releases/tag/v2.3.1) — 标签页工具取消和超时修复
 
 - 修复 `browser_tabs` 在等待浏览器桥时不响应 DSH 停止信号的问题（[#14](https://github.com/OrderG-X/dsh-chrome-bridge/issues/14)）。取消时结束本次等待、关闭当前连接并停止后续桥接请求，不自动重发已经发送的操作；页面操作可能已经执行，请先核对再重试。
