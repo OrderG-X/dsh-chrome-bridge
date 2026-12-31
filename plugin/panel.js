@@ -12,7 +12,7 @@
  */
 
 import fs from 'node:fs'
-import { installState, assistInstall, paths, hostDiagnostics, STORE_EXT_IDS } from './setup.js'
+import { assistInstall, paths, hostDiagnostics, STORE_EXT_IDS } from './setup.js'
 import { tt } from './i18n/index.js'
 
 export const PANEL_ROUTE = '/dsh-chrome-bridge/panel'
@@ -30,16 +30,15 @@ const LOOPBACK_HOST = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i
  * @param sock - 宿主在不在的判断函数（或 socket 路径）；不在就是宿主没起（= 扩展没在 Chrome 里跑）
  */
 export async function panelState(call, sock) {
-  const inst = installState()
   const base = {
     plugin: PKG_VERSION,
     platform: process.platform,
-    store: inst.store ? { version: inst.store.version } : null,
+    store: null, // disconnected means unknown, not "uninstalled"
     extDir: paths().extDir,
     connected: false,
   }
   if (!(typeof sock === 'function' ? sock() : fs.existsSync(sock))) {
-    const diag = hostDiagnostics()
+    const diag = await hostDiagnostics()
     return {
       ...base,
       ...(diag.launchError ? { launchError: diag.launchError } : {}),
@@ -48,9 +47,9 @@ export async function panelState(call, sock) {
   }
   let ver
   try {
-    ver = await call('version', {}, 3000)
+    ver = await call('version', {}, 3000, true)
   } catch (e) {
-    const diag = hostDiagnostics()
+    const diag = await hostDiagnostics()
     return {
       ...base,
       error: String((e && e.message) || e),
@@ -59,8 +58,9 @@ export async function panelState(call, sock) {
     }
   }
   const ext = { version: ver.version, id: ver.id, store: STORE_EXT_IDS.includes(ver.id) }
+  if (ext.store) base.store = { version: ext.version }
   try {
-    const st = (await call('panel', {}, 3000)) || {}
+    const st = (await call('panel', {}, 3000, true)) || {}
     // 协作等待（handoff）和暂停原因（pauseReason）原样透传给设置卡；老扩展没有就给 null，设置卡静默不显示
     return { ...base, connected: true, ext, ...st, handoff: handoffOf(st.handoff), pauseReason: typeof st.pauseReason === 'string' ? st.pauseReason : null }
   } catch (e) {

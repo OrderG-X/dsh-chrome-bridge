@@ -19,6 +19,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const TESTS = [
   ['scratch/test-i18n.mjs', '工具文案字典（zh / en / ru 键与占位符一致）'],
   ['scratch/test-ui-i18n.mjs', '扩展面板 / 设置卡片文案'],
+  ['scratch/test-panel-passive.mjs', '设置卡只读握手、不访问浏览器私有目录'],
   ['scratch/test-setup.mjs', '安装落盘、native messaging 注册'],
   ['scratch/test-groups.mjs', '标签组进出'],
   ['scratch/test-window.mjs', '干活窗口 / 新页开在哪'],

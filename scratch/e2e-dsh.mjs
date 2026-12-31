@@ -94,6 +94,26 @@ try {
     check('run.bat 用的是 DSH 跑插件的那个 node', bat.includes(process.execPath), bat)
   }
 
+  const u = new URL(url)
+  const first = await fetch(url, { redirect: 'manual' })
+  const cookie = (first.headers.getSetCookie?.() || []).map((c) => c.split(';')[0]).join('; ')
+  const token = u.searchParams.get('token')
+  const headers = { ...(cookie ? {cookie} : {}), ...(token ? {authorization: `Bearer ${token}`} : {}) }
+  const responsive = async (connected) => {
+    const get = suffix => fetch(u.origin + suffix, {headers, signal:AbortSignal.timeout(8000), redirect:'manual'})
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const [card, host] = await Promise.all([get('/dsh-chrome-bridge/panel'), get('/')])
+      const panel = await card.json()
+      if (card.status !== 200 || panel.connected !== connected || !connected && panel.store !== null) {
+        throw Error('unexpected settings state: HTTP ' + card.status + ', connected=' + panel.connected)
+      }
+      if (host.status >= 500) throw Error('unresponsive DSH host: HTTP ' + host.status)
+      await host.body?.cancel()
+    }
+    check('设置卡反复轮询且 DSH 同时响应独立请求（' + (connected ? '已连接' : '未连接') + '）', true)
+  }
+  await responsive(false)
+
   // ② 真浏览器
   const bin = browserBin('chrome')
   if (!check('找到 Chrome', bin)) throw new Error('没有 Chrome')
@@ -102,10 +122,6 @@ try {
   check('扩展加载进 Chrome', browser.extId === FIXED_EXT_ID, browser.extId)
 
   // ③ 问 DSH 上插件的设置页接口（带上网页版的登录 cookie）
-  const u = new URL(url)
-  const first = await fetch(url, { redirect: 'manual' })
-  const cookie = (first.headers.getSetCookie?.() || []).map((c) => c.split(';')[0]).join('; ')
-  const token = u.searchParams.get('token')
   let state = null
   let lastErr = ''
   for (let i = 0; i < 60 && !(state && state.connected); i++) {
@@ -123,6 +139,7 @@ try {
     check('设置页认出的是本地解压版扩展', state.ext && state.ext.id === FIXED_EXT_ID, JSON.stringify(state.ext))
   }
   if (!state?.connected) throw new Error('未连接，不发起工具调用')
+  await responsive(true)
   const proof = 'BRIDGE-' + randomBytes(16).toString('hex')
   fixture = createServer((req, res) => {
     if (req.url === '/cancel-fixture') {
