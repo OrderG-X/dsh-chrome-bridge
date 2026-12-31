@@ -124,7 +124,7 @@ const HINT = (forModel) => t('hint.bridgeSettings') + (forModel ? `\n${t('hint.t
 
 /**
  * 一次请求一个连接，协议是换行分隔的 JSON（和 cb CLI 完全一致）。
- * quiet：后台自己问的（不是用户/模型要做的事）——出错不带「还差哪一步」，那里面会去打开扩展页、改剪贴板。
+ * quiet：后台状态查询出错时不附加给用户或模型看的操作提示。
  * opts：可选扩展项，支持 opts.host / opts.profile 指定目标宿主。
  */
 export function call(op, args = {}, timeoutMs = 65000, quiet = false, opts = {}) {

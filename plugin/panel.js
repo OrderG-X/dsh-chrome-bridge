@@ -183,7 +183,8 @@ export function panelHandler({ call, sock, origin, connection = null, trace = ()
           break
         case 'install': {
           const r = assistInstall(undefined, { viaStore: body.via === 'store' })
-          return send(200, { ...(await panelState(call, sock)), assist: { opened: !!r.opened, clipboard: !!r.clipboard, store: !!r.store } })
+          const state = await panelState(call, sock)
+          return send(200, { ...state, assist: { opened: !!r.opened, clipboard: !!r.clipboard, store: state.ext?.store ?? null } })
         }
         default:
           return send(400, { error: tt('err.unknownAction', { action: body.action }) })

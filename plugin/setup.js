@@ -782,7 +782,7 @@ function openInChrome(url, { background = false } = {}) {
 /** Installation/clipboard actions are available only from an explicit settings button. */
 export function assistInstall(home = os.homedir(), { viaStore = false } = {}) {
   const p = paths(home)
-  const out = { clipboard: false, opened: false, store: viaStore }
+  const out = { clipboard: false, opened: false }
   if (viaStore) {
     try {
       openInChrome(STORE_URL)
