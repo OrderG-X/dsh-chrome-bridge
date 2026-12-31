@@ -52,9 +52,25 @@ let dshVersion = DSH_SPEC
 try {
   // ① 打包、装 DSH、装插件、起网页版
   fs.mkdirSync(path.join(tmp, 'cli'), { recursive: true })
-  const pack = run(npm, ['pack', '--pack-destination', tmp, '--silent'], { cwd: path.join(ROOT, 'plugin') })
-  const tgz = fs.readdirSync(tmp).find((f) => f.endsWith('.tgz'))
-  if (!check('打包插件', pack.code === 0 && tgz, pack.out.slice(-500))) throw new Error('打包失败')
+  // Test the exact published npm tarball; never re-pack the checkout in this verification.
+  const metaRes = await fetch('https://registry.npmjs.org/dsh-chrome-bridge/2.3.2?check=' + Date.now(), {cache:'no-store'})
+  if (!metaRes.ok) throw new Error('npm metadata: HTTP ' + metaRes.status)
+  const meta = await metaRes.json()
+  if (meta.name !== 'dsh-chrome-bridge' || meta.version !== '2.3.2' || !meta.dist?.tarball?.startsWith('https://registry.npmjs.org/dsh-chrome-bridge/-/')) throw new Error('Wrong npm metadata')
+  const res = await fetch(meta.dist.tarball)
+  if (!res.ok) throw new Error('npm archive: HTTP ' + res.status)
+  const bytes = Buffer.from(await res.arrayBuffer())
+  const { createHash } = await import('node:crypto')
+  const sri = 'sha512-' + createHash('sha512').update(bytes).digest('base64')
+  if (sri !== meta.dist.integrity) throw new Error('npm SHA-512 integrity mismatch')
+  const actual = createHash('sha256').update(bytes).digest('hex')
+  const assetRes = await fetch('https://github.com/OrderG-X/dsh-chrome-bridge/releases/download/v2.3.2/dsh-chrome-bridge.tgz')
+  if (!assetRes.ok) throw new Error('GitHub release archive: HTTP ' + assetRes.status)
+  if (!bytes.equals(Buffer.from(await assetRes.arrayBuffer()))) throw new Error('github asset differs from npm registry')
+  const tgz = 'dsh-chrome-bridge-2.3.2.tgz'
+  fs.writeFileSync(path.join(tmp, tgz), bytes)
+  check('public npm tarball equals GitHub Release asset and SHA512 integrity: ' + actual, true)
+
 
   fs.writeFileSync(path.join(tmp, 'cli', 'package.json'), '{"private":true}')
   const inst = run(npm, ['i', `@deepseek-ai/dsh@${DSH_SPEC}`, 'pnpm@11', `--registry=${REGISTRY}`, '--no-audit', '--no-fund', '--loglevel=error'], { cwd: path.join(tmp, 'cli') })
