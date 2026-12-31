@@ -166,33 +166,6 @@ function allPresent(src, dest) {
 }
 
 /**
- * Chrome 里有没有装商店版扩展：商店扩展落在 <profile>/Extensions/<id>/<版本>_0/，
- * 「加载已解压」的不在这里（只记在 Preferences 里）。只用来挑报错文案 —— 装没装好，
- * 最终还是看宿主连不连得上。返回 { id, profile, version } 或 null；读不到就当没装。
- */
-export function storeExtension(home = os.homedir()) {
-  for (const chromeDir of browserDirs(home)) {
-    const found = storeExtensionIn(chromeDir)
-    if (found) return found
-  }
-  return null
-}
-
-function storeExtensionIn(chromeDir) {
-  let profiles = []
-  try { profiles = fs.readdirSync(chromeDir).filter((n) => n === 'Default' || /^Profile \d+$/.test(n)) } catch {}
-  for (const profile of profiles) {
-    for (const id of STORE_EXT_IDS) {
-      try {
-        const vers = fs.readdirSync(path.join(chromeDir, profile, 'Extensions', id)).filter((v) => !v.startsWith('.'))
-        if (vers.length) return { id, profile, version: vers.sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).pop().replace(/_\d+$/, '') }
-      } catch {}
-    }
-  }
-  return null
-}
-
-/**
  * Windows 注册表里某一项的默认值；读不到回 null。
  * 用 reg export 导出成 UTF-16 文件再读：reg query 的输出按控制台代码页编码，DSH 桌面版里没有控制台，中文路径会变成问号。
  */
@@ -201,7 +174,7 @@ export function regValue(key, name = null) {
   const tmpBase = fs.existsSync(bridgeDir) ? bridgeDir : os.tmpdir()
   const file = path.join(tmpBase, `dsh-bridge-reg-${process.pid}.reg`)
   try {
-    execFileSync('reg', ['export', key, file, '/y'], { stdio: 'ignore', windowsHide: true })
+    execFileSync('reg', ['export', key, file, '/y'], { stdio: 'ignore', windowsHide: true, timeout: 2000 })
     return parseRegExport(fs.readFileSync(file, 'utf16le'), name)
   } catch { return null } finally {
     try { fs.rmSync(file, { force: true }) } catch {}
@@ -228,34 +201,30 @@ export const CMD_AUTORUN_KEYS = [
   'HKLM\\Software\\Microsoft\\Command Processor',
 ]
 
-let autoRunCache = { at: 0, value: false }
-
-/**
- * Windows cmd AutoRun 是否存在：只返回布尔值，绝不向外回传命令原文（里面可能带密钥或私有路径参数）。
- * 浏览器拉起 .bat 原生宿主时不带 /d，AutoRun 一旦往 stdout 打字就会立刻冲断管道。
- */
-export function cmdAutoRun({ fresh = false } = {}) {
+// GET /panel is polled. A disconnected browser must not initiate synchronous
+// OS commands. Coalesce concurrent requests; keep only a boolean, not registry values.
+let autoRunCheck, autoRunUntil = 0
+function cmdAutoRun() {
   if (process.platform !== 'win32') return false
-  if (!fresh && autoRunCache.at && Date.now() - autoRunCache.at < 30_000) return autoRunCache.value
-  let found = false
-  for (const key of CMD_AUTORUN_KEYS) {
-    const v = regValue(key, 'AutoRun')
-    if (v && v.trim()) { found = true; break }
+  if (!autoRunCheck || Date.now() >= autoRunUntil) {
+    autoRunUntil = Date.now() + 30_000
+    autoRunCheck = Promise.all(CMD_AUTORUN_KEYS.map(key => new Promise(resolve => {
+      execFile('reg', ['query', key, '/v', 'AutoRun'],
+        { encoding: 'utf8', windowsHide: true, timeout: 1000, maxBuffer: 64 * 1024 },
+        (err, out) => resolve(!err && /^\s*AutoRun[ \t]+REG_(?:EXPAND_)?SZ[ \t]+\S/im.test(out)))
+    }))).then(values => values.some(Boolean))
   }
-  autoRunCache = { at: Date.now(), value: found }
-  return found
+  return autoRunCheck
 }
 
-/** 宿主连不上时的本地诊断信息（供设置卡和错误提示共用） */
-export function hostDiagnostics(home = os.homedir()) {
-  const p = paths(home)
+/** Only the bridge's own launch diagnostic, never Chrome user data. */
+export async function hostDiagnostics(home = os.homedir()) {
   let launchError = null
   try {
-    const t = fs.readFileSync(path.join(p.hostDir, 'launch-error.txt'), 'utf8').trim()
-    if (t) launchError = t.slice(0, 500)
+    const msg = (await fs.promises.readFile(path.join(paths(home).hostDir, 'launch-error.txt'), 'utf8')).trim()
+    if (msg) launchError = msg.slice(0, 500)
   } catch {}
-  const autoRun = !launchError && process.platform === 'win32' ? Boolean(cmdAutoRun()) : false
-  return { launchError, autoRun }
+  return { launchError, autoRun: !launchError && await cmdAutoRun() }
 }
 
 /** 批处理里原样写路径：% 要写成 %%，不然会被当成变量展开（引号挡不住） */
@@ -637,7 +606,8 @@ export function installState(home = os.homedir()) {
     hostCopied: fs.existsSync(p.launcher),
     registered: fs.existsSync(p.nmFile) && (process.platform !== 'win32' || regValue(REG_KEYS[0]) === p.nmFile),
     vendor: fs.existsSync(vendorDir()),
-    store: storeExtension(home),
+    // Never infer the extension or its version by inspecting a browser profile.
+    store: null,
   }
   stateCache.set(home, { state, at: Date.now() })
   return { ...state }
@@ -707,7 +677,7 @@ export function ensureInstalled(options = {}) {
       for (const file of manifests) atomicWrite(file, nmBody)
       if (win) {
         for (const k of REG_KEYS) {
-          execFileSync('reg', ['add', k, '/ve', '/t', 'REG_SZ', '/d', p.nmFile, '/f'], { stdio: 'ignore', windowsHide: true })
+          execFileSync('reg', ['add', k, '/ve', '/t', 'REG_SZ', '/d', p.nmFile, '/f'], { stdio: 'ignore', windowsHide: true, timeout: 2000 })
         }
       }
       atomicWrite(p.stampFile, `${stamp}\n`)
@@ -757,7 +727,7 @@ export function uninstall(home = os.homedir()) {
   stateCache.delete(home)
   if (win) {
     for (const key of REG_KEYS) {
-      if (regValue(key) === p.nmFile) execFileSync('reg', ['delete', key, '/f'], { stdio: 'ignore', windowsHide: true })
+      if (regValue(key) === p.nmFile) execFileSync('reg', ['delete', key, '/f'], { stdio: 'ignore', windowsHide: true, timeout: 2000 })
     }
   } else {
     for (const dir of browserDirs(home)) fs.rmSync(path.join(dir, 'NativeMessagingHosts', HOST_NAME + '.json'), { force: true })
@@ -789,115 +759,6 @@ export function uninstall(home = os.homedir()) {
   return { ok: true }
 }
 
-/**
- * 出错时给模型/用户看的话（只在宿主连不上时才会走到这里）。宿主和注册已经自动装好了，
- * 所以只剩 Chrome 那一下 —— 那一下谁都替不了（Chrome 137+ 移除了 --load-extension），
- * 那就把它铺到用户手边：路径给全、⌘⇧G 粘贴的走法写清楚。
- * 已经从商店装了扩展的，就别再让人去「加载已解压」，改成查启用 / 重启 Chrome。
- * 查得出浏览器根本没开，就直说「没有打开」，不列一串排查步骤（issue #12）。
- */
-export function installHint(home = os.homedir(), { running } = {}) {
-  const s = installState(home)
-  if (!s.vendor) return tt('setup.noVendor')
-  if (!PLATFORMS.includes(process.platform)) {
-    return tt('setup.unsupportedPlatform', { platform: process.platform })
-  }
-  const mark = (ok) => (ok ? ' ✅' : ' ❌')
-  if (!s.hostCopied || !s.registered) {
-    return [
-      tt('setup.regHead'),
-      tt('setup.regHostDir', { dir: s.hostDir, mark: mark(s.hostCopied) }),
-      tt('setup.regNm', {
-        kind: process.platform === 'win32' ? tt('setup.nmKindWin') : tt('setup.nmKindFile'),
-        file: s.nmFile,
-        mark: mark(s.registered),
-      }),
-      tt('setup.regTail'),
-    ].join('\n')
-  }
-  let launchErr = ''
-  try { launchErr = fs.readFileSync(path.join(s.hostDir, 'launch-error.txt'), 'utf8').trim() } catch {}
-  if (launchErr) return tt('setup.launchFailed', { err: launchErr })
-  const closed = closedBrowser(home, running)
-  if (closed && s.store) return tt('setup.closed', { browser: closed })
-  const autoRun = process.platform === 'win32' && cmdAutoRun()
-  const autoRunTail = autoRun ? `\n${tt('setup.cmdAutoRun')}` : ''
-  if (s.store) {
-    return [
-      tt('setup.storeHead', { version: s.store.version }),
-      tt('setup.storeStep1'),
-      tt('setup.storeStep2'),
-      tt('setup.storeStep3'),
-      tt('setup.storeTail'),
-    ].join('\n') + autoRunTail
-  }
-  return [
-    ...(closed ? [tt('setup.closed', { browser: closed }), tt('setup.closedManual')] : [tt('setup.manualHead')]),
-    tt('setup.manualStore'),
-    tt('setup.storeUrl', { url: STORE_URL }),
-    tt('setup.manualUnpacked'),
-    tt('setup.manualStep1'),
-    tt('setup.manualStep2'),
-    tt('setup.manualStep3', { paste: pasteTip() }),
-    tt('setup.manualDir', { dir: s.extDir }),
-    tt('setup.manualTail'),
-  ].join('\n') + autoRunTail
-}
-
-/** 文件框里怎么直接粘路径（按当前语言取，别在模块加载时就定死） */
-function pasteTip() {
-  if (process.platform === 'win32') return tt('setup.pasteWin')
-  if (process.platform === 'linux') return tt('setup.pasteLinux')
-  return tt('setup.pasteDarwin')
-}
-
-/** 用户数据目录名 → 浏览器名字、各系统上主进程的名字（Linux 的进程名最多 15 个字符） */
-const BROWSERS = [
-  { dir: /edge/i, name: 'Edge', win32: ['msedge.exe'], darwin: ['Microsoft Edge'], linux: ['msedge'] },
-  { dir: /brave/i, name: 'Brave', win32: ['brave.exe'], darwin: ['Brave Browser'], linux: ['brave'] },
-  { dir: /^arc$/i, name: 'Arc', win32: ['arc.exe'], darwin: ['Arc'], linux: ['arc'] },
-  { dir: /vivaldi/i, name: 'Vivaldi', win32: ['vivaldi.exe'], darwin: ['Vivaldi'], linux: ['vivaldi-bin'] },
-  { dir: /chromium/i, name: 'Chromium', win32: ['chrome.exe'], darwin: ['Chromium'], linux: ['chromium', 'chromium-browse', 'chrome'] },
-  { dir: /chrome/i, name: 'Chrome', win32: ['chrome.exe'], linux: ['chrome'],
-    darwin: ['Google Chrome', 'Google Chrome Beta', 'Google Chrome Dev', 'Google Chrome Canary'] },
-]
-
-/** 正在跑的进程名（只取文件名，Windows 上转小写）；查不出来回 null，别当成「一个都没在跑」 */
-function processNames() {
-  try {
-    const win = process.platform === 'win32'
-    const out = win
-      ? execFileSync('tasklist', ['/FO', 'CSV', '/NH'], { encoding: 'utf8', windowsHide: true, timeout: 3000 })
-      : execFileSync('/bin/ps', ['-Axo', 'comm='], { encoding: 'utf8', timeout: 3000 })
-    const names = String(out).split(/\r?\n/)
-      .map((line) => (win ? (/^"([^"]+)"/.exec(line)?.[1] || '').toLowerCase() : path.basename(line.trim())))
-      .filter(Boolean)
-    return names.length ? new Set(names) : null
-  } catch { return null }
-}
-
-/** 正式版 Chrome 在不在跑（决定要不要顺手把设置页打开）。只开着 Beta / Canary 不算：open -a 会把正式版拉起来 */
-function chromeRunning() {
-  return Boolean(processNames()?.has(BROWSERS.at(-1)[process.platform]?.[0]))
-}
-
-/**
- * 装着扩展的浏览器是不是没打开：确定没开回它的名字，开着或查不出来回 null。
- * 商店版扩展装在哪几个浏览器里就只看那几个 —— Windows 的 Edge 开机就在后台留着进程，
- * 不能因为它在，就当成 Chrome 也开着。查不到商店版（没装，或者是「加载已解压」）就看全部。
- */
-export function closedBrowser(home = os.homedir(), running = processNames()) {
-  if (!running) return null
-  const dirs = browserDirs(home)
-  const withExt = dirs.filter(storeExtensionIn)
-  const kinds = (withExt.length ? withExt : dirs).map((dir) => {
-    const base = path.basename(dir) === 'User Data' ? path.basename(path.dirname(dir)) : path.basename(dir)
-    return BROWSERS.find((b) => b.dir.test(base))
-  })
-  if (kinds.some((b) => !b?.[process.platform] || b[process.platform].some((name) => running.has(name)))) return null
-  return kinds[0].name
-}
-
 /** Windows / Linux 上 Chrome 的可执行文件（打开网址用）；找不到回 null */
 function chromeBin() {
   const c = process.platform === 'win32'
@@ -910,7 +771,7 @@ function chromeBin() {
 /** 用 Chrome 打开一个网址（macOS 可以不抢前台） */
 function openInChrome(url, { background = false } = {}) {
   if (process.platform === 'darwin') {
-    execFileSync('/usr/bin/open', [...(background ? ['-g'] : []), '-a', 'Google Chrome', url])
+    execFileSync('/usr/bin/open', [...(background ? ['-g'] : []), '-a', 'Google Chrome', url], { timeout: 2000 })
     return
   }
   const bin = chromeBin()
@@ -918,19 +779,10 @@ function openInChrome(url, { background = false } = {}) {
   spawn(bin, [url], { detached: true, stdio: 'ignore', windowsHide: false }).unref()
 }
 
-/**
- * 引导式安装：那一下点选替不了，但可以把用户送到那一下面前 ——
- *   · 扩展目录塞进剪贴板：文件框里 ⌘⇧G ⌘V 回车就到，不用手点目录树
- *     （已经从商店装了就不塞：用不上解压目录，别白占用户剪贴板）
- *   · Chrome 在跑的话，顺手把 chrome://extensions 用后台标签页打开（不抢前台）
- * 只在「宿主连不上」时调用，且每个进程只做一次（见 index.js 的 firstAid）。
- *
- * viaStore：设置页上用户点了「去商店装」—— 在 Chrome 前台打开商店页（Chrome 没开也会拉起来），不碰剪贴板。
- */
+/** Installation/clipboard actions are available only from an explicit settings button. */
 export function assistInstall(home = os.homedir(), { viaStore = false } = {}) {
   const p = paths(home)
-  const store = storeExtension(home)
-  const out = { clipboard: false, opened: false, chromeRunning: chromeRunning(), store: !!store }
+  const out = { clipboard: false, opened: false }
   if (viaStore) {
     try {
       openInChrome(STORE_URL)
@@ -939,15 +791,15 @@ export function assistInstall(home = os.homedir(), { viaStore = false } = {}) {
     return out
   }
   // 剪贴板：macOS 用 pbcopy，Windows 用 clip（Linux 不一定有 xclip，就不塞了）
-  if (!store && process.platform !== 'linux') {
+  if (process.platform !== 'linux') {
     try {
-      if (process.platform === 'win32') execFileSync('clip', [], { input: Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(p.extDir, 'utf16le')]), windowsHide: true })
-      else execFileSync('/usr/bin/pbcopy', [], { input: `${p.extDir}\n` })
+      if (process.platform === 'win32') execFileSync('clip', [], { input: Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(p.extDir, 'utf16le')]), windowsHide: true, timeout: 2000 })
+      else execFileSync('/usr/bin/pbcopy', [], { input: `${p.extDir}\n`, timeout: 2000 })
       out.clipboard = true
     } catch {}
   }
-  // 只有 macOS 能在后台开标签页；别的系统会把 Chrome 拉到前台，就不主动开了
-  if (out.chromeRunning && process.platform === 'darwin') {
+  // Explicit click only; do not enumerate running processes or installed profiles.
+  if (process.platform === 'darwin') {
     try {
       openInChrome('chrome://extensions', { background: true })
       out.opened = true

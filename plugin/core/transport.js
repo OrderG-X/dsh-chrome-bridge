@@ -3,7 +3,6 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { installHint, assistInstall } from '../setup.js'
 import { bridgeDir, resolveHost } from './hosts.js'
 import { t } from './locale.js'
 
@@ -120,37 +119,12 @@ export const callInfo = new AsyncLocalStorage()
 export const operationSignal = new AsyncLocalStorage()
 export const BASE_CLIENT = { kind: 'dsh', pid: process.pid }
 
-/**
- * 第一次发现宿主连不上时，做一次「引导」：把扩展目录塞进剪贴板、后台打开
- * chrome://extensions（见 setup.js 的 assistInstall）。每个进程只做一次。
- * 那一下点选替不了 —— Chrome 137+ 没有 --load-extension —— 但至少让用户不用自己去翻目录、找页面。
- * 宿主连得上就算装好（不管扩展是解压的还是商店的），这里根本不会被调到。
- */
-let aided = false
-function firstAid() {
-  if (aided || process.env.DSH_BRIDGE_NO_FIRST_AID === '1' || process.env.DSH_BRIDGE_DIR || process.env.DSH_BRIDGE_SOCK || process.env.DSH_BRIDGE_TOKEN) return ''
-  aided = true
-  try {
-    if (hostUp()) return ''
-    const r = assistInstall()
-    const notes = []
-    if (r.opened) notes.push(t('hint.extOpened', { store: r.store ? t('hint.extOpenedStore') : '' }))
-    if (r.clipboard) notes.push(t('hint.copied', { how: WIN ? t('hint.copiedWin') : t('hint.copiedMac') }))
-    return notes.length ? t('hint.notes', { notes: notes.join(t('hint.notesSep')) }) : ''
-  } catch {
-    return ''
-  }
-}
-
-/**
- * 报错时带上「还差哪一步」——宿主和 native 注册已由 setup.js 自动装好。
- * forModel：模型调工具时再补一句「先把原因告诉用户」；设置页也走 call()，那里直接给人看，不带这句。
- */
-const HINT = (forModel) => installHint() + firstAid() + (forModel ? `\n${t('hint.tellUser')}` : '')
+// A failed call must not read browser profiles, open a tab or overwrite the clipboard.
+const HINT = (forModel) => t('hint.bridgeSettings') + (forModel ? `\n${t('hint.tellUser')}` : '')
 
 /**
  * 一次请求一个连接，协议是换行分隔的 JSON（和 cb CLI 完全一致）。
- * quiet：后台自己问的（不是用户/模型要做的事）——出错不带「还差哪一步」，那里面会去打开扩展页、改剪贴板。
+ * quiet：后台状态查询出错时不附加给用户或模型看的操作提示。
  * opts：可选扩展项，支持 opts.host / opts.profile 指定目标宿主。
  */
 export function call(op, args = {}, timeoutMs = 65000, quiet = false, opts = {}) {

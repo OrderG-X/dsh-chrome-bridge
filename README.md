@@ -119,14 +119,9 @@ It is an npm package. When DSH installs by package name and can't reach the offi
 
 **Or: load it unpacked** (to run the newest extension from the repo). Chrome 137+ removed `--load-extension`, so that click has to be yours; the plugin walks you to it:
 
-- the first time a `browser_*` tool finds nothing to talk to, it **opens `chrome://extensions` in a background tab** and **puts `~/dsh-bridge-extension` on your clipboard** (once per session; the error text repeats the steps);
-- in the file picker press **⌘⇧G**, then **⌘V**, then Enter — no folder hunting (Windows: paste into the picker's address bar, then Enter; Linux: **Ctrl+L**, paste, Enter).
-
-Do it once, ever:
-
-1. open `chrome://extensions`
-2. enable **Developer mode** (top right)
-3. **Load unpacked** → **⌘⇧G** → **⌘V** → Enter (the folder is already on your clipboard; Windows / Linux: see above)
+1. Open `chrome://extensions` and enable **Developer mode**.
+2. Choose **Load unpacked** and select the extension folder shown in the DSH Browser Bridge settings. The explicit install button can also copy the path on macOS and Windows.
+3. When connected, the settings card displays the extension's reported version and installation type. When disconnected, polling does not inspect Chrome profiles; failed tools do not change the clipboard or open a browser page.
 
 From a source checkout, `./bridge setup` does exactly this in one command: installs the host, opens the page, copies the path, and waits until the extension connects — printing ✅ when it does.
 
